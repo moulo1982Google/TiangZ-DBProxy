@@ -306,27 +306,21 @@ return outcomes
 "#
 );
 
-const SEED_IDEMPOTENCY_SCRIPT: &str = concat!(
-    parse_entry_lua!(),
-    r#"
+const SEED_IDEMPOTENCY_SCRIPT: &str = r#"
 local seeded = 0
 for i = 1, #ARGV, 3 do
     local request_key = ARGV[i]
-    local encoded = ARGV[i + 1]
+    local fp = ARGV[i + 1]
     local ttl_ms = tonumber(ARGV[i + 2])
-    if ttl_ms and ttl_ms > 0 then
-        local _, fp = parse_entry(encoded)
-        if fp then
-            local ok = redis.call('SET', request_key, 'C:' .. fp .. ':0', 'NX', 'PX', ttl_ms)
-            if ok then
-                seeded = seeded + 1
-            end
+    if ttl_ms and ttl_ms > 0 and fp and #fp == 40 then
+        local ok = redis.call('SET', request_key, 'C:' .. fp .. ':0', 'NX', 'PX', ttl_ms)
+        if ok then
+            seeded = seeded + 1
         end
     end
 end
 return seeded
-"#
-);
+"#;
 
 const CLAIM_SCRIPT: &str = concat!(
     parse_entry_lua!(),
@@ -339,11 +333,11 @@ local request_prefix = ARGV[4]
 local retention_ms = tonumber(ARGV[5])
 local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', now, 'LIMIT', 0, ARGV[3])
 for _, member in ipairs(expired) do
-    redis.call('ZREM', KEYS[2], member)
-    redis.call('HDEL', KEYS[3], member)
     if redis.call('EXISTS', ARGV[2] .. member) == 1 then
         redis.call('ZADD', KEYS[1], 'NX', now, member)
     end
+    redis.call('ZREM', KEYS[2], member)
+    redis.call('HDEL', KEYS[3], member)
 end
 
 local scan_limit = tonumber(ARGV[3])
@@ -380,11 +374,11 @@ local request_prefix = ARGV[5]
 local retention_ms = tonumber(ARGV[6])
 local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', now, 'LIMIT', 0, ARGV[3])
 for _, member in ipairs(expired) do
-    redis.call('ZREM', KEYS[2], member)
-    redis.call('HDEL', KEYS[3], member)
     if redis.call('EXISTS', ARGV[2] .. member) == 1 then
         redis.call('ZADD', KEYS[1], 'NX', now, member)
     end
+    redis.call('ZREM', KEYS[2], member)
+    redis.call('HDEL', KEYS[3], member)
 end
 
 local claimed = {}
@@ -422,20 +416,24 @@ if redis.call('HGET', KEYS[2], ARGV[2]) ~= ARGV[1] then
     return 0
 end
 
-redis.call('HDEL', KEYS[2], ARGV[2])
-redis.call('ZREM', KEYS[1], ARGV[2])
 local current = redis.call('GET', ARGV[4] .. ARGV[2])
 if not current then
+    redis.call('HDEL', KEYS[2], ARGV[2])
+    redis.call('ZREM', KEYS[1], ARGV[2])
     redis.call('ZREM', KEYS[3], ARGV[2])
     return 1
 end
 if current == ARGV[3] then
     redis.call('DEL', ARGV[4] .. ARGV[2])
+    redis.call('HDEL', KEYS[2], ARGV[2])
+    redis.call('ZREM', KEYS[1], ARGV[2])
     redis.call('ZREM', KEYS[3], ARGV[2])
     return 1
 end
 
 redis.call('ZADD', KEYS[3], 'NX', ARGV[5], ARGV[2])
+redis.call('HDEL', KEYS[2], ARGV[2])
+redis.call('ZREM', KEYS[1], ARGV[2])
 return 2
 "#;
 
@@ -450,18 +448,22 @@ for index = 3, #ARGV, 3 do
     if redis.call('HGET', KEYS[2], member) ~= lease then
         table.insert(results, 0)
     else
-        redis.call('HDEL', KEYS[2], member)
-        redis.call('ZREM', KEYS[1], member)
         local current = redis.call('GET', entry_prefix .. member)
         if not current then
+            redis.call('HDEL', KEYS[2], member)
+            redis.call('ZREM', KEYS[1], member)
             redis.call('ZREM', KEYS[3], member)
             table.insert(results, 1)
         elseif current == encoded then
             redis.call('DEL', entry_prefix .. member)
+            redis.call('HDEL', KEYS[2], member)
+            redis.call('ZREM', KEYS[1], member)
             redis.call('ZREM', KEYS[3], member)
             table.insert(results, 1)
         else
             redis.call('ZADD', KEYS[3], 'NX', now, member)
+            redis.call('HDEL', KEYS[2], member)
+            redis.call('ZREM', KEYS[1], member)
             table.insert(results, 2)
         end
     end
@@ -471,6 +473,7 @@ return results
 
 const QUARANTINE_MULTI_SCRIPT: &str = r#"
 local results = {}
+local evicted_count = 0
 local entry_prefix = ARGV[1]
 local now = ARGV[2]
 local max_entries = tonumber(ARGV[3])
@@ -494,27 +497,33 @@ for index = 4, #ARGV, 4 do
                 end
                 redis.call('HDEL', KEYS[4], evicted)
                 redis.call('HDEL', KEYS[5], evicted)
+                evicted_count = evicted_count + 1
             end
             redis.call('RPUSH', KEYS[7], qid)
             redis.call('HSET', KEYS[4], qid, encoded)
             redis.call('HSET', KEYS[5], qid, meta)
         end
-        redis.call('HDEL', KEYS[2], member)
-        redis.call('ZREM', KEYS[1], member)
         local current = redis.call('GET', entry_prefix .. member)
         if not current then
+            redis.call('HDEL', KEYS[2], member)
+            redis.call('ZREM', KEYS[1], member)
             redis.call('ZREM', KEYS[3], member)
             table.insert(results, 1)
         elseif current == encoded then
             redis.call('DEL', entry_prefix .. member)
+            redis.call('HDEL', KEYS[2], member)
+            redis.call('ZREM', KEYS[1], member)
             redis.call('ZREM', KEYS[3], member)
             table.insert(results, 1)
         else
             redis.call('ZADD', KEYS[3], 'NX', now, member)
+            redis.call('HDEL', KEYS[2], member)
+            redis.call('ZREM', KEYS[1], member)
             table.insert(results, 2)
         end
     end
 end
+table.insert(results, evicted_count)
 return results
 "#;
 
@@ -522,11 +531,11 @@ const RELEASE_SCRIPT: &str = r#"
 if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then
     return 0
 end
-redis.call('HDEL', KEYS[2], ARGV[1])
-redis.call('ZREM', KEYS[1], ARGV[1])
 if redis.call('EXISTS', ARGV[4] .. ARGV[1]) == 1 then
     redis.call('ZADD', KEYS[3], 'NX', ARGV[3], ARGV[1])
 end
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('ZREM', KEYS[1], ARGV[1])
 return 1
 "#;
 
@@ -540,11 +549,11 @@ for index = 3, #ARGV, 2 do
     if redis.call('HGET', KEYS[2], member) ~= lease then
         table.insert(results, 0)
     else
-        redis.call('HDEL', KEYS[2], member)
-        redis.call('ZREM', KEYS[1], member)
         if redis.call('EXISTS', entry_prefix .. member) == 1 then
             redis.call('ZADD', KEYS[3], 'NX', now, member)
         end
+        redis.call('HDEL', KEYS[2], member)
+        redis.call('ZREM', KEYS[1], member)
         table.insert(results, 1)
     end
 end
@@ -674,7 +683,8 @@ impl RedisSnapshotBacklog {
 
     /// Seed Redis `req:<request_id>` markers with `C:<fp>:0` via `SET ... NX PX <remaining_ttl_ms>`.
     /// Used on startup after an upgrade from v0.7.6 so late retries of already-ACKed requests return
-    /// idempotent success without overwriting newer accepted writes in Redis.
+    /// idempotent success without overwriting newer accepted writes in Redis. Sends only compact 40-char
+    /// SHA-1 fingerprints to Redis (never full snapshot payloads).
     pub async fn seed_committed_idempotency_requests(
         &self,
         records: &[CommittedIdempotencyRecord],
@@ -694,11 +704,21 @@ impl RedisSnapshotBacklog {
                 if item.remaining_ttl_ms == 0 {
                     continue;
                 }
+                if item.fingerprint.len() != 40
+                    || !item
+                        .fingerprint
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return Err(StorageError::BacklogProtocol(
+                        "committed idempotency fingerprint must be 40 lowercase hex chars"
+                            .to_string(),
+                    ));
+                }
                 let ttl_ms = item.remaining_ttl_ms.min(max_ttl_ms) as i64;
-                let encoded = Self::encode(&item.request)?;
                 invocation
-                    .arg(Self::request_key(&item.request.request_id))
-                    .arg(encoded)
+                    .arg(Self::request_key(&item.request_id))
+                    .arg(&item.fingerprint)
                     .arg(ttl_ms);
                 count += 1;
             }
@@ -711,35 +731,57 @@ impl RedisSnapshotBacklog {
         Ok(seeded)
     }
 
-    /// Bounded startup backfill: query recent committed unconditional `dbproxy_idempotency` rows
-    /// within `request_retention` and seed `C:<fp>:0` markers into Redis using `SET ... NX PX`.
+    /// Startup idempotency backfill: paginate completely through the `request_retention` window
+    /// of committed unconditional `dbproxy_idempotency` rows in byte-budgeted pages (constant O(page)
+    /// memory, no silent row truncation) and seed `C:<fp>:0` markers into Redis using `SET ... NX PX`.
     pub async fn backfill_committed_idempotency_from_postgres(
         &self,
         postgres: &PostgresSnapshotStore,
     ) -> Result<usize, StorageError> {
-        const PAGE_SIZE: i64 = 500;
-        const MAX_BACKFILL_ROWS: usize = 50_000;
         let retention = self.request_retention();
-        let mut cursor: Option<(SystemTime, String)> = None;
-        let mut scanned = 0usize;
-        let mut total_seeded = 0usize;
-        while scanned < MAX_BACKFILL_ROWS {
-            let limit = PAGE_SIZE.min((MAX_BACKFILL_ROWS - scanned) as i64);
-            let page = postgres
+        self.backfill_committed_idempotency_with(|cursor, limit| async move {
+            postgres
                 .load_recent_queued_idempotency_page(retention, cursor.as_ref(), limit)
-                .await?;
+                .await
+        })
+        .await
+    }
+
+    pub(crate) async fn backfill_committed_idempotency_with<F, Fut>(
+        &self,
+        mut fetch_page: F,
+    ) -> Result<usize, StorageError>
+    where
+        F: FnMut(Option<(SystemTime, String)>, i64) -> Fut,
+        Fut: std::future::Future<Output = Result<crate::CommittedIdempotencyPage, StorageError>>,
+    {
+        const PAGE_SIZE: i64 = 256;
+        let mut cursor: Option<(SystemTime, String)> = None;
+        let mut pages = 0usize;
+        let mut scanned_rows = 0usize;
+        let mut total_seeded = 0usize;
+        loop {
+            let page = fetch_page(cursor, PAGE_SIZE).await?;
             if page.scanned_rows == 0 {
                 break;
             }
-            cursor = page.next_cursor;
+            pages += 1;
+            scanned_rows += page.scanned_rows;
             total_seeded += self
                 .seed_committed_idempotency_requests(&page.records)
                 .await?;
-            scanned += page.scanned_rows;
-            if (page.scanned_rows as i64) < limit {
+            cursor = page.next_cursor;
+            if !page.has_more || cursor.is_none() {
                 break;
             }
         }
+        tracing::info!(
+            pages,
+            scanned_rows,
+            seeded_requests = total_seeded,
+            retention_ms = self.request_retention_ms,
+            "completed startup idempotency backfill"
+        );
         Ok(total_seeded)
     }
 
@@ -1354,11 +1396,19 @@ impl RedisSnapshotBacklog {
                 .arg(entry.encoded)
                 .arg(meta);
         }
-        let values: Vec<i64> = invocation.invoke_async(connection).await?;
-        if values.len() != entries.len() {
+        let mut values: Vec<i64> = invocation.invoke_async(connection).await?;
+        if values.len() != entries.len() + 1 {
             return Err(StorageError::BacklogProtocol(
                 "batch quarantine returned an invalid result count".to_string(),
             ));
+        }
+        let evicted_count = values.pop().unwrap_or(0);
+        if evicted_count > 0 {
+            tracing::warn!(
+                evicted_count,
+                max_entries,
+                "evicted oldest quarantined snapshot backlog entries due to FIFO capacity limit"
+            );
         }
         values
             .into_iter()
@@ -1384,6 +1434,159 @@ impl RedisSnapshotBacklog {
         u64::try_from(count)
             .map_err(|_| StorageError::BacklogProtocol("quarantine count is negative".to_string()))
     }
+}
+
+struct Sha1 {
+    state: [u32; 5],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Sha1 {
+    const fn new() -> Self {
+        Self {
+            state: [
+                0x6745_2301,
+                0xEFCD_AB89,
+                0x98BA_DCFE,
+                0x1032_5476,
+                0xC3D2_E1F0,
+            ],
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffer_len = 0;
+            }
+        }
+        let (chunks, remainder) = data.as_chunks::<64>();
+        for chunk in chunks {
+            self.compress(chunk);
+        }
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buffer_len = remainder.len();
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for (i, word) in w[..16].iter_mut().enumerate() {
+            let j = i * 4;
+            *word = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = self.state;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+    }
+
+    fn finish_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+        if self.buffer_len > 56 {
+            self.buffer[self.buffer_len..64].fill(0);
+            let block = self.buffer;
+            self.compress(&block);
+            self.buffer_len = 0;
+        }
+        self.buffer[self.buffer_len..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        self.compress(&block);
+        format!(
+            "{:08x}{:08x}{:08x}{:08x}{:08x}",
+            self.state[0], self.state[1], self.state[2], self.state[3], self.state[4]
+        )
+    }
+}
+
+/// Dependency-free RFC 3174 SHA-1 lowercase hex digest matching Redis Lua `redis.sha1hex`.
+pub(crate) fn sha1_hex(data: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(data);
+    hasher.finish_hex()
+}
+
+fn bincode_request_id_end(body: &[u8]) -> Option<usize> {
+    if body.len() < 2 {
+        return None;
+    }
+    let (id_len, id_pos) = match body[0] {
+        0 => return None,
+        b @ 1..=250 => (usize::from(b), 1_usize),
+        251 => {
+            if body.len() < 4 {
+                return None;
+            }
+            (usize::from(u16::from_le_bytes([body[1], body[2]])), 3_usize)
+        }
+        252 => {
+            if body.len() < 6 {
+                return None;
+            }
+            (
+                u32::from_le_bytes([body[1], body[2], body[3], body[4]]) as usize,
+                5_usize,
+            )
+        }
+        _ => return None,
+    };
+    let end = id_pos.checked_add(id_len)?;
+    if id_len == 0 || end > body.len() {
+        return None;
+    }
+    Some(end)
+}
+
+/// Compute the 40-char lowercase hex SHA-1 fingerprint of `request` matching Lua `parse_entry`:
+/// hashes the bincode-encoded bytes of `SnapshotWrite` immediately after the leading `request_id` string.
+pub(crate) fn snapshot_write_fingerprint(request: &SnapshotWrite) -> Result<String, StorageError> {
+    let encoded = RedisSnapshotBacklog::encode(request)?;
+    let body_offset = bincode_request_id_end(&encoded).ok_or_else(|| {
+        StorageError::BacklogProtocol(
+            "encoded snapshot write has invalid request_id prefix".to_string(),
+        )
+    })?;
+    Ok(sha1_hex(&encoded[body_offset..]))
 }
 
 #[cfg(test)]

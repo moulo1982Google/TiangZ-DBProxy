@@ -2200,7 +2200,7 @@ async fn write_responses(
                     // Committed write responses must NOT be downgraded to InvalidRequest (which tells the SDK
                     // the write definitely did not commit); let write_message fail and close the connection
                     // so the caller sees unknown outcome and retries idempotently.
-                    tracing::warn!(
+                    tracing::error!(
                         rpc_id = envelope.rpc_id,
                         actual_len,
                         maximum,

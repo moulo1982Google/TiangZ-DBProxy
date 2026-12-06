@@ -5,11 +5,13 @@
 //! Afterwards the previous filter (or the system default) runs and the process ends with the original exception code.
 
 use std::{
+    cell::UnsafeCell,
     fs, io,
+    mem::MaybeUninit,
     os::windows::io::AsRawHandle,
     sync::{
         Mutex, MutexGuard, OnceLock, TryLockError,
-        atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
     thread::{self, Thread},
     time::{Duration, Instant},
@@ -32,14 +34,6 @@ const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
 /// 异常线程最多等待转储线程多久；超时后照常交回系统处理。
 /// How long the faulting thread waits for the dump thread before handing over to the system anyway.
 const DUMP_WAIT: Duration = Duration::from_secs(120);
-/// `DUMP_WAIT` 到期后若转储线程正在 `COPYING` 阶段，最多再等该时长。
-/// `COPYING` 阶段只把两个定长 POD 结构体写入预分配缓冲区（零堆分配），正常调度下微秒级完成；
-/// 设置上限确保即使转储线程被操作系统灾难性冻结，异常线程也不会永久自旋。
-/// Maximum extra wait if the dump thread is mid-`COPYING` after `DUMP_WAIT` expires.
-/// `COPYING` performs zero heap allocations (only two fixed-size POD copies into pre-allocated
-/// storage), finishing in microseconds normally; bounding this wait guarantees the faulting thread
-/// cannot spin forever even under catastrophic OS thread freeze.
-const COPYING_GRACE_WAIT: Duration = Duration::from_millis(500);
 /// 等待其他线程释放 `dbghelp` 串行锁的最长时长；若持锁者正是异常线程本身则立刻放弃转储。
 /// Maximum wait for another thread to finish a `dbghelp` call; skipped immediately if the faulting thread holds it.
 const DBGHELP_WAIT: Duration = Duration::from_secs(5);
@@ -54,15 +48,12 @@ const DUMP_TYPE: MINIDUMP_TYPE = MiniDumpNormal
 
 const IDLE: u8 = 0;
 const REQUESTED: u8 = 1;
-const COPYING: u8 = 2;
-const COPIED: u8 = 3;
-const DONE: u8 = 4;
-const TIMED_OUT: u8 = 5;
+const DONE: u8 = 2;
 
 static ENTERED: AtomicBool = AtomicBool::new(false);
 static PHASE: AtomicU8 = AtomicU8::new(IDLE);
-static REQUEST: AtomicPtr<EXCEPTION_POINTERS> = AtomicPtr::new(std::ptr::null_mut());
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static EXCEPTION_STORAGE: StaticExceptionStorage = StaticExceptionStorage::new();
 static WORKER: OnceLock<Thread> = OnceLock::new();
 static PREVIOUS: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 
@@ -128,107 +119,124 @@ fn try_lock_dbghelp_for_faulting_thread(
     }
 }
 
-/// 安装过滤器前预分配好的异常副本缓冲区；`COPYING` 阶段直接就地写入，避免崩溃路径触发堆分配。
-/// Pre-allocated exception buffer created in `install()` so the `COPYING` phase performs zero heap allocations.
-struct PreallocatedExceptionStorage {
-    record: Box<std::mem::MaybeUninit<EXCEPTION_RECORD>>,
-    context: Box<std::mem::MaybeUninit<CONTEXT>>,
+/// 静态零分配异常存储区；异常过滤器在发布 `PHASE = REQUESTED` 前直接用两次 `ptr::copy_nonoverlapping`
+/// 写入此处，零堆分配、零大栈帧，转储线程永不解引用异常线程栈上的指针。
+/// Static zero-allocation exception storage populated directly inside `filter()` via two
+/// `ptr::copy_nonoverlapping` calls (zero heap allocation, zero large stack temporaries) before
+/// publishing `PHASE = REQUESTED`, so the dump worker never touches faulting-thread stack pointers.
+#[repr(C)]
+struct StaticExceptionStorage {
+    record: UnsafeCell<MaybeUninit<EXCEPTION_RECORD>>,
+    context: UnsafeCell<MaybeUninit<CONTEXT>>,
+    has_record: AtomicBool,
+    has_context: AtomicBool,
 }
 
-// SAFETY: `PreallocatedExceptionStorage` exclusively owns uninitialized POD buffers allocated in
-// `install()` before any crash; moving it once into the dedicated `crash-dump` thread transfers
-// sole ownership with no shared aliasing.
-unsafe impl Send for PreallocatedExceptionStorage {}
+// SAFETY: Access is strictly synchronized by the one-shot `ENTERED` + `PHASE` protocol:
+// only the single faulting thread that wins `ENTERED.swap(true, AcqRel)` writes into
+// `record`/`context` before publishing `PHASE.store(REQUESTED, Release)`; the dedicated
+// `crash-dump` thread only reads after observing `PHASE.load(Acquire) == REQUESTED`.
+unsafe impl Sync for StaticExceptionStorage {}
 
-impl PreallocatedExceptionStorage {
-    fn new() -> Self {
+impl StaticExceptionStorage {
+    const fn new() -> Self {
         Self {
-            record: Box::new(std::mem::MaybeUninit::uninit()),
-            context: Box::new(std::mem::MaybeUninit::uninit()),
+            record: UnsafeCell::new(MaybeUninit::uninit()),
+            context: UnsafeCell::new(MaybeUninit::uninit()),
+            has_record: AtomicBool::new(false),
+            has_context: AtomicBool::new(false),
         }
     }
-}
 
-struct OwnedExceptionData {
-    record: Box<std::mem::MaybeUninit<EXCEPTION_RECORD>>,
-    has_record: bool,
-    context: Box<std::mem::MaybeUninit<CONTEXT>>,
-    has_context: bool,
-}
-
-impl OwnedExceptionData {
-    fn record(&self) -> Option<&EXCEPTION_RECORD> {
-        // SAFETY: `has_record` is set only after `self.record.write(...)` initialized the value.
+    /// # Safety
+    /// Caller must ensure `copy_into_storage` has completed and been synchronized before calling,
+    /// with no concurrent or subsequent writes to `self`.
+    unsafe fn record(&self) -> Option<&EXCEPTION_RECORD> {
+        // SAFETY: `has_record` is true only after `self.record` was fully initialized via `copy_nonoverlapping`.
         self.has_record
-            .then(|| unsafe { self.record.assume_init_ref() })
+            .load(Ordering::Acquire)
+            .then(|| unsafe { (*self.record.get()).assume_init_ref() })
     }
 
-    fn context(&self) -> Option<&CONTEXT> {
-        // SAFETY: `has_context` is set only after `self.context.write(...)` initialized the value.
+    /// # Safety
+    /// Caller must ensure `copy_into_storage` has completed and been synchronized before calling,
+    /// with no concurrent or subsequent writes to `self`.
+    unsafe fn context(&self) -> Option<&CONTEXT> {
+        // SAFETY: `has_context` is true only after `self.context` was fully initialized via `copy_nonoverlapping`.
         self.has_context
-            .then(|| unsafe { self.context.assume_init_ref() })
+            .load(Ordering::Acquire)
+            .then(|| unsafe { (*self.context.get()).assume_init_ref() })
     }
 }
 
-/// 一次未处理异常的自有副本摘要；拷贝完成后不再依赖异常线程栈，即使 120 秒等待超时也不会悬空。
-/// Owned summary of one unhandled exception; once copied, it never references the faulting thread's stack even if the 120s wait expires.
+/// 一次未处理异常的自有副本摘要；所有数据均由异常过滤器提前拷入静态缓冲区，
+/// 转储线程永不接触异常线程栈，即使 120 秒等待超时也不会悬空。
+/// Owned summary of one unhandled exception copied from static storage; the dump worker never
+/// dereferences faulting-thread stack pointers even if the 120s wait expires.
 pub struct NativeException {
     pub thread_id: u32,
     pub code: u32,
     pub address: usize,
     pub access: Option<(&'static str, usize)>,
-    owned: Option<OwnedExceptionData>,
+    record: Option<EXCEPTION_RECORD>,
+    context: Option<CONTEXT>,
 }
 
 impl NativeException {
+    /// 直接在异常过滤器内把 `EXCEPTION_RECORD` 与 `CONTEXT` 拷入静态存储区（零堆分配、零大栈帧）。
+    /// Copy `EXCEPTION_RECORD` and `CONTEXT` directly into static storage inside `filter()`
+    /// with zero heap allocation and zero large stack temporaries (stack-overflow safe).
+    ///
     /// # Safety
-    /// `pointers` 为空或指向异常线程仍在 `COPYING` 阶段冻结等待的有效 `EXCEPTION_POINTERS`。
-    /// `pointers` is null or points to valid `EXCEPTION_POINTERS` while the faulting thread stays blocked in `COPYING`.
-    unsafe fn from_pointers_into(
-        pointers: *mut EXCEPTION_POINTERS,
-        thread_id: u32,
-        mut storage: PreallocatedExceptionStorage,
-    ) -> Self {
-        // SAFETY: 见函数说明。 / See the function contract.
+    /// - Caller must hold exclusive write access to `storage` (no concurrent reader or writer).
+    /// - `pointers` must be null or point to a valid `EXCEPTION_POINTERS` whose non-null
+    ///   `ExceptionRecord` / `ContextRecord` fields point to valid structs for the duration of this call.
+    unsafe fn copy_into_storage(
+        pointers: *const EXCEPTION_POINTERS,
+        storage: &StaticExceptionStorage,
+    ) {
+        // SAFETY: caller guarantees `pointers` is null or readable.
         let Some(pointers_ref) = (unsafe { pointers.as_ref() }) else {
-            return Self {
-                thread_id,
-                code: 0,
-                address: 0,
-                access: None,
-                owned: None,
-            };
+            storage.has_record.store(false, Ordering::Release);
+            storage.has_context.store(false, Ordering::Release);
+            return;
         };
-        // SAFETY: 异常线程尚未离开过滤器，就地拷贝到预分配缓冲区（零堆分配）并切断链式 ExceptionRecord 指针以防悬空。
-        // Faulting thread is still blocked in filter; copy into pre-allocated storage with zero heap allocations
-        // and clear chained ExceptionRecord pointer so nothing dangles.
-        let has_record = match unsafe { pointers_ref.ExceptionRecord.as_ref() } {
-            Some(record) => {
-                let mut copied = *record;
-                copied.ExceptionRecord = std::ptr::null_mut();
-                storage.record.write(copied);
-                true
+        if !pointers_ref.ExceptionRecord.is_null() {
+            // SAFETY: exclusive write access to `storage.record`; destination is properly aligned and
+            // does not overlap with the OS exception record on the faulting stack.
+            let dst = unsafe { (*storage.record.get()).as_mut_ptr() };
+            unsafe {
+                std::ptr::copy_nonoverlapping(pointers_ref.ExceptionRecord, dst, 1);
+                // Clear chained stack pointer so nothing in static storage can dangle after `filter()` returns.
+                (*dst).ExceptionRecord = std::ptr::null_mut();
             }
-            None => false,
-        };
-        // SAFETY: 同上；就地深拷贝 CONTEXT 到预分配缓冲区，对齐由 Box<MaybeUninit<CONTEXT>> 保证且零堆分配。
-        // Same contract; copy CONTEXT in-place into pre-allocated storage with proper alignment and zero allocation.
-        let has_context = match unsafe { pointers_ref.ContextRecord.as_ref() } {
-            Some(ctx) => {
-                storage.context.write(*ctx);
-                true
+            storage.has_record.store(true, Ordering::Release);
+        } else {
+            storage.has_record.store(false, Ordering::Release);
+        }
+        if !pointers_ref.ContextRecord.is_null() {
+            // SAFETY: exclusive write access to `storage.context`; destination has `CONTEXT` alignment
+            // and does not overlap with the OS context record on the faulting stack.
+            let dst = unsafe { (*storage.context.get()).as_mut_ptr() };
+            unsafe {
+                std::ptr::copy_nonoverlapping(pointers_ref.ContextRecord, dst, 1);
             }
-            None => false,
-        };
+            storage.has_context.store(true, Ordering::Release);
+        } else {
+            storage.has_context.store(false, Ordering::Release);
+        }
+    }
 
-        let owned = OwnedExceptionData {
-            record: storage.record,
-            has_record,
-            context: storage.context,
-            has_context,
-        };
-
-        let (code, address, access) = match owned.record() {
+    /// 在独立转储线程上从静态存储区构造 `NativeException`。
+    /// Construct `NativeException` on the dedicated dump worker thread from static storage.
+    ///
+    /// # Safety
+    /// `copy_into_storage` must have finished and been synchronized before calling, with no further writes.
+    unsafe fn from_storage(storage: &StaticExceptionStorage, thread_id: u32) -> Self {
+        // SAFETY: synchronized by caller (e.g. `PHASE == REQUESTED` Acquire load).
+        let record = unsafe { storage.record() }.copied();
+        let context = unsafe { storage.context() }.copied();
+        let (code, address, access) = match &record {
             Some(record) => {
                 let code = record.ExceptionCode as u32;
                 let access = (code == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2)
@@ -247,7 +255,8 @@ impl NativeException {
             code,
             address,
             access,
-            owned: Some(owned),
+            record,
+            context,
         }
     }
 
@@ -255,8 +264,8 @@ impl NativeException {
     /// Write this process to `file` with `MiniDumpWriteDump` under the process-wide `dbghelp` lock.
     pub fn write_minidump(&self, file: &fs::File) -> io::Result<()> {
         let _dbghelp = try_lock_dbghelp_for_faulting_thread(self.thread_id, DBGHELP_WAIT)?;
-        let mut record_copy = self.owned.as_ref().and_then(|data| data.record().copied());
-        let mut context_copy = self.owned.as_ref().and_then(|data| data.context().copied());
+        let mut record_copy = self.record;
+        let mut context_copy = self.context;
         let mut exception_pointers = EXCEPTION_POINTERS {
             ExceptionRecord: record_copy.as_mut().map_or(std::ptr::null_mut(), |record| {
                 record as *mut EXCEPTION_RECORD
@@ -301,40 +310,17 @@ impl NativeException {
 /// 预先创建转储线程并安装过滤器；只处理第一次未处理异常。
 /// Spawn the dump thread and install the filter; only the first unhandled exception is handled.
 pub fn install(handler: impl FnOnce(&NativeException) + Send + 'static) -> io::Result<()> {
-    // 崩溃发生前预分配异常副本存储，确保 `COPYING` 阶段零堆分配，不受进程堆锁损坏/死锁影响。
-    // Pre-allocate exception copy storage before any crash so `COPYING` performs zero heap allocations.
-    let storage = PreallocatedExceptionStorage::new();
     let worker = thread::Builder::new()
         .name("crash-dump".into())
         .spawn(move || {
-            loop {
-                let phase = PHASE.load(Ordering::Acquire);
-                if phase == REQUESTED {
-                    if PHASE
-                        .compare_exchange(REQUESTED, COPYING, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                if phase == TIMED_OUT {
-                    return;
-                }
+            while PHASE.load(Ordering::Acquire) != REQUESTED {
                 thread::park();
             }
-            let pointers = REQUEST.swap(std::ptr::null_mut(), Ordering::AcqRel);
-            // SAFETY: 当前处于 `COPYING` 阶段，异常线程在 `PHASE != COPYING`（或最坏情况下的有界宽限超时）前不会离开过滤器。
-            // During `COPYING`, the faulting thread stays in the filter until `PHASE` advances to `COPIED`
-            // (with a 500ms worst-case grace bound against catastrophic OS thread freeze).
+            // SAFETY: `PHASE == REQUESTED` happens-after `filter()` finished writing
+            // `EXCEPTION_STORAGE` and `THREAD_ID`, and `ENTERED` prevents any second write.
             let exception = unsafe {
-                NativeException::from_pointers_into(
-                    pointers,
-                    THREAD_ID.load(Ordering::Acquire),
-                    storage,
-                )
+                NativeException::from_storage(&EXCEPTION_STORAGE, THREAD_ID.load(Ordering::Acquire))
             };
-            PHASE.store(COPIED, Ordering::Release);
             handler(&exception);
             PHASE.store(DONE, Ordering::Release);
         })?;
@@ -353,7 +339,12 @@ unsafe extern "system" fn filter(pointers: *const EXCEPTION_POINTERS) -> i32 {
     if !ENTERED.swap(true, Ordering::AcqRel)
         && let Some(worker) = WORKER.get()
     {
-        REQUEST.store(pointers.cast_mut(), Ordering::Release);
+        // SAFETY: `ENTERED` grants exclusive one-shot write access to `EXCEPTION_STORAGE`;
+        // copying finishes completely before `PHASE = REQUESTED` wakes `worker`, so `worker`
+        // never receives or dereferences any faulting-thread stack pointer.
+        unsafe {
+            NativeException::copy_into_storage(pointers, &EXCEPTION_STORAGE);
+        }
         // SAFETY: 无参数的系统调用。 / Parameterless system call.
         THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
         PHASE.store(REQUESTED, Ordering::Release);
@@ -363,19 +354,9 @@ unsafe extern "system" fn filter(pointers: *const EXCEPTION_POINTERS) -> i32 {
             thread::sleep(Duration::from_millis(10));
         }
         if PHASE.load(Ordering::Acquire) != DONE {
-            // 若转储线程尚未开始拷贝则原子标记超时以阻止其解引用栈指针；若正在拷贝则等待微秒级拷贝完成。
-            // Atomically cancel before copy starts, or wait out the microsecond-scale copy so stack pointers never dangle.
-            if PHASE
-                .compare_exchange(REQUESTED, TIMED_OUT, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                let copy_deadline = Instant::now() + COPYING_GRACE_WAIT;
-                while PHASE.load(Ordering::Acquire) == COPYING && Instant::now() < copy_deadline {
-                    thread::yield_now();
-                }
-            }
-            // 只写固定文本，不分配内存。转储线程可能仍在用自有副本写文件，文件可能不完整。
-            // Fixed text only, no allocation. The dump thread may still be writing from its owned copy; files may be incomplete.
+            // 只写固定文本，不分配内存。转储线程只读取静态副本，即使此处立即返回也不存在悬空指针。
+            // Fixed text only, no allocation. The dump thread reads only from static storage,
+            // so returning immediately after `DUMP_WAIT` is completely UAF-free and spin-free.
             let _ = io::Write::write_all(
                 &mut io::stderr(),
                 b"TiangZ DBProxy crash dump timed out after 120 s; the minidump and native record may be missing or incomplete\n",
@@ -394,7 +375,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn from_pointers_copies_exception_and_context_independently_of_source_stack() {
+    fn copy_into_storage_copies_exception_and_context_independently_of_source_stack() {
         let mut chained = unsafe { std::mem::zeroed::<EXCEPTION_RECORD>() };
         let mut record = unsafe { std::mem::zeroed::<EXCEPTION_RECORD>() };
         record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION as i32;
@@ -405,46 +386,69 @@ mod tests {
         record.ExceptionInformation[1] = 0xdead_beef;
         let mut context = unsafe { std::mem::zeroed::<CONTEXT>() };
         context.ContextFlags = 0x0010_0001;
-        let mut pointers = EXCEPTION_POINTERS {
+        let pointers = EXCEPTION_POINTERS {
             ExceptionRecord: &raw mut record,
             ContextRecord: &raw mut context,
         };
 
-        // SAFETY: pointers and its targets are valid for the duration of from_pointers_into.
-        let storage = PreallocatedExceptionStorage::new();
-        let expected_record_ptr = storage.record.as_ptr() as usize;
-        let expected_context_ptr = storage.context.as_ptr() as usize;
-        let copied = unsafe { NativeException::from_pointers_into(&raw mut pointers, 42, storage) };
-        // Clobber source stack structs to prove NativeException owns independent copies.
+        let storage = StaticExceptionStorage::new();
+        let expected_record_ptr = unsafe { (*storage.record.get()).as_ptr() } as usize;
+        let expected_context_ptr = unsafe { (*storage.context.get()).as_ptr() } as usize;
+
+        // SAFETY: exclusive write access to `storage`; `pointers` is valid for this call.
+        unsafe {
+            NativeException::copy_into_storage(&raw const pointers, &storage);
+        }
+
+        // Clobber source stack structs immediately after `copy_into_storage` (simulating `filter()`
+        // returning before `worker` even wakes up) to prove zero reliance on source stack.
         record.ExceptionCode = 0;
+        record.ExceptionAddress = std::ptr::null_mut();
         record.ExceptionInformation[1] = 0;
         context.ContextFlags = 0;
         std::hint::black_box((&record, &context));
 
+        // Verify storage holds independent in-place copies with cleared chained pointer.
+        let stored_record = unsafe { storage.record() }.expect("record copy must be in storage");
+        assert_eq!(
+            stored_record as *const EXCEPTION_RECORD as usize, expected_record_ptr,
+            "record must be copied in-place into StaticExceptionStorage without heap allocation"
+        );
+        assert!(
+            stored_record.ExceptionRecord.is_null(),
+            "chained stack pointer must be cleared"
+        );
+        let stored_context = unsafe { storage.context() }.expect("context copy must be in storage");
+        assert_eq!(
+            stored_context as *const CONTEXT as usize, expected_context_ptr,
+            "context must be copied in-place into StaticExceptionStorage without heap allocation"
+        );
+
+        // Worker constructs NativeException solely from static storage after source stack is gone.
+        let copied = unsafe { NativeException::from_storage(&storage, 42) };
         assert_eq!(copied.thread_id, 42);
         assert_eq!(copied.code, EXCEPTION_ACCESS_VIOLATION);
         assert_eq!(copied.address, 0x1234_5678);
         assert_eq!(copied.access, Some(("write", 0xdead_beef)));
-        let owned = copied.owned.as_ref().expect("owned copy must be present");
-        let owned_record = owned.record().expect("record copy must be present");
+        let copied_record = copied.record.expect("record copy must be present");
+        assert!(copied_record.ExceptionRecord.is_null());
         assert_eq!(
-            owned_record as *const EXCEPTION_RECORD as usize, expected_record_ptr,
-            "record must be copied into pre-allocated storage without heap allocation"
-        );
-        assert!(
-            owned_record.ExceptionRecord.is_null(),
-            "chained stack pointer must be cleared"
-        );
-        assert_eq!(
-            owned_record.ExceptionCode as u32,
+            copied_record.ExceptionCode as u32,
             EXCEPTION_ACCESS_VIOLATION
         );
-        let owned_context = owned.context().expect("context copy must be present");
-        assert_eq!(
-            owned_context as *const CONTEXT as usize, expected_context_ptr,
-            "context must be copied into pre-allocated storage without heap allocation"
-        );
-        assert_eq!(owned_context.ContextFlags, 0x0010_0001);
+        let copied_context = copied.context.expect("context copy must be present");
+        assert_eq!(copied_context.ContextFlags, 0x0010_0001);
+
+        // Null pointers are handled safely without reading uninitialized storage.
+        let null_storage = StaticExceptionStorage::new();
+        unsafe {
+            NativeException::copy_into_storage(std::ptr::null(), &null_storage);
+        }
+        let empty = unsafe { NativeException::from_storage(&null_storage, 7) };
+        assert_eq!(empty.thread_id, 7);
+        assert_eq!(empty.code, 0);
+        assert!(empty.record.is_none());
+        assert!(empty.context.is_none());
     }
 
     #[test]

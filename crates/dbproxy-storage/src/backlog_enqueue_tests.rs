@@ -648,9 +648,9 @@ mod enqueue_batcher_tests {
 mod stateful_backlog_resp_tests {
     use super::*;
     use crate::backlog::SnapshotBacklogAck;
-    use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::sync::Mutex as StdMutex;
+    use std::time::{Duration, UNIX_EPOCH};
     use tiangz_dbproxy_core::{RecordKey, SnapshotWrite};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
@@ -670,8 +670,11 @@ mod stateful_backlog_resp_tests {
         dropped_once: bool,
         fail_next_entry_set_oom: bool,
         fail_next_claim_lease_oom: bool,
+        fail_next_reclaim_zadd_oom: bool,
+        fail_next_release_zadd_oom: bool,
         fail_next_quarantine_hset_oom: bool,
         fail_next_quarantine_meta_oom: bool,
+        max_seed_eval_bytes: usize,
         waitaof_checks: Vec<(usize, u64, u64)>,
     }
 
@@ -718,9 +721,8 @@ mod stateful_backlog_resp_tests {
         let req_id = std::str::from_utf8(&body[id_pos..id_pos + id_len])
             .ok()?
             .to_string();
-        let digest = format!("{:x}", Sha256::digest(&body[id_pos + id_len..]));
-        // 40-char hex digest matching Lua redis.sha1hex width.
-        Some((req_id, digest[..40].to_string(), seq_text))
+        let digest = crate::backlog::sha1_hex(&body[id_pos + id_len..]);
+        Some((req_id, digest, seq_text))
     }
 
     fn parse_marker_mock(raw: &[u8]) -> Option<(char, String, String)> {
@@ -1097,18 +1099,23 @@ mod stateful_backlog_resp_tests {
                                             resp
                                         }
                                     } else if numkeys == 0 && argv.len() >= 3 && argv.len() % 3 == 0 {
-                                        // SEED_IDEMPOTENCY_SCRIPT
+                                        // SEED_IDEMPOTENCY_SCRIPT: (request_key, fp_40hex, ttl_ms)
+                                        let eval_arg_bytes: usize =
+                                            argv.iter().map(Vec::len).sum();
+                                        st.max_seed_eval_bytes =
+                                            st.max_seed_eval_bytes.max(eval_arg_bytes);
                                         let mut seeded = 0i64;
                                         for i in (0..argv.len()).step_by(3) {
                                             let req_key =
                                                 String::from_utf8(argv[i].clone()).unwrap();
-                                            let encoded = &argv[i + 1];
+                                            let fp =
+                                                String::from_utf8(argv[i + 1].clone()).unwrap();
                                             let ttl_ms: i64 = std::str::from_utf8(&argv[i + 2])
                                                 .unwrap()
                                                 .parse()
                                                 .unwrap_or(0);
                                             if ttl_ms > 0
-                                                && let Some((_, fp, _)) = parse_entry_mock(encoded)
+                                                && fp.len() == 40
                                                 && !st.strings.contains_key(&req_key)
                                             {
                                                 st.strings.insert(
@@ -1120,7 +1127,13 @@ mod stateful_backlog_resp_tests {
                                         }
                                         format!(":{seeded}\r\n").into_bytes()
                                     } else if numkeys == 4 && keys[3].ends_with("lease-sequence") {
-                                        // CLAIM_MULTI_SCRIPT / CLAIM_SCRIPT (ZRANGE + markers/lease BEFORE ZREM pending)
+                                        // CLAIM_MULTI_SCRIPT / CLAIM_SCRIPT:
+                                        // 1) Expired-lease reclaim: ZADD pending NX BEFORE ZREM processing / HDEL leases.
+                                        // 2) Claim: ZRANGE + markers/lease BEFORE ZREM pending.
+                                        let lease_ms: i64 =
+                                            std::str::from_utf8(&argv[0]).unwrap().parse().unwrap();
+                                        let now_ms = st.clock_us / 1000;
+                                        let deadline_ms = now_ms + lease_ms;
                                         let entry_prefix =
                                             std::str::from_utf8(&argv[1]).unwrap().to_string();
                                         let reclaim_limit: usize =
@@ -1142,9 +1155,55 @@ mod stateful_backlog_resp_tests {
                                                 std::str::from_utf8(&argv[3]).unwrap().to_string(),
                                             )
                                         };
-                                        let candidates = st.zrange_members(&keys[0], scan_limit);
-                                        let mut tuples: Vec<Vec<u8>> = Vec::new();
                                         let mut oom_abort = false;
+                                        let expired: Vec<String> = st
+                                            .zsets
+                                            .get(&keys[1])
+                                            .map(|z| {
+                                                let mut items: Vec<(i64, String)> = z
+                                                    .iter()
+                                                    .filter(|(_, score)| **score <= now_ms)
+                                                    .map(|(m, &s)| (s, m.clone()))
+                                                    .collect();
+                                                items.sort_by(|(sa, ma), (sb, mb)| {
+                                                    sa.cmp(sb).then_with(|| ma.cmp(mb))
+                                                });
+                                                items
+                                                    .into_iter()
+                                                    .take(reclaim_limit)
+                                                    .map(|(_, m)| m)
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        for member in expired {
+                                            if st
+                                                .strings
+                                                .contains_key(&format!("{entry_prefix}{member}"))
+                                            {
+                                                if st.fail_next_reclaim_zadd_oom {
+                                                    st.fail_next_reclaim_zadd_oom = false;
+                                                    oom_abort = true;
+                                                    break;
+                                                }
+                                                st.zsets
+                                                    .entry(keys[0].clone())
+                                                    .or_default()
+                                                    .entry(member.clone())
+                                                    .or_insert(now_ms);
+                                            }
+                                            if let Some(z) = st.zsets.get_mut(&keys[1]) {
+                                                z.remove(&member);
+                                            }
+                                            if let Some(h) = st.hashes.get_mut(&keys[2]) {
+                                                h.remove(&member);
+                                            }
+                                        }
+                                        let candidates = if oom_abort {
+                                            Vec::new()
+                                        } else {
+                                            st.zrange_members(&keys[0], scan_limit)
+                                        };
+                                        let mut tuples: Vec<Vec<u8>> = Vec::new();
                                         for member in candidates {
                                             if tuples.len() / 3 >= claim_limit {
                                                 break;
@@ -1182,7 +1241,7 @@ mod stateful_backlog_resp_tests {
                                                 st.zsets
                                                     .entry(keys[1].clone())
                                                     .or_default()
-                                                    .insert(member.clone(), i64::MAX / 2);
+                                                    .insert(member.clone(), deadline_ms);
                                                 st.hashes
                                                     .entry(keys[2].clone())
                                                     .or_default()
@@ -1224,6 +1283,7 @@ mod stateful_backlog_resp_tests {
                                         let max_entries: usize =
                                             std::str::from_utf8(&argv[2]).unwrap().parse().unwrap();
                                         let mut out = Vec::new();
+                                        let mut evicted_count = 0i64;
                                         let mut oom_abort = false;
                                         let mut idx = 3;
                                         while idx < argv.len() {
@@ -1270,6 +1330,7 @@ mod stateful_backlog_resp_tests {
                                                             {
                                                                 h.remove(&qid_str);
                                                             }
+                                                            evicted_count += 1;
                                                         }
                                                     }
                                                     if st.fail_next_quarantine_hset_oom {
@@ -1295,15 +1356,15 @@ mod stateful_backlog_resp_tests {
                                                         .or_default()
                                                         .insert(qid, meta.clone());
                                                 }
-                                                if let Some(h) = st.hashes.get_mut(&keys[1]) {
-                                                    h.remove(&member);
-                                                }
-                                                if let Some(z) = st.zsets.get_mut(&keys[0]) {
-                                                    z.remove(&member);
-                                                }
                                                 let full_key = format!("{entry_prefix}{member}");
                                                 match st.strings.get(&full_key) {
                                                     None => {
+                                                        if let Some(h) = st.hashes.get_mut(&keys[1]) {
+                                                            h.remove(&member);
+                                                        }
+                                                        if let Some(z) = st.zsets.get_mut(&keys[0]) {
+                                                            z.remove(&member);
+                                                        }
                                                         if let Some(z) = st.zsets.get_mut(&keys[2])
                                                         {
                                                             z.remove(&member);
@@ -1312,6 +1373,12 @@ mod stateful_backlog_resp_tests {
                                                     }
                                                     Some(cur) if cur == encoded => {
                                                         st.strings.remove(&full_key);
+                                                        if let Some(h) = st.hashes.get_mut(&keys[1]) {
+                                                            h.remove(&member);
+                                                        }
+                                                        if let Some(z) = st.zsets.get_mut(&keys[0]) {
+                                                            z.remove(&member);
+                                                        }
                                                         if let Some(z) = st.zsets.get_mut(&keys[2])
                                                         {
                                                             z.remove(&member);
@@ -1322,8 +1389,14 @@ mod stateful_backlog_resp_tests {
                                                         st.zsets
                                                             .entry(keys[2].clone())
                                                             .or_default()
-                                                            .entry(member)
+                                                            .entry(member.clone())
                                                             .or_insert(now);
+                                                        if let Some(h) = st.hashes.get_mut(&keys[1]) {
+                                                            h.remove(&member);
+                                                        }
+                                                        if let Some(z) = st.zsets.get_mut(&keys[0]) {
+                                                            z.remove(&member);
+                                                        }
                                                         out.push(2);
                                                     }
                                                 }
@@ -1334,6 +1407,7 @@ mod stateful_backlog_resp_tests {
                                             b"-OOM command not allowed when used memory > 'maxmemory'.\r\n"
                                                 .to_vec()
                                         } else {
+                                            out.push(evicted_count);
                                             let mut resp =
                                                 format!("*{}\r\n", out.len()).into_bytes();
                                             for v in out {
@@ -1344,8 +1418,56 @@ mod stateful_backlog_resp_tests {
                                             resp
                                         }
                                     } else if numkeys == 3 && keys[1].ends_with("leases") {
-                                        // ACK_SCRIPT / ACK_MULTI_SCRIPT
-                                        if argv.len() == 5 {
+                                        // RELEASE_SCRIPT / ACK_SCRIPT / ACK_MULTI_SCRIPT / RELEASE_MULTI_SCRIPT
+                                        if argv.len() == 4
+                                            && argv[3]
+                                                .starts_with(b"dbproxy:snapshot-backlog:entry:")
+                                        {
+                                            // RELEASE_SCRIPT: ZADD pending NX BEFORE HDEL/ZREM
+                                            let member =
+                                                String::from_utf8(argv[0].clone()).unwrap();
+                                            let lease = &argv[1];
+                                            let now: i64 = std::str::from_utf8(&argv[2])
+                                                .unwrap()
+                                                .parse()
+                                                .unwrap();
+                                            let entry_prefix =
+                                                std::str::from_utf8(&argv[3]).unwrap();
+                                            let matches_lease = st
+                                                .hashes
+                                                .get(&keys[1])
+                                                .and_then(|h| h.get(&member))
+                                                .is_some_and(|cur| cur == lease);
+                                            if !matches_lease {
+                                                b":0\r\n".to_vec()
+                                            } else if st
+                                                .strings
+                                                .contains_key(&format!("{entry_prefix}{member}"))
+                                                && st.fail_next_release_zadd_oom
+                                            {
+                                                st.fail_next_release_zadd_oom = false;
+                                                b"-OOM command not allowed when used memory > 'maxmemory'.\r\n"
+                                                    .to_vec()
+                                            } else {
+                                                if st.strings.contains_key(&format!(
+                                                    "{entry_prefix}{member}"
+                                                )) {
+                                                    st.zsets
+                                                        .entry(keys[2].clone())
+                                                        .or_default()
+                                                        .entry(member.clone())
+                                                        .or_insert(now);
+                                                }
+                                                if let Some(h) = st.hashes.get_mut(&keys[1]) {
+                                                    h.remove(&member);
+                                                }
+                                                if let Some(z) = st.zsets.get_mut(&keys[0]) {
+                                                    z.remove(&member);
+                                                }
+                                                b":1\r\n".to_vec()
+                                            }
+                                        } else if argv.len() == 5 {
+                                            // ACK_SCRIPT
                                             let lease = &argv[0];
                                             let member =
                                                 String::from_utf8(argv[1].clone()).unwrap();
@@ -1364,25 +1486,39 @@ mod stateful_backlog_resp_tests {
                                             let code = if !matches_lease {
                                                 0
                                             } else {
-                                                if let Some(h) = st.hashes.get_mut(&keys[1]) {
-                                                    h.remove(&member);
-                                                }
-                                                if let Some(z) = st.zsets.get_mut(&keys[0]) {
-                                                    z.remove(&member);
-                                                }
                                                 let full_key = format!("{entry_prefix}{member}");
                                                 match st.strings.get(&full_key) {
-                                                    None => 1,
+                                                    None => {
+                                                        if let Some(h) = st.hashes.get_mut(&keys[1]) {
+                                                            h.remove(&member);
+                                                        }
+                                                        if let Some(z) = st.zsets.get_mut(&keys[0]) {
+                                                            z.remove(&member);
+                                                        }
+                                                        1
+                                                    }
                                                     Some(cur) if cur == encoded => {
                                                         st.strings.remove(&full_key);
+                                                        if let Some(h) = st.hashes.get_mut(&keys[1]) {
+                                                            h.remove(&member);
+                                                        }
+                                                        if let Some(z) = st.zsets.get_mut(&keys[0]) {
+                                                            z.remove(&member);
+                                                        }
                                                         1
                                                     }
                                                     Some(_) => {
                                                         st.zsets
                                                             .entry(keys[2].clone())
                                                             .or_default()
-                                                            .entry(member)
+                                                            .entry(member.clone())
                                                             .or_insert(now);
+                                                        if let Some(h) = st.hashes.get_mut(&keys[1]) {
+                                                            h.remove(&member);
+                                                        }
+                                                        if let Some(z) = st.zsets.get_mut(&keys[0]) {
+                                                            z.remove(&member);
+                                                        }
                                                         2
                                                     }
                                                 }
@@ -1743,10 +1879,9 @@ mod stateful_backlog_resp_tests {
         // A was committed & ACKed in v0.7.6 (so Redis has NO entry and NO req: key for A).
         let write_a = snap("v076-acked-A", "hero-upgrade", b"old-acked-A", 10);
         let seeded = backlog
-            .seed_committed_idempotency_requests(&[crate::CommittedIdempotencyRecord {
-                request: write_a.clone(),
-                remaining_ttl_ms: 60_000,
-            }])
+            .seed_committed_idempotency_requests(&[
+                crate::CommittedIdempotencyRecord::from_snapshot_write(&write_a, 60_000).unwrap(),
+            ])
             .await
             .unwrap();
         assert_eq!(seeded, 1);
@@ -1932,5 +2067,343 @@ mod stateful_backlog_resp_tests {
         assert!(leases.is_empty());
         assert_eq!(claim_quarantined, vec![SnapshotBacklogAck::Removed]);
         assert_eq!(backlog.stats().await.unwrap().quarantined, 1);
+    }
+
+    #[test]
+    fn sha1_hex_matches_nist_rfc3174_vectors_and_parse_entry_fingerprint_parity() {
+        // RFC 3174 / NIST FIPS 180-4 SHA-1 test vectors
+        assert_eq!(
+            crate::backlog::sha1_hex(b""),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+        assert_eq!(
+            crate::backlog::sha1_hex(b"abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            crate::backlog::sha1_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        assert_eq!(
+            crate::backlog::sha1_hex(&vec![b'a'; 1_000_000]),
+            "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
+        );
+        // Padding boundary lengths (55, 56, 63, 64 bytes)
+        assert_eq!(
+            crate::backlog::sha1_hex(&[b'x'; 55]),
+            "cef734ba81a024479e09eb5a75b6ddae62e6abf1"
+        );
+        assert_eq!(
+            crate::backlog::sha1_hex(&[b'x'; 56]),
+            "901305367c259952f4e7af8323f480d59f81335b"
+        );
+        assert_eq!(
+            crate::backlog::sha1_hex(&[b'x'; 63]),
+            "0ddc4e0cccd9a12850deb5abb0853a4425559fec"
+        );
+        assert_eq!(
+            crate::backlog::sha1_hex(&[b'x'; 64]),
+            "bb2fa3ee7afb9f54c6dfb5d021f14b1ffe40c163"
+        );
+
+        // Rust snapshot_write_fingerprint must match parse_entry_mock (Lua redis.sha1hex)
+        // byte-for-byte for both short (<251) and long (>=251) request IDs.
+        for req_len in [1usize, 36, 250, 300] {
+            let req_id = "r".repeat(req_len);
+            let write = snap(&req_id, "hero-parity", b"payload-bytes-for-sha1", 42);
+            let rust_fp = crate::backlog::snapshot_write_fingerprint(&write).unwrap();
+            let encoded =
+                bincode::serde::encode_to_vec(&write, bincode::config::standard()).unwrap();
+            let (parsed_id, mock_fp, _) = parse_entry_mock(&encoded).unwrap();
+            assert_eq!(parsed_id, req_id);
+            assert_eq!(rust_fp.len(), 40);
+            assert_eq!(rust_fp, mock_fp);
+        }
+    }
+
+    #[test]
+    fn lua_scripts_enforce_crash_safe_write_ordering_invariants() {
+        // 1. Expired reclaim in CLAIM_SCRIPT & CLAIM_MULTI_SCRIPT: ZADD pending NX BEFORE ZREM/HDEL.
+        for (name, script) in [
+            ("CLAIM_SCRIPT", crate::backlog::CLAIM_SCRIPT),
+            ("CLAIM_MULTI_SCRIPT", crate::backlog::CLAIM_MULTI_SCRIPT),
+        ] {
+            let loop_start = script
+                .find("for _, member in ipairs(expired)")
+                .unwrap_or_else(|| panic!("{name} missing expired reclaim loop"));
+            let loop_end = script[loop_start..]
+                .find("\nend")
+                .map(|off| loop_start + off)
+                .unwrap();
+            let expired_block = &script[loop_start..loop_end];
+            let zadd_pos = expired_block
+                .find("ZADD', KEYS[1], 'NX'")
+                .unwrap_or_else(|| panic!("{name} expired loop missing ZADD pending NX"));
+            let zrem_pos = expired_block
+                .find("ZREM', KEYS[2], member")
+                .unwrap_or_else(|| panic!("{name} expired loop missing ZREM processing"));
+            let hdel_pos = expired_block
+                .find("HDEL', KEYS[3], member")
+                .unwrap_or_else(|| panic!("{name} expired loop missing HDEL lease"));
+            assert!(
+                zadd_pos < zrem_pos && zadd_pos < hdel_pos,
+                "{name} must ZADD pending NX before ZREM processing / HDEL lease"
+            );
+        }
+
+        // 2. RELEASE_SCRIPT & RELEASE_MULTI_SCRIPT: ZADD pending NX BEFORE HDEL/ZREM.
+        for (name, script) in [
+            ("RELEASE_SCRIPT", crate::backlog::RELEASE_SCRIPT),
+            ("RELEASE_MULTI_SCRIPT", crate::backlog::RELEASE_MULTI_SCRIPT),
+        ] {
+            let zadd_pos = script
+                .find("ZADD', KEYS[3], 'NX'")
+                .unwrap_or_else(|| panic!("{name} missing ZADD pending NX"));
+            let hdel_pos = script
+                .find("HDEL', KEYS[2]")
+                .unwrap_or_else(|| panic!("{name} missing HDEL lease"));
+            let zrem_pos = script
+                .find("ZREM', KEYS[1]")
+                .unwrap_or_else(|| panic!("{name} missing ZREM processing"));
+            assert!(
+                zadd_pos < hdel_pos && zadd_pos < zrem_pos,
+                "{name} must ZADD pending NX before HDEL lease / ZREM processing"
+            );
+        }
+
+        // 3. ACK_SCRIPT, ACK_MULTI_SCRIPT, QUARANTINE_MULTI_SCRIPT superseded branch:
+        //    ZADD pending NX BEFORE HDEL lease / ZREM processing.
+        for (name, script) in [
+            ("ACK_SCRIPT", crate::backlog::ACK_SCRIPT),
+            ("ACK_MULTI_SCRIPT", crate::backlog::ACK_MULTI_SCRIPT),
+            (
+                "QUARANTINE_MULTI_SCRIPT",
+                crate::backlog::QUARANTINE_MULTI_SCRIPT,
+            ),
+        ] {
+            let zadd_pos = script
+                .rfind("ZADD', KEYS[3], 'NX'")
+                .unwrap_or_else(|| panic!("{name} missing superseded ZADD pending NX"));
+            let tail = &script[zadd_pos..];
+            let hdel_pos = tail.find("HDEL', KEYS[2]").unwrap_or_else(|| {
+                panic!("{name} superseded branch missing HDEL lease after ZADD")
+            });
+            let zrem_pos = tail.find("ZREM', KEYS[1]").unwrap_or_else(|| {
+                panic!("{name} superseded branch missing ZREM processing after ZADD")
+            });
+            assert!(
+                hdel_pos > 0 && zrem_pos > 0,
+                "{name} must clear processing/lease after ZADD pending NX in superseded branch"
+            );
+        }
+
+        // 4. ENQUEUE_BATCH_SCRIPT: displaced_fp first-pass precheck before conflict loop.
+        let enqueue = crate::backlog::ENQUEUE_BATCH_SCRIPT;
+        let displaced_init = enqueue
+            .find("local displaced_fp = {}")
+            .expect("ENQUEUE_BATCH_SCRIPT must build displaced_fp table");
+        let displaced_fill = enqueue
+            .find("displaced_fp[prev_rk] = prev_fp")
+            .expect("ENQUEUE_BATCH_SCRIPT must populate displaced_fp in first pass");
+        let conflict_check = enqueue
+            .find("elseif check_conflict(entry_key, fp, request_key, displaced_fp)")
+            .expect("ENQUEUE_BATCH_SCRIPT must consult displaced_fp in conflict pass");
+        assert!(
+            displaced_init < displaced_fill && displaced_fill < conflict_check,
+            "ENQUEUE_BATCH_SCRIPT must collect displaced_fp before checking conflicts"
+        );
+
+        // 5. ENQUEUE_BATCH_SCRIPT backfill: ZADD pending NX before C: marker SET in every backfill site.
+        for backfill_site in [
+            "redis.call('SET', prev_rk, 'C:' .. prev_fp .. ':' .. prev_seq_text, 'PX', retention_ms)",
+            "redis.call('SET', request_key, 'C:' .. prev_fp .. ':' .. prev_seq_text, 'PX', retention_ms)",
+        ] {
+            let mut search_from = 0usize;
+            let mut found = 0usize;
+            while let Some(rel) = enqueue[search_from..].find(backfill_site) {
+                let pos = search_from + rel;
+                let window_start = pos.saturating_sub(140);
+                let preceding = &enqueue[window_start..pos];
+                assert!(
+                    preceding.contains("redis.call('ZADD', KEYS[1], 'NX', score, member)"),
+                    "ENQUEUE_BATCH_SCRIPT must ZADD pending NX immediately before backfill marker write: {backfill_site}"
+                );
+                found += 1;
+                search_from = pos + backfill_site.len();
+            }
+            assert!(found > 0, "expected backfill marker site: {backfill_site}");
+        }
+
+        // 6. QUARANTINE_MULTI_SCRIPT: deterministic qid + LREM + RPUSH before HSET.
+        let quarantine = crate::backlog::QUARANTINE_MULTI_SCRIPT;
+        let qid_pos = quarantine
+            .find("local qid = member .. ':' .. lease")
+            .expect("QUARANTINE_MULTI_SCRIPT must compute deterministic qid");
+        let lrem_pos = quarantine
+            .find("redis.call('LREM', KEYS[7], 0, qid)")
+            .expect("QUARANTINE_MULTI_SCRIPT must deduplicate qid with LREM");
+        let rpush_pos = quarantine
+            .find("redis.call('RPUSH', KEYS[7], qid)")
+            .expect("QUARANTINE_MULTI_SCRIPT must track qid with RPUSH");
+        let hset_payload_pos = quarantine
+            .find("redis.call('HSET', KEYS[4], qid, encoded)")
+            .expect("QUARANTINE_MULTI_SCRIPT must HSET payload");
+        let hset_meta_pos = quarantine
+            .find("redis.call('HSET', KEYS[5], qid, meta)")
+            .expect("QUARANTINE_MULTI_SCRIPT must HSET meta");
+        assert!(
+            qid_pos < lrem_pos
+                && lrem_pos < rpush_pos
+                && rpush_pos < hset_payload_pos
+                && hset_payload_pos < hset_meta_pos,
+            "QUARANTINE_MULTI_SCRIPT must order deterministic qid -> LREM -> RPUSH -> HSET payloads -> HSET meta"
+        );
+    }
+
+    #[tokio::test]
+    async fn zadd_failure_during_expired_reclaim_or_release_preserves_processing_lease_for_recovery()
+     {
+        let (url, state) = start_stateful_redis(false).await;
+        let backlog = RedisSnapshotBacklog::connect(&url).await.unwrap();
+
+        let item = snap("reclaim-oom-1", "hero-reclaim", b"important-state", 10);
+        let member = RedisSnapshotBacklog::member(&item.record);
+        backlog.enqueue(item).await.unwrap();
+        let lease = backlog.claim(5_000).await.unwrap().unwrap();
+        assert_eq!(lease.request.request_id, "reclaim-oom-1");
+
+        // Case 1: release() fails on ZADD pending NX (-OOM) -> lease MUST remain in processing & leases.
+        state.lock().unwrap().fail_next_release_zadd_oom = true;
+        assert!(backlog.release(&lease).await.is_err());
+        {
+            let st = state.lock().unwrap();
+            assert!(
+                st.zsets["dbproxy:snapshot-backlog:processing"].contains_key(&member),
+                "failed release ZADD must leave member in processing"
+            );
+            assert!(
+                st.hashes["dbproxy:snapshot-backlog:leases"].contains_key(&member),
+                "failed release ZADD must leave lease in leases hash"
+            );
+        }
+
+        // Advance Redis clock past the 5s lease deadline to exercise expired reclaim.
+        {
+            let mut st = state.lock().unwrap();
+            st.clock_us += 10_000_000;
+            st.fail_next_reclaim_zadd_oom = true;
+        }
+        // Case 2: expired reclaim inside claim() fails on ZADD pending NX (-OOM) -> lease stays in processing!
+        assert!(backlog.claim(30_000).await.is_err());
+        {
+            let st = state.lock().unwrap();
+            assert!(
+                st.zsets["dbproxy:snapshot-backlog:processing"].contains_key(&member),
+                "failed expired-reclaim ZADD must leave member in processing"
+            );
+            assert!(
+                st.hashes["dbproxy:snapshot-backlog:leases"].contains_key(&member),
+                "failed expired-reclaim ZADD must leave lease in leases hash"
+            );
+        }
+
+        // Subsequent claim recovers the expired lease and delivers the exact record cleanly.
+        let recovered = backlog
+            .claim(30_000)
+            .await
+            .unwrap()
+            .expect("subsequent claim after ZADD OOM recovery must still deliver the record");
+        assert_eq!(recovered.request.request_id, "reclaim-oom-1");
+        assert_eq!(recovered.request.payload, b"important-state");
+    }
+
+    #[tokio::test]
+    async fn startup_backfill_paginates_past_50000_rows_without_truncation_or_payload_transfer() {
+        let (url, state) = start_stateful_redis(false).await;
+        let backlog = RedisSnapshotBacklog::connect(&url).await.unwrap();
+
+        // Prepare >50,000 committed receipts (50,050 rows), with item #50,001 (index 50_000) being
+        // a real SnapshotWrite `A` carrying a large payload so we verify:
+        // 1) NO silent 50,000-row cap — item #50,001 and #50,050 are both seeded;
+        // 2) Short byte-budgeted pages (scanned_rows < limit with has_more = true) keep paging;
+        // 3) Zero raw payload is ever sent to Redis EVAL (each EVAL arg chunk stays tiny);
+        // 4) Late retry of A (#50,001) cannot overwrite newer accepted B!
+        let total_rows = 50_050usize;
+        let target_idx = 50_000usize; // 50,001st row
+        let write_a = snap("v076-row-50001", "hero-50001", &vec![b'A'; 65_536], 10);
+        let record_a =
+            crate::CommittedIdempotencyRecord::from_snapshot_write(&write_a, 60_000).unwrap();
+        let dummy_fp = "0123456789abcdef0123456789abcdef01234567".to_string();
+
+        let mut offset = 0usize;
+        let seeded = backlog
+            .backfill_committed_idempotency_with(|cursor, limit| {
+                if offset == 0 {
+                    assert!(cursor.is_none());
+                } else {
+                    assert!(cursor.is_some());
+                }
+                // Simulate a byte-budgeted short page on the first page (16 rows < limit 256)
+                // to prove pagination follows `has_more` rather than stopping on short pages.
+                let page_len = if offset == 0 {
+                    16usize
+                } else {
+                    (limit as usize).min(total_rows - offset)
+                };
+                let start = offset;
+                let end = start + page_len;
+                offset = end;
+                let mut records = Vec::with_capacity(page_len);
+                for idx in start..end {
+                    if idx == target_idx {
+                        records.push(record_a.clone());
+                    } else {
+                        records.push(crate::CommittedIdempotencyRecord {
+                            request_id: format!("req-backfill-{idx}"),
+                            fingerprint: dummy_fp.clone(),
+                            remaining_ttl_ms: 60_000,
+                        });
+                    }
+                }
+                let next_cursor = records.last().map(|r| {
+                    (
+                        UNIX_EPOCH + Duration::from_secs((total_rows - end + 1) as u64),
+                        r.request_id.clone(),
+                    )
+                });
+                let has_more = end < total_rows;
+                async move {
+                    Ok(crate::CommittedIdempotencyPage {
+                        records,
+                        next_cursor,
+                        scanned_rows: page_len,
+                        has_more,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            seeded, total_rows,
+            "startup backfill must seed all {total_rows} rows with no silent 50k truncation"
+        );
+        // Each 256-entry SEED EVAL carries only (request_key, 40-char fp, ttl_ms) (~25 KiB max),
+        // never the 64 KiB payload of write_a!
+        assert!(
+            state.lock().unwrap().max_seed_eval_bytes < 32 * 1024,
+            "SEED_IDEMPOTENCY_SCRIPT must not transmit snapshot payloads to Redis (max eval bytes = {})",
+            state.lock().unwrap().max_seed_eval_bytes
+        );
+
+        // Enqueue newer B for hero-50001, then replay late retry of A (#50,001).
+        let write_b = snap("v077-new-B-50001", "hero-50001", b"newer-B-wins", 20);
+        backlog.enqueue(write_b).await.unwrap();
+        backlog.enqueue(write_a).await.unwrap();
+
+        // Claiming hero-50001 must return B, proving #50,001 was seeded and blocked overwrite!
+        let lease = backlog.claim(30_000).await.unwrap().unwrap();
+        assert_eq!(lease.request.request_id, "v077-new-B-50001");
+        assert_eq!(lease.request.payload, b"newer-B-wins");
     }
 }

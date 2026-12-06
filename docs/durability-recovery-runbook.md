@@ -94,6 +94,8 @@ powershell -ExecutionPolicy Bypass -File tools/local_laptop.ps1 down
 
 `requested_at` 保留本轮未完成修复的首次入队时间。普通提交只合并最高目标，不重置退避、死信或有效租约；修复成功覆盖目标后删除任务。运维确认根因已修复后，`requeue_dead_letter` 才重置失败计数和可用时间、清理旧租约并分配新 token。全局 `dbproxy_cache_repair_lease_seq` 不随任务删除或清理重置。
 
+> **v0.7.6 -> v0.7.7 升级补充**：禁止 v0.7.6 与 v0.7.7 写入节点混跑同一 Redis backlog 队列，升级前须先停止旧入口并排空 backlog 再启动 v0.7.7 执行完整窗口幂等回填；`storage.cacheEmbeddedRevision` 默认 `false`，仅在全量升级后开启，回滚前须改回 `false` 并等待 TTL 过期或清理 `dbproxy:snapshot-cache:*`。详见 [v0.7.6 -> v0.7.7 升级与回滚步骤](redis-durability-budget.md#v076---v077-升级与回滚步骤)。
+
 ## 积压与死信处理
 
 Outbox 死信告警表示该 `(publisher_id, destination, partition_key)` 排序组会持续停止后续投递，直到原事件被处理并完成发布；其他 producer 只有共用这三个值时才同样受阻。同 destination 下其他 partition 不受这一死信阻塞。先 inspect 定位原事件、检查持久路由和 publisher 失败原因，修复根因后通过要求 operator/reason 的审计管理工具重试原 event_id。不得跳过、删除或伪造 published_at 来消除告警。

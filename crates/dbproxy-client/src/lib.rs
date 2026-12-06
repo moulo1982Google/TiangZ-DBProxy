@@ -1018,7 +1018,12 @@ impl DbProxyClient {
                     Err(
                         ClientError::ConnectTimeout
                         | ClientError::ConnectionUnusable
-                        | ClientError::InvalidConfig(_),
+                        | ClientError::InvalidConfig(_)
+                        | ClientError::Protocol(_)
+                        | ClientError::Remote(RemoteError {
+                            code: wire::ErrorCode::Unauthorized | wire::ErrorCode::ProtocolMismatch,
+                            ..
+                        }),
                     ) if budget.may_have_sent() => Err(first_error),
                     Err(error) => Err(error),
                 }
@@ -1027,9 +1032,9 @@ impl DbProxyClient {
         }
     }
 
-    /// 当前连接失效时换到下一个候选地址；保留轮询游标并按剩余非当前候选均分连接超时，防止挂起节点永久阻断后续候选。
+    /// 当前连接失效时换到下一个候选地址；保留轮询游标并按所有剩余候选均分连接超时，防止挂起节点永久阻断后续或已恢复的原候选。
     /// Replace an unusable connection with the next candidate; advances a persistent failover cursor and
-    /// splits remaining budget across remaining non-current candidates so one hung endpoint cannot starve later ones.
+    /// splits remaining budget across all remaining candidates so one hung endpoint cannot starve later or recovered endpoints.
     #[cfg(test)]
     async fn reconnect_next(&self, deadline: tokio::time::Instant) -> Result<(), ClientError> {
         self.reconnect_next_inner(deadline)
@@ -1057,23 +1062,9 @@ impl DbProxyClient {
         }
         let current_index = current.endpoint_index;
         let start_index = self.next_candidate.load(Ordering::Acquire) % candidates.len();
-        let mut order = Vec::with_capacity(candidates.len());
-        let non_current_count;
-        if candidates.len() > 1 {
-            for step in 0..candidates.len() {
-                let endpoint_index = (start_index + step) % candidates.len();
-                if endpoint_index != current_index {
-                    order.push(endpoint_index);
-                }
-            }
-            non_current_count = order.len();
-            if current_index < candidates.len() {
-                order.push(current_index);
-            }
-        } else {
-            order.push(0);
-            non_current_count = 1;
-        }
+        let order: Vec<usize> = (0..candidates.len())
+            .map(|step| (start_index + step) % candidates.len())
+            .collect();
         let mut last_error = None;
         let mut last_rejection = None;
         let mut slice_clamped_timeout = false;
@@ -1086,11 +1077,7 @@ impl DbProxyClient {
             if remaining.is_zero() {
                 return Err(ReconnectError::BudgetExhausted);
             }
-            let remaining_for_slice = if step < non_current_count {
-                (non_current_count - step) as u32
-            } else {
-                1
-            };
+            let remaining_for_slice = (order.len() - step) as u32;
             let slice = remaining
                 .checked_div(remaining_for_slice)
                 .unwrap_or(remaining)

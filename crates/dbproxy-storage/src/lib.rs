@@ -786,12 +786,34 @@ impl SnapshotCacheConfig {
     }
 }
 
-/// One committed unconditional `dbproxy_idempotency` row eligible for Redis backlog
-/// deduplication backfill across rolling upgrades from v0.7.6.
+/// Default per-page byte budget for startup PostgreSQL idempotency backfill queries (4 MiB).
+pub const IDEMPOTENCY_BACKFILL_PAGE_BYTE_BUDGET: i64 = 4 * 1024 * 1024;
+
+/// One committed unconditional `dbproxy_idempotency` receipt eligible for Redis backlog
+/// deduplication backfill across upgrades from v0.7.6.
+/// Stores only the 40-char SHA-1 fingerprint so full snapshot payloads are never retained in memory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommittedIdempotencyRecord {
-    pub request: SnapshotWrite,
+    pub request_id: String,
+    /// 40-char lowercase hex SHA-1 digest of the bincode-encoded `SnapshotWrite` bytes
+    /// after the leading `request_id` string, matching Lua `parse_entry` (`redis.sha1hex`).
+    pub fingerprint: String,
     pub remaining_ttl_ms: u64,
+}
+
+impl CommittedIdempotencyRecord {
+    /// Compute a compact fingerprint record from a `SnapshotWrite` without retaining its payload.
+    pub fn from_snapshot_write(
+        request: &SnapshotWrite,
+        remaining_ttl_ms: u64,
+    ) -> Result<Self, StorageError> {
+        let fingerprint = crate::backlog::snapshot_write_fingerprint(request)?;
+        Ok(Self {
+            request_id: request.request_id.clone(),
+            fingerprint,
+            remaining_ttl_ms,
+        })
+    }
 }
 
 /// Paginated result returned by [`PostgresSnapshotStore::load_recent_queued_idempotency_page`].
@@ -800,6 +822,7 @@ pub struct CommittedIdempotencyPage {
     pub records: Vec<CommittedIdempotencyRecord>,
     pub next_cursor: Option<(SystemTime, String)>,
     pub scanned_rows: usize,
+    pub has_more: bool,
 }
 
 /// Complete Redis read/cache policy for a tiered PostgreSQL + Redis store.
@@ -1827,16 +1850,35 @@ impl PostgresSnapshotStore {
         PostgresOutboxQueue::new(Arc::clone(&self.client))
     }
 
-    /// Query one bounded page of recent committed unconditional (`expected_revision IS NULL`)
+    /// Query one byte-budgeted page of recent committed unconditional (`expected_revision IS NULL`)
     /// `dbproxy_idempotency` rows within `retention`, ordered newest-first for startup Redis
     /// deduplication backfill across upgrades from v0.7.6.
+    /// Computes each row's 40-char SHA-1 fingerprint immediately while scanning and drops `payload`
+    /// without accumulating snapshot payloads in memory.
     pub async fn load_recent_queued_idempotency_page(
         &self,
         retention: Duration,
         after: Option<&(SystemTime, String)>,
         limit: i64,
     ) -> Result<CommittedIdempotencyPage, StorageError> {
-        if limit <= 0 || retention.is_zero() {
+        self.load_recent_queued_idempotency_page_with_budget(
+            retention,
+            after,
+            limit,
+            IDEMPOTENCY_BACKFILL_PAGE_BYTE_BUDGET,
+        )
+        .await
+    }
+
+    /// Same as [`Self::load_recent_queued_idempotency_page`] with an explicit per-page byte budget.
+    pub async fn load_recent_queued_idempotency_page_with_budget(
+        &self,
+        retention: Duration,
+        after: Option<&(SystemTime, String)>,
+        limit: i64,
+        max_page_bytes: i64,
+    ) -> Result<CommittedIdempotencyPage, StorageError> {
+        if limit <= 0 || retention.is_zero() || max_page_bytes <= 0 {
             return Ok(CommittedIdempotencyPage::default());
         }
         let retention_secs = retention.as_secs_f64();
@@ -1855,6 +1897,45 @@ impl PostgresSnapshotStore {
         let rows = client
             .query(
                 r#"
+WITH candidates AS (
+    SELECT
+        request_id,
+        namespace,
+        record_key,
+        schema_name,
+        schema_version,
+        payload,
+        updated_at_unix_ms,
+        recorded_at,
+        GREATEST(
+            1,
+            FLOOR(
+                EXTRACT(
+                    EPOCH FROM (
+                        (recorded_at + make_interval(secs => $1::double precision)) - clock_timestamp()
+                    )
+                ) * 1000.0
+            )
+        )::BIGINT AS remaining_ttl_ms
+    FROM dbproxy_idempotency
+    WHERE recorded_at >= statement_timestamp() - make_interval(secs => $1::double precision)
+      AND expected_revision IS NULL
+      AND revision > 0
+      AND ($2::TIMESTAMPTZ IS NULL OR (recorded_at, request_id) < ($2, $3))
+    ORDER BY recorded_at DESC, request_id DESC
+    LIMIT $4
+),
+budgeted AS (
+    SELECT
+        *,
+        ROW_NUMBER() OVER (ORDER BY recorded_at DESC, request_id DESC) AS rn,
+        COUNT(*) OVER () AS candidate_count,
+        SUM(octet_length(payload)::BIGINT + 256) OVER (
+            ORDER BY recorded_at DESC, request_id DESC
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS cumulative_bytes
+    FROM candidates
+)
 SELECT
     request_id,
     namespace,
@@ -1864,33 +1945,25 @@ SELECT
     payload,
     updated_at_unix_ms,
     recorded_at,
-    GREATEST(
-        1,
-        FLOOR(
-            EXTRACT(
-                EPOCH FROM (
-                    (recorded_at + make_interval(secs => $1::double precision)) - clock_timestamp()
-                )
-            ) * 1000.0
-        )
-    )::BIGINT AS remaining_ttl_ms
-FROM dbproxy_idempotency
-WHERE recorded_at >= statement_timestamp() - make_interval(secs => $1::double precision)
-  AND expected_revision IS NULL
-  AND revision > 0
-  AND ($2::TIMESTAMPTZ IS NULL OR (recorded_at, request_id) < ($2, $3))
+    remaining_ttl_ms,
+    candidate_count
+FROM budgeted
+WHERE rn = 1 OR cumulative_bytes <= $5
 ORDER BY recorded_at DESC, request_id DESC
-LIMIT $4
 "#,
                 &[
                     &retention_secs,
                     &after_recorded_at,
                     &after_request_id,
                     &limit,
+                    &max_page_bytes,
                 ],
             )
             .await?;
         let scanned_rows = rows.len();
+        let candidate_count = rows.first().map(|row| row.get::<_, i64>(9)).unwrap_or(0);
+        let has_more = scanned_rows > 0
+            && ((scanned_rows as i64) < candidate_count || candidate_count >= limit);
         let mut records = Vec::with_capacity(scanned_rows);
         let mut next_cursor = None;
         for row in rows {
@@ -1933,15 +2006,19 @@ LIMIT $4
                 tracing::warn!(request_id = %request.request_id, %error, "skipping invalid persisted snapshot receipt during idempotency backfill");
                 continue;
             }
-            records.push(CommittedIdempotencyRecord {
-                request,
-                remaining_ttl_ms,
-            });
+            // Compute the 40-char SHA-1 fingerprint immediately and drop `request` (and its payload).
+            match CommittedIdempotencyRecord::from_snapshot_write(&request, remaining_ttl_ms) {
+                Ok(compact) => records.push(compact),
+                Err(error) => {
+                    tracing::warn!(request_id = %request.request_id, %error, "skipping snapshot receipt that failed fingerprinting during idempotency backfill");
+                }
+            }
         }
         Ok(CommittedIdempotencyPage {
             records,
             next_cursor,
             scanned_rows,
+            has_more,
         })
     }
 

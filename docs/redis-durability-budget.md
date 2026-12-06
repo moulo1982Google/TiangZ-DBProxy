@@ -95,3 +95,21 @@ Windows 候选 `0.7.0-rc.2`：工作区全部 target 测试 222 通过、49 项�
 这不是 AOF 单独阶段 p95，也不是无其他负载干扰的吞吐比较；同机当时仍运行旧版本联合基线。有限样本未复现旧 HDD 路径尾延迟，不足以选择统一新默认值，暂保留两秒。
 
 测试中新增的 RESP 替身曾在主动丢弃超时连接后把 Windows `ConnectionAborted` 当作意外 panic；实际写入超时分类及重连断言已通过。替身现在仅将 TCP reset/aborted 视为预期关闭，其他读取错误仍失败。原失败日志保留；修正后的完整工作区重新通过，不归类为服务端数据故障。
+
+## v0.7.6 -> v0.7.7 升级与回滚步骤
+
+### 1. Backlog 幂等去重升级流程（禁止混版本并发写入）
+
+v0.7.7 在 Redis backlog 引入按 `request_id` 维护的去重标记（`dbproxy:snapshot-backlog:request:<len>:<id>`）与启动时 PostgreSQL 幂等回填：启动时按 `(recorded_at, request_id)` 游标以每页 4 MiB 字节预算完整扫描整个 `request_retention` 窗口（无静默条数截断），仅计算并向 Redis 写入 40 字符 SHA-1 指纹（`C:<fp>:0`），不向 Redis 传输快照载荷。
+
+升级必须遵循受控切换，**禁止 v0.7.6 与 v0.7.7 写入节点针对同一 backlog 队列混跑**：
+
+1. 先停止所有 v0.7.6 入口流量，并等待 v0.7.6 backlog worker 排空（或停止 v0.7.6 worker），确保 v0.7.7 启动执行 PostgreSQL 幂等回填扫描后，不再有旧版节点继续 ACK backlog 条目。
+2. 确认无旧版写入端和旧版 worker 存活后，再启动 v0.7.7 节点执行启动回填并恢复流量。
+3. **边界说明**：在 v0.7.6 运行期间被同一 `RecordKey` 合并/覆盖、且在提交到 PostgreSQL 之前已被替换的旧请求，在 `dbproxy_idempotency` 中没有持久回执，启动回填无法重建其标记；这类请求依赖上述“先停旧入口并排空 backlog 再切换”的切换窗口消除迟到旧重试。
+
+### 2. `storage.cacheEmbeddedRevision` 配置切换与回滚要求
+
+- **过渡版本默认值**：v0.7.7 中 `storage.cacheEmbeddedRevision` 默认为 `false`，以保持缓存值编码与 v0.7.6 读取端兼容。
+- **启用方式**：待所有 DBProxy 节点全部升级至 v0.7.7+ 后，再将 `storage.cacheEmbeddedRevision` 设为 `true` 并滚动生效；启用后快照缓存值内嵌 revision 前缀，即使 Redis 独立淘汰了旁路 `:revision` 键，仍可保留版本防护。
+- **回滚要求**：若需要把任意节点降级回 v0.7.6，必须先在所有 v0.7.7 节点将 `storage.cacheEmbeddedRevision` 改回 `false`，并等待缓存 TTL 自然过期或主动清理 `dbproxy:snapshot-cache:*` 后，再启动 v0.7.6 节点（否则 v0.7.6 节点无法解析带内嵌 revision 前缀的缓存值）。

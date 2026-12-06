@@ -832,3 +832,228 @@ async fn save_and_save_multi_reject_invalid_disposition_zero_revision_and_mismat
         }
     }
 }
+
+#[tokio::test]
+async fn two_candidate_failover_recovers_on_primary_when_secondary_hangs_handshake() {
+    let a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a_endpoint = a_listener.local_addr().unwrap().to_string();
+    let a_task = tokio::spawn(async move {
+        // First connection succeeds handshake, reads one request, then drops TCP.
+        let (mut first_stream, _) = a_listener.accept().await.unwrap();
+        let _hello =
+            read_message::<_, wire::ClientFrame>(&mut first_stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+        write_message(
+            &mut first_stream,
+            &wire::ServerFrame {
+                body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                    supports_outbox_relay: true,
+                    accepted: true,
+                    error: None,
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let _dropped_req =
+            read_message::<_, wire::ClientFrame>(&mut first_stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+        drop(first_stream);
+
+        // Primary recovers immediately and serves the retried request on reconnect.
+        let (mut second_stream, _) = a_listener.accept().await.unwrap();
+        let _hello2 =
+            read_message::<_, wire::ClientFrame>(&mut second_stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+        write_message(
+            &mut second_stream,
+            &wire::ServerFrame {
+                body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                    supports_outbox_relay: true,
+                    accepted: true,
+                    error: None,
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let frame =
+            read_message::<_, wire::ClientFrame>(&mut second_stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+        let Some(wire::client_frame::Body::Request(request)) = frame.body else {
+            panic!("expected request on recovered primary");
+        };
+        write_message(
+            &mut second_stream,
+            &wire::ServerFrame {
+                body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                    rpc_id: request.rpc_id,
+                    error: None,
+                    body: Some(wire::response_envelope::Body::LoadSnapshot(
+                        wire::LoadSnapshotResponse { snapshot: None },
+                    )),
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+    });
+
+    // Secondary accepts TCP and never replies to ClientHello (hung handshake).
+    let b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_endpoint = b_listener.local_addr().unwrap().to_string();
+    let b_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = b_listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let observer = Arc::new(CandidateObserver::default());
+    let mut config = candidate_config(vec![a_endpoint, b_endpoint], observer.clone());
+    config.connect_timeout = Duration::from_secs(5);
+    config.request_timeout = Duration::from_millis(600);
+    let client = DbProxyClient::connect(config).await.unwrap();
+
+    let result = timeout(
+        Duration::from_secs(2),
+        client.load(&RecordKey::new("test", "two-candidate-recover").unwrap()),
+    )
+    .await
+    .expect("two-candidate failover past hung B must recover on A within budget");
+    assert!(result.unwrap().is_none());
+
+    let attempts = observer.0.lock().unwrap().clone();
+    assert_eq!(attempts[0], (0, ClientConnectionOutcome::Connected));
+    assert_eq!(attempts[1], (1, ClientConnectionOutcome::Timeout));
+    assert_eq!(attempts[2], (0, ClientConnectionOutcome::Connected));
+    a_task.abort();
+    b_task.abort();
+}
+
+#[tokio::test]
+async fn post_handshake_pre_execution_rejection_on_fallback_preserves_unknown_write_outcome() {
+    for rejection_code in [
+        wire::ErrorCode::Unauthorized,
+        wire::ErrorCode::ProtocolMismatch,
+    ] {
+        let a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_endpoint = a_listener.local_addr().unwrap().to_string();
+        let a_task = tokio::spawn(async move {
+            let (mut stream, _) = a_listener.accept().await.unwrap();
+            let _hello = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_message(
+                &mut stream,
+                &wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                        protocol_version: PROTOCOL_VERSION,
+                        protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                        supports_outbox_relay: true,
+                        accepted: true,
+                        error: None,
+                    })),
+                },
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            // Read SaveSnapshot request so budget.may_have_sent() is true, then drop TCP.
+            let _req = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(stream);
+        });
+
+        // Fallback B completes handshake OK, then rejects the replayed SaveSnapshot pre-execution.
+        let b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_endpoint = b_listener.local_addr().unwrap().to_string();
+        let b_task = tokio::spawn(async move {
+            let (mut stream, _) = b_listener.accept().await.unwrap();
+            let _hello = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_message(
+                &mut stream,
+                &wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                        protocol_version: PROTOCOL_VERSION,
+                        protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                        supports_outbox_relay: true,
+                        accepted: true,
+                        error: None,
+                    })),
+                },
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            let frame = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            let Some(wire::client_frame::Body::Request(request)) = frame.body else {
+                panic!("expected replayed write request on fallback");
+            };
+            write_message(
+                &mut stream,
+                &wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                        rpc_id: request.rpc_id,
+                        error: Some(wire::RpcError {
+                            code: rejection_code as i32,
+                            message: "fallback pre-execution rejection".into(),
+                            ..Default::default()
+                        }),
+                        body: None,
+                    })),
+                },
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+        });
+
+        let observer = Arc::new(CandidateObserver::default());
+        let client =
+            DbProxyClient::connect(candidate_config(vec![a_endpoint, b_endpoint], observer))
+                .await
+                .unwrap();
+
+        let write = SnapshotWrite {
+            request_id: format!("fallback-reject-{rejection_code:?}"),
+            record: RecordKey::new("test", "fallback-reject").unwrap(),
+            schema: "test.snapshot".to_string(),
+            schema_version: 1,
+            payload: b"hello".to_vec(),
+            expected_revision: Some(Revision::ZERO),
+            updated_at_unix_ms: 1,
+        };
+        let error = client.save(write).await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::ConnectionClosed),
+            "post-handshake {rejection_code:?} on fallback must not mask unknown write outcome on primary: {error:?}"
+        );
+        a_task.abort();
+        b_task.abort();
+    }
+}
