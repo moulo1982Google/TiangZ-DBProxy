@@ -1090,3 +1090,113 @@ async fn post_handshake_pre_execution_rejection_on_fallback_preserves_unknown_wr
         b_task.abort();
     }
 }
+
+#[tokio::test]
+async fn unsent_first_attempt_preserves_explicit_fallback_rejection() {
+    #[derive(Clone, Copy, Debug)]
+    enum FallbackRejection {
+        Remote(wire::ErrorCode),
+        MismatchedBody,
+    }
+
+    for rejection in [
+        FallbackRejection::Remote(wire::ErrorCode::InvalidRequest),
+        FallbackRejection::Remote(wire::ErrorCode::Unauthorized),
+        FallbackRejection::Remote(wire::ErrorCode::ProtocolMismatch),
+        FallbackRejection::MismatchedBody,
+    ] {
+        let a = CandidateServer::new(CandidateBehavior::Healthy).await;
+        let b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_endpoint = b_listener.local_addr().unwrap().to_string();
+        let b_task = tokio::spawn(async move {
+            let (mut stream, _) = b_listener.accept().await.unwrap();
+            let _hello = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_message(
+                &mut stream,
+                &wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                        protocol_version: PROTOCOL_VERSION,
+                        protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                        supports_outbox_relay: true,
+                        accepted: true,
+                        error: None,
+                    })),
+                },
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            let frame = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            let Some(wire::client_frame::Body::Request(request)) = frame.body else {
+                panic!("expected request on fallback");
+            };
+            let reply = match rejection {
+                FallbackRejection::Remote(code) => wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                        rpc_id: request.rpc_id,
+                        error: Some(wire::RpcError {
+                            code: code as i32,
+                            message: "explicit fallback rejection".into(),
+                            ..Default::default()
+                        }),
+                        body: None,
+                    })),
+                },
+                FallbackRejection::MismatchedBody => wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                        rpc_id: request.rpc_id,
+                        error: None,
+                        body: Some(wire::response_envelope::Body::LoadSnapshot(
+                            wire::LoadSnapshotResponse { snapshot: None },
+                        )),
+                    })),
+                },
+            };
+            write_message(&mut stream, &reply, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap();
+        });
+
+        let observer = Arc::new(CandidateObserver::default());
+        let client = DbProxyClient::connect(candidate_config(
+            vec![a.endpoint.clone(), b_endpoint],
+            observer,
+        ))
+        .await
+        .unwrap();
+        // Close primary before the request begins so the first attempt never sends any bytes
+        // (`first_may_have_sent == false`) and fails with `ConnectionUnusable`.
+        client.current().shared.mark_unusable();
+
+        let write = SnapshotWrite {
+            request_id: format!("unsent-fallback-{rejection:?}"),
+            record: RecordKey::new("test", "unsent-fallback").unwrap(),
+            schema: "test.snapshot".to_string(),
+            schema_version: 1,
+            payload: b"hello".to_vec(),
+            expected_revision: Some(Revision::ZERO),
+            updated_at_unix_ms: 1,
+        };
+        let error = client.save(write).await.unwrap_err();
+        match rejection {
+            FallbackRejection::Remote(expected_code) => assert!(
+                matches!(
+                    error,
+                    ClientError::Remote(RemoteError { code, .. }) if code == expected_code
+                ),
+                "when first attempt never sent bytes, fallback {expected_code:?} must not be masked by first connection error: {error:?}"
+            ),
+            FallbackRejection::MismatchedBody => assert!(
+                matches!(error, ClientError::UnexpectedResponse(_)),
+                "when first attempt never sent bytes, fallback UnexpectedResponse must not be masked: {error:?}"
+            ),
+        }
+        b_task.abort();
+    }
+}

@@ -1006,6 +1006,10 @@ impl DbProxyClient {
         match self.call_attempt(body.clone(), &mut budget).await {
             Ok(response) => parse(response),
             Err(first_error) if is_reconnectable(&first_error) => {
+                // 仅按首次尝试是否已开始写帧判定“原写入结果未知”，不能被二次尝试在备用节点上的写帧状态污染。
+                // Gate unknown-outcome preservation strictly on whether the FIRST attempt started writing,
+                // so a definite rejection after writing on the fallback endpoint is never masked by `first_error`.
+                let first_may_have_sent = budget.may_have_sent();
                 budget.check()?;
                 let reconnect_result = tokio::time::timeout_at(
                     budget.deadline,
@@ -1019,13 +1023,13 @@ impl DbProxyClient {
                     // Never mask an already-sent write's unknown outcome with any fallback candidate reconnect failure.
                     return match reconnect_error {
                         ReconnectError::BudgetExhausted => Err(budget.timeout_error()),
-                        ReconnectError::Failed(_) if budget.may_have_sent() => Err(first_error),
+                        ReconnectError::Failed(_) if first_may_have_sent => Err(first_error),
                         ReconnectError::Failed(error) => Err(error),
                     };
                 }
                 match self.call_attempt(body, &mut budget).await.and_then(parse) {
                     Ok(response) => Ok(response),
-                    Err(ClientError::RequestNotSentTimeout) if budget.may_have_sent() => {
+                    Err(ClientError::RequestNotSentTimeout) if first_may_have_sent => {
                         Err(ClientError::RequestTimeout)
                     }
                     Err(
@@ -1041,7 +1045,7 @@ impl DbProxyClient {
                                 | wire::ErrorCode::InvalidRequest,
                             ..
                         }),
-                    ) if budget.may_have_sent() => Err(first_error),
+                    ) if first_may_have_sent => Err(first_error),
                     Err(error) => Err(error),
                 }
             }
