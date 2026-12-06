@@ -603,6 +603,26 @@ test("SDK rejects NUL text bytes and > INT64_MAX persisted timestamps/revisions 
     }],
     outboxEvents: [],
   }), /int64/);
+  assert.throws(() => client.CommitRecords({
+    operationId: "op-outbox-overflow",
+    writes: [{
+      record: validRecord,
+      schema: "tiangz.player",
+      schemaVersion: 1,
+      expectedRevision: 0n,
+      payload: new Uint8Array([1]),
+      updatedAtUnixMs: 1n,
+    }],
+    result: new Uint8Array(),
+    appends: [],
+    outboxEvents: [{
+      eventId: "evt-overflow",
+      topic: "game.events",
+      partitionKey: "p1",
+      payload: new Uint8Array([1]),
+      occurredAtUnixMs: overflow,
+    }],
+  }), /int64/);
   assert.equal(transportCalls, 0, "invalid persisted inputs must fail before transport");
 
   await client.EnqueueSnapshot({
@@ -731,4 +751,125 @@ test("SDK validates response identity, revision progression, deterministic commi
   });
   assert.deepEqual(cloned.appends.map((item) => item.record.key), ["B", "a"]);
   assert.deepEqual(cloned.outboxEvents.map((item) => item.eventId), ["B", "a"]);
+});
+
+test("ApplyTradeTransaction compares NFC/NFD keys and identifiers using deterministic UTF-8 order", async () => {
+  const nfcKey = "\u00e9";
+  const nfdKey = "e\u0301";
+  const client = new DbProxyClient({
+    applyTradeTransaction: async (tx) => ({
+      disposition: "applied",
+      receipt: {
+        operationId: tx.operationId,
+        tradeId: tx.transition.tradeId,
+        newTradeVersion: tx.transition.expectedVersion + 1n,
+        state: tx.transition.nextState,
+        // Return in Rust UTF-8 order ("e\u0301" < "\u00e9"), opposite of request order.
+        records: [
+          { record: { namespace: "wallet", key: nfdKey }, newRevision: 2n },
+          { record: { namespace: "wallet", key: nfcKey }, newRevision: 1n },
+        ],
+        ledgerPostingIds: [nfdKey, "B", "a", nfcKey],
+        outboxEventIds: [nfdKey, "B", "a", nfcKey],
+        result: tx.result,
+      },
+    }),
+  });
+
+  const outcome = await client.ApplyTradeTransaction({
+    operationId: "trade-utf8-op",
+    transition: {
+      tradeId: "trade-utf8",
+      expectedVersion: 0n,
+      nextState: "escrowed",
+      payload: new Uint8Array([1]),
+      updatedAtUnixMs: 1n,
+    },
+    writes: [
+      {
+        record: { namespace: "wallet", key: nfcKey },
+        schema: "wallet",
+        schemaVersion: 1,
+        expectedRevision: 0n,
+        payload: new Uint8Array([1]),
+        updatedAtUnixMs: 1n,
+      },
+      {
+        record: { namespace: "wallet", key: nfdKey },
+        schema: "wallet",
+        schemaVersion: 1,
+        expectedRevision: 1n,
+        payload: new Uint8Array([2]),
+        updatedAtUnixMs: 1n,
+      },
+    ],
+    ledgerPostings: [
+      { postingId: nfcKey, accountId: "a", asset: "gold", amount: 1n, metadata: new Uint8Array() },
+      { postingId: "a", accountId: "b", asset: "gold", amount: -1n, metadata: new Uint8Array() },
+      { postingId: nfdKey, accountId: "c", asset: "gold", amount: 1n, metadata: new Uint8Array() },
+      { postingId: "B", accountId: "d", asset: "gold", amount: -1n, metadata: new Uint8Array() },
+    ],
+    outboxEvents: [
+      { eventId: nfcKey, topic: "trade.v1", partitionKey: "p", payload: new Uint8Array(), occurredAtUnixMs: 1n },
+      { eventId: "a", topic: "trade.v1", partitionKey: "p", payload: new Uint8Array(), occurredAtUnixMs: 1n },
+      { eventId: nfdKey, topic: "trade.v1", partitionKey: "p", payload: new Uint8Array(), occurredAtUnixMs: 1n },
+      { eventId: "B", topic: "trade.v1", partitionKey: "p", payload: new Uint8Array(), occurredAtUnixMs: 1n },
+    ],
+    result: new Uint8Array([7]),
+  });
+  assert.equal(outcome.disposition, "applied");
+  assert.equal(outcome.receipt.records.length, 2);
+});
+
+test("Save and SaveMulti validate disposition, non-zero revision, and expectedRevision progression", async () => {
+  const baseWrite = {
+    requestId: "save-check-1",
+    record: { namespace: "player", key: "1001" },
+    schema: "tiangz.player",
+    schemaVersion: 1,
+    payload: new Uint8Array([1]),
+    expectedRevision: 2n,
+    updatedAtUnixMs: 1n,
+  };
+
+  for (const [label, badResult, pattern] of [
+    ["invalid disposition", { disposition: "written", revision: 3n }, /disposition/],
+    ["zero revision", { disposition: "applied", revision: 0n }, /zero revision/],
+    ["mismatched expectedRevision", { disposition: "applied", revision: 4n }, /expectedRevision/],
+    ["duplicate mismatched expectedRevision", { disposition: "duplicate", revision: 2n }, /expectedRevision/],
+  ]) {
+    const client = new DbProxyClient({
+      save: async () => badResult,
+      saveMulti: async () => [{ ok: true, result: badResult }],
+    });
+    await assert.rejects(() => client.Save(baseWrite), pattern, `Save should reject ${label}`);
+    await assert.rejects(() => client.SaveMulti([baseWrite]), pattern, `SaveMulti should reject ${label}`);
+  }
+
+  // Unconditional save (no expectedRevision) rejects 0n but accepts any revision >= 1n and returns a clone.
+  const unconditional = {
+    requestId: "save-uncond-1",
+    record: { namespace: "player", key: "1002" },
+    schema: "tiangz.player",
+    schemaVersion: 1,
+    payload: new Uint8Array([1]),
+    updatedAtUnixMs: 1n,
+  };
+  const zeroClient = new DbProxyClient({
+    save: async () => ({ disposition: "applied", revision: 0n }),
+    saveMulti: async () => [{ ok: true, result: { disposition: "applied", revision: 0n } }],
+  });
+  await assert.rejects(() => zeroClient.Save(unconditional), /zero revision/);
+  await assert.rejects(() => zeroClient.SaveMulti([unconditional]), /zero revision/);
+
+  const rawResult = { disposition: "duplicate", revision: 9n };
+  const okClient = new DbProxyClient({
+    save: async () => rawResult,
+    saveMulti: async () => [{ ok: true, result: { disposition: "applied", revision: 9n } }],
+  });
+  const saved = await okClient.Save(unconditional);
+  assert.deepEqual(saved, { disposition: "duplicate", revision: 9n });
+  assert.notEqual(saved, rawResult);
+  const batchSaved = await okClient.SaveMulti([unconditional]);
+  assert.deepEqual(batchSaved, [{ ok: true, result: { disposition: "applied", revision: 9n } }]);
 });

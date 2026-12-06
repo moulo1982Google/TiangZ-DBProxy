@@ -293,3 +293,158 @@ async fn failover_handshake_consumes_the_original_budget_and_preserves_unknown_o
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn failover_with_fast_failing_primary_and_slow_secondary_returns_request_timeout() {
+    timeout(Duration::from_secs(3), async {
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = ClientConfig::new(
+            primary.local_addr().unwrap().to_string(),
+            "budget-test-token",
+            "budget-test",
+        )
+        .with_endpoints([secondary.local_addr().unwrap().to_string()]);
+        config.request_timeout = Duration::from_millis(300);
+        config.connect_timeout = Duration::from_secs(1);
+
+        let first = tokio::spawn(async move {
+            let (mut stream, _) = primary.accept().await.unwrap();
+            let hello = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                hello.body,
+                Some(wire::client_frame::Body::Hello(_))
+            ));
+            write_message(
+                &mut stream,
+                &wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                        protocol_version: PROTOCOL_VERSION,
+                        protocol_fingerprint: PROTOCOL_FINGERPRINT.to_owned(),
+                        supports_outbox_relay: true,
+                        accepted: true,
+                        error: None,
+                    })),
+                },
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            let frame = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                frame.body,
+                Some(wire::client_frame::Body::Request(_))
+            ));
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(stream);
+            // Simulate Linux loopback's immediate <1ms refusal on reconnect deterministically on Windows too.
+            if let Ok((reconnect_stream, _)) = primary.accept().await {
+                drop(reconnect_stream);
+            }
+        });
+        let (sent, mut received) = mpsc::channel(1);
+        let second = tokio::spawn(async move {
+            let mut stream = accept_hello(secondary, Duration::from_millis(250)).await;
+            if let Ok(Some(frame)) =
+                read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES).await
+                && let Some(wire::client_frame::Body::Request(request)) = frame.body
+            {
+                let _ = sent.send(request.rpc_id).await;
+            }
+        });
+
+        let client = DbProxyClient::connect(config).await.unwrap();
+        let result = client
+            .load(&RecordKey::new("budget", "fast-primary-slow-secondary").unwrap())
+            .await;
+        first.abort();
+        second.abort();
+        assert!(
+            matches!(result, Err(ClientError::RequestTimeout)),
+            "fast primary refusal must not mask budget timeout during slow secondary handshake: {result:?}"
+        );
+        assert!(received.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failover_slice_clamped_timeout_is_not_masked_by_later_fast_failure() {
+    timeout(Duration::from_secs(3), async {
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tertiary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = ClientConfig::new(
+            primary.local_addr().unwrap().to_string(),
+            "budget-test-token",
+            "budget-test",
+        )
+        .with_endpoints([
+            secondary.local_addr().unwrap().to_string(),
+            tertiary.local_addr().unwrap().to_string(),
+        ]);
+        config.request_timeout = Duration::from_millis(300);
+        config.connect_timeout = Duration::from_secs(1);
+
+        let first = tokio::spawn(async move {
+            let (mut stream, _) = primary.accept().await.unwrap();
+            let _hello = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_message(
+                &mut stream,
+                &wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                        protocol_version: PROTOCOL_VERSION,
+                        protocol_fingerprint: PROTOCOL_FINGERPRINT.to_owned(),
+                        supports_outbox_relay: true,
+                        accepted: true,
+                        error: None,
+                    })),
+                },
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            let _req = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(stream);
+            if let Ok((reconnect_stream, _)) = primary.accept().await {
+                drop(reconnect_stream);
+            }
+        });
+        let second = tokio::spawn(async move {
+            let _stream = accept_hello(secondary, Duration::from_millis(280)).await;
+        });
+        let third = tokio::spawn(async move {
+            if let Ok((stream, _)) = tertiary.accept().await {
+                drop(stream);
+            }
+        });
+
+        let client = DbProxyClient::connect(config).await.unwrap();
+        let result = client
+            .load(&RecordKey::new("budget", "slice-clamped-three-way").unwrap())
+            .await;
+        first.abort();
+        second.abort();
+        third.abort();
+        assert!(
+            matches!(result, Err(ClientError::RequestTimeout)),
+            "slice-clamped connect timeout must surface RequestTimeout even when later candidates fail fast: {result:?}"
+        );
+    })
+    .await
+    .unwrap();
+}

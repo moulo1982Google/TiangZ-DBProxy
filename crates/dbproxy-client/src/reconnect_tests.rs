@@ -623,3 +623,212 @@ async fn load_rejects_mismatched_snapshot_record_identity() {
     ));
     server.abort();
 }
+
+#[tokio::test]
+async fn sent_write_preserves_unknown_outcome_when_all_fallbacks_timeout_or_refuse() {
+    for timeout_fallback in [true, false] {
+        let a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_endpoint = a_listener.local_addr().unwrap().to_string();
+        let a_task = tokio::spawn(async move {
+            let (mut stream, _) = a_listener.accept().await.unwrap();
+            let _hello = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_message(
+                &mut stream,
+                &wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                        protocol_version: PROTOCOL_VERSION,
+                        protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                        supports_outbox_relay: true,
+                        accepted: true,
+                        error: None,
+                    })),
+                },
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            let _req = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(stream);
+            if let Ok((second, _)) = a_listener.accept().await {
+                if timeout_fallback {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                drop(second);
+            }
+        });
+        let b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_endpoint = b_listener.local_addr().unwrap().to_string();
+        let b_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = b_listener.accept().await {
+                if timeout_fallback {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                drop(stream);
+            }
+        });
+
+        let observer = Arc::new(CandidateObserver::default());
+        let mut config = candidate_config(vec![a_endpoint, b_endpoint], observer);
+        config.connect_timeout = Duration::from_millis(80);
+        config.request_timeout = Duration::from_secs(2);
+        let client = DbProxyClient::connect(config).await.unwrap();
+
+        let write = SnapshotWrite {
+            request_id: format!("sent-write-fallback-{timeout_fallback}"),
+            record: RecordKey::new("test", "unknown-outcome").unwrap(),
+            schema: "test.snapshot".to_string(),
+            schema_version: 1,
+            payload: b"hello".to_vec(),
+            expected_revision: Some(Revision::ZERO),
+            updated_at_unix_ms: 1,
+        };
+        let error = client.save(write).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ClientError::ConnectionClosed | ClientError::RequestTimeout
+            ),
+            "already-sent write must preserve unknown outcome, never ConnectTimeout/Unauthorized (timeout_fallback={timeout_fallback}): {error:?}"
+        );
+        a_task.abort();
+        b_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn save_and_save_multi_reject_invalid_disposition_zero_revision_and_mismatched_revision() {
+    let cases = [
+        (
+            wire::WriteDisposition::Unspecified as i32,
+            1u64,
+            Some(Revision::ZERO),
+            "save returned an invalid disposition",
+        ),
+        (
+            99i32,
+            1u64,
+            Some(Revision::ZERO),
+            "save returned an invalid disposition",
+        ),
+        (
+            wire::WriteDisposition::Applied as i32,
+            0u64,
+            None,
+            "save returned a zero revision",
+        ),
+        (
+            wire::WriteDisposition::Applied as i32,
+            5u64,
+            Some(Revision(2)),
+            "save returned an unexpected revision",
+        ),
+        (
+            wire::WriteDisposition::Duplicate as i32,
+            2u64,
+            Some(Revision(2)),
+            "save returned an unexpected revision",
+        ),
+    ];
+
+    for (disposition, revision, expected_revision, expected_msg) in cases {
+        for batch in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _hello =
+                    read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                write_message(
+                    &mut stream,
+                    &wire::ServerFrame {
+                        body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                            protocol_version: PROTOCOL_VERSION,
+                            protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                            supports_outbox_relay: true,
+                            accepted: true,
+                            error: None,
+                        })),
+                    },
+                    DEFAULT_MAX_FRAME_BYTES,
+                )
+                .await
+                .unwrap();
+                let frame =
+                    read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let Some(wire::client_frame::Body::Request(request)) = frame.body else {
+                    panic!("expected request");
+                };
+                let body = if batch {
+                    wire::response_envelope::Body::SaveMultiSnapshot(
+                        wire::SaveMultiSnapshotResponse {
+                            entries: vec![wire::SaveMultiSnapshotEntry {
+                                result: Some(wire::SaveSnapshotResponse {
+                                    disposition,
+                                    revision,
+                                }),
+                                error: None,
+                            }],
+                        },
+                    )
+                } else {
+                    wire::response_envelope::Body::SaveSnapshot(wire::SaveSnapshotResponse {
+                        disposition,
+                        revision,
+                    })
+                };
+                write_message(
+                    &mut stream,
+                    &wire::ServerFrame {
+                        body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                            rpc_id: request.rpc_id,
+                            error: None,
+                            body: Some(body),
+                        })),
+                    },
+                    DEFAULT_MAX_FRAME_BYTES,
+                )
+                .await
+                .unwrap();
+            });
+
+            let client = DbProxyClient::connect(ClientConfig::new(
+                endpoint,
+                "candidate-test-token",
+                "m13-save-test",
+            ))
+            .await
+            .unwrap();
+            let write = SnapshotWrite {
+                request_id: "m13-save".to_string(),
+                record: RecordKey::new("player", "p1").unwrap(),
+                schema: "player".to_string(),
+                schema_version: 1,
+                payload: b"ok".to_vec(),
+                expected_revision,
+                updated_at_unix_ms: 1,
+            };
+            let err = if batch {
+                client.save_multi(&[write]).await.unwrap_err()
+            } else {
+                client.save(write).await.unwrap_err()
+            };
+            assert!(
+                matches!(err, ClientError::UnexpectedResponse(msg) if msg == expected_msg),
+                "batch={batch} disposition={disposition} revision={revision} expected={expected_revision:?}: got {err:?}"
+            );
+            server.abort();
+        }
+    }
+}

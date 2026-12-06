@@ -240,6 +240,11 @@ pub enum ClientError {
     Remote(RemoteError),
 }
 
+enum ReconnectError {
+    BudgetExhausted,
+    Failed(ClientError),
+}
+
 type ResponseWaiter = oneshot::Sender<Result<wire::ResponseEnvelope, ClientError>>;
 
 /// 读取端结束的原因；每个等待者各自得到一个对应的错误。
@@ -989,31 +994,60 @@ impl DbProxyClient {
             Ok(response) => Ok(response),
             Err(first_error) if is_reconnectable(&first_error) => {
                 budget.check()?;
-                let reconnect_result =
-                    tokio::time::timeout_at(budget.deadline, self.reconnect_next(budget.deadline))
-                        .await
-                        .map_err(|_| budget.timeout_error())?;
+                let reconnect_result = tokio::time::timeout_at(
+                    budget.deadline,
+                    self.reconnect_next_inner(budget.deadline),
+                )
+                .await
+                .map_err(|_| budget.timeout_error())?;
                 if let Err(reconnect_error) = reconnect_result {
                     budget.check()?;
-                    // 若首次尝试已开始写帧，禁止用候选节点的握手拒绝掩盖“原写入结果未知”语义。
-                    // Never mask an already-sent write's unknown outcome with a fallback candidate's handshake rejection.
-                    if budget.may_have_sent() && is_candidate_handshake_rejection(&reconnect_error)
-                    {
-                        return Err(first_error);
-                    }
-                    return Err(reconnect_error);
+                    // 若首次尝试已开始写帧，禁止用任何候选节点的重连失败掩盖“原写入结果未知”语义。
+                    // Never mask an already-sent write's unknown outcome with any fallback candidate reconnect failure.
+                    return match reconnect_error {
+                        ReconnectError::BudgetExhausted => Err(budget.timeout_error()),
+                        ReconnectError::Failed(_) if budget.may_have_sent() => Err(first_error),
+                        ReconnectError::Failed(error) => Err(error),
+                    };
                 }
-                self.call_attempt(body, &mut budget).await
+                match self.call_attempt(body, &mut budget).await {
+                    Ok(response) => Ok(response),
+                    Err(ClientError::RequestNotSentTimeout) if budget.may_have_sent() => {
+                        Err(ClientError::RequestTimeout)
+                    }
+                    Err(
+                        ClientError::ConnectTimeout
+                        | ClientError::ConnectionUnusable
+                        | ClientError::InvalidConfig(_),
+                    ) if budget.may_have_sent() => Err(first_error),
+                    Err(error) => Err(error),
+                }
             }
             Err(error) => Err(error),
         }
     }
 
-    /// 当前连接失效时换到下一个候选地址；保留轮询游标并按剩余候选均分连接超时，防止挂起节点永久阻断后续候选。
+    /// 当前连接失效时换到下一个候选地址；保留轮询游标并按剩余非当前候选均分连接超时，防止挂起节点永久阻断后续候选。
     /// Replace an unusable connection with the next candidate; advances a persistent failover cursor and
-    /// splits remaining budget across candidates so one hung endpoint cannot permanently starve later ones.
+    /// splits remaining budget across remaining non-current candidates so one hung endpoint cannot starve later ones.
+    #[cfg(test)]
     async fn reconnect_next(&self, deadline: tokio::time::Instant) -> Result<(), ClientError> {
-        let candidates = self.config.endpoint_candidates()?;
+        self.reconnect_next_inner(deadline)
+            .await
+            .map_err(|error| match error {
+                ReconnectError::BudgetExhausted => ClientError::ConnectTimeout,
+                ReconnectError::Failed(error) => error,
+            })
+    }
+
+    async fn reconnect_next_inner(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), ReconnectError> {
+        let candidates = self
+            .config
+            .endpoint_candidates()
+            .map_err(ReconnectError::Failed)?;
         let _reconnecting = self.reconnecting.lock().await;
         let current = self.current();
         // 并发失败者可能排在成功重连者后面，不要再替换已修复的连接。
@@ -1023,21 +1057,42 @@ impl DbProxyClient {
         }
         let current_index = current.endpoint_index;
         let start_index = self.next_candidate.load(Ordering::Acquire) % candidates.len();
+        let mut order = Vec::with_capacity(candidates.len());
+        let non_current_count;
+        if candidates.len() > 1 {
+            for step in 0..candidates.len() {
+                let endpoint_index = (start_index + step) % candidates.len();
+                if endpoint_index != current_index {
+                    order.push(endpoint_index);
+                }
+            }
+            non_current_count = order.len();
+            if current_index < candidates.len() {
+                order.push(current_index);
+            }
+        } else {
+            order.push(0);
+            non_current_count = 1;
+        }
         let mut last_error = None;
         let mut last_rejection = None;
-        for step in 0..candidates.len() {
-            let endpoint_index = (start_index + step) % candidates.len();
+        let mut slice_clamped_timeout = false;
+        for (step, &endpoint_index) in order.iter().enumerate() {
             // 先推进游标再等待建连：即便在挂起节点上被外层预算取消，下一次重连也会从后续候选继续。
             // Advance cursor before awaiting so budget cancellation on a hung endpoint advances to the next candidate.
             self.next_candidate
                 .store((endpoint_index + 1) % candidates.len(), Ordering::Release);
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(ClientError::ConnectTimeout);
+                return Err(ReconnectError::BudgetExhausted);
             }
-            let remaining_candidates = (candidates.len() - step) as u32;
+            let remaining_for_slice = if step < non_current_count {
+                (non_current_count - step) as u32
+            } else {
+                1
+            };
             let slice = remaining
-                .checked_div(remaining_candidates)
+                .checked_div(remaining_for_slice)
                 .unwrap_or(remaining)
                 .max(Duration::from_millis(25))
                 .min(remaining);
@@ -1053,16 +1108,29 @@ impl DbProxyClient {
                     }
                     return Ok(());
                 }
-                Err(error) if is_endpoint_unavailable(&error) => last_error = Some(error),
-                Err(error) if is_candidate_handshake_rejection(&error) => {
-                    last_rejection = Some(error)
+                Err(error) if is_endpoint_unavailable(&error) => {
+                    if matches!(error, ClientError::ConnectTimeout)
+                        && slice < self.config.connect_timeout
+                    {
+                        slice_clamped_timeout = true;
+                    }
+                    last_error = Some(error);
                 }
-                Err(error) => return Err(error),
+                Err(error) if is_candidate_handshake_rejection(&error) => {
+                    last_rejection = Some(error);
+                }
+                Err(error) => return Err(ReconnectError::Failed(error)),
             }
         }
-        Err(last_rejection
-            .or(last_error)
-            .unwrap_or(ClientError::ConnectionClosed))
+        if let Some(rejection) = last_rejection {
+            return Err(ReconnectError::Failed(rejection));
+        }
+        if slice_clamped_timeout {
+            return Err(ReconnectError::BudgetExhausted);
+        }
+        Err(ReconnectError::Failed(
+            last_error.unwrap_or(ClientError::ConnectionClosed),
+        ))
     }
 
     /// 默认读取主库已提交状态，失败不回退旧缓存。
@@ -1204,6 +1272,7 @@ impl DbProxyClient {
 
     pub async fn save(&self, request: SnapshotWrite) -> Result<SnapshotWriteOutcome, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
+        let expected_revision = request.expected_revision;
         let response = self
             .call(
                 budget,
@@ -1215,7 +1284,7 @@ impl DbProxyClient {
                 "save returned another response type",
             ));
         };
-        snapshot_write_outcome(result)
+        snapshot_write_outcome(result, expected_revision)
     }
 
     pub async fn save_multi(
@@ -1245,8 +1314,11 @@ impl DbProxyClient {
         result
             .entries
             .into_iter()
-            .map(|entry| match (entry.result, entry.error) {
-                (Some(result), None) => snapshot_write_outcome(result).map(Ok),
+            .zip(requests)
+            .map(|(entry, request)| match (entry.result, entry.error) {
+                (Some(result), None) => {
+                    snapshot_write_outcome(result, request.expected_revision).map(Ok)
+                }
                 (None, Some(error)) => Ok(Err(remote_error(Some(error)))),
                 _ => Err(ClientError::UnexpectedResponse(
                     "batch save entry has an invalid result shape",
@@ -1972,17 +2044,42 @@ fn remote_error(error: Option<wire::RpcError>) -> RemoteError {
 
 fn snapshot_write_outcome(
     result: wire::SaveSnapshotResponse,
+    expected_revision: Option<Revision>,
 ) -> Result<SnapshotWriteOutcome, ClientError> {
-    match wire::WriteDisposition::try_from(result.disposition).ok() {
-        Some(wire::WriteDisposition::Applied) => Ok(SnapshotWriteOutcome::Applied {
-            revision: Revision(result.revision),
-        }),
-        Some(wire::WriteDisposition::Duplicate) => Ok(SnapshotWriteOutcome::Duplicate {
-            revision: Revision(result.revision),
-        }),
-        _ => Err(ClientError::UnexpectedResponse(
-            "save returned an invalid disposition",
-        )),
+    let disposition = match wire::WriteDisposition::try_from(result.disposition).ok() {
+        Some(wire::WriteDisposition::Applied) => wire::WriteDisposition::Applied,
+        Some(wire::WriteDisposition::Duplicate) => wire::WriteDisposition::Duplicate,
+        _ => {
+            return Err(ClientError::UnexpectedResponse(
+                "save returned an invalid disposition",
+            ));
+        }
+    };
+    let revision = Revision(result.revision);
+    if revision == Revision::ZERO {
+        return Err(ClientError::UnexpectedResponse(
+            "save returned a zero revision",
+        ));
+    }
+    if let Some(expected) = expected_revision {
+        let next =
+            expected
+                .0
+                .checked_add(1)
+                .map(Revision)
+                .ok_or(ClientError::UnexpectedResponse(
+                    "save expected revision overflow",
+                ))?;
+        if revision != next {
+            return Err(ClientError::UnexpectedResponse(
+                "save returned an unexpected revision",
+            ));
+        }
+    }
+    match disposition {
+        wire::WriteDisposition::Applied => Ok(SnapshotWriteOutcome::Applied { revision }),
+        wire::WriteDisposition::Duplicate => Ok(SnapshotWriteOutcome::Duplicate { revision }),
+        _ => unreachable!(),
     }
 }
 
@@ -2226,6 +2323,84 @@ mod tests {
         assert!(matches!(
             DbProxyClientPool::connect_split(config, 1, 0).await,
             Err(ClientError::InvalidConfig("write pool size is zero"))
+        ));
+    }
+
+    #[test]
+    fn snapshot_write_outcome_validates_disposition_zero_and_expected_revision() {
+        assert_eq!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Applied as i32,
+                    revision: 3,
+                },
+                Some(Revision(2)),
+            )
+            .unwrap(),
+            SnapshotWriteOutcome::Applied {
+                revision: Revision(3),
+            }
+        );
+        assert_eq!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Duplicate as i32,
+                    revision: 7,
+                },
+                None,
+            )
+            .unwrap(),
+            SnapshotWriteOutcome::Duplicate {
+                revision: Revision(7),
+            }
+        );
+        assert!(matches!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Unspecified as i32,
+                    revision: 1,
+                },
+                Some(Revision::ZERO),
+            ),
+            Err(ClientError::UnexpectedResponse(
+                "save returned an invalid disposition"
+            ))
+        ));
+        assert!(matches!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Applied as i32,
+                    revision: 0,
+                },
+                None,
+            ),
+            Err(ClientError::UnexpectedResponse(
+                "save returned a zero revision"
+            ))
+        ));
+        assert!(matches!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Applied as i32,
+                    revision: 4,
+                },
+                Some(Revision(2)),
+            ),
+            Err(ClientError::UnexpectedResponse(
+                "save returned an unexpected revision"
+            ))
+        ));
+        assert!(matches!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Applied as i32,
+                    revision: u64::MAX,
+                },
+                Some(Revision(u64::MAX)),
+            ),
+            Err(ClientError::UnexpectedResponse(
+                "save expected revision overflow"
+            ))
         ));
     }
 }

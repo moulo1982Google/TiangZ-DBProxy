@@ -468,7 +468,10 @@ export class DbProxyClient {
   }
 
   Save(write: DbProxySnapshotWrite): Promise<DbProxySnapshotWriteResult> {
-    return this.transport.save(cloneSnapshotWrite(write), ...this.requestOptions());
+    const stable = cloneSnapshotWrite(write);
+    return this.transport.save(stable, ...this.requestOptions()).then((result) =>
+      cloneSnapshotWriteResult(result, stable.expectedRevision, "save")
+    );
   }
 
   SaveMulti(
@@ -476,7 +479,7 @@ export class DbProxyClient {
   ): Promise<readonly DbProxyBatchSnapshotWriteResult[]> {
     const stableWrites = cloneBatchSnapshotWrites(writes, false);
     return this.transport.saveMulti(stableWrites, ...this.requestOptions()).then((results) =>
-      cloneBatchWriteResults(results, stableWrites.length)
+      cloneBatchWriteResults(results, stableWrites)
     );
   }
 
@@ -826,21 +829,46 @@ function cloneBatchSnapshotWrites(
   return cloned;
 }
 
+function cloneSnapshotWriteResult(
+  result: DbProxySnapshotWriteResult,
+  expectedRevision: bigint | undefined,
+  name: string,
+): DbProxySnapshotWriteResult {
+  if (!result || (result.disposition !== "applied" && result.disposition !== "duplicate")) {
+    throw new TypeError(`${name} returned an invalid disposition`);
+  }
+  const revision = requireUint64(result.revision, `${name}.revision`);
+  if (revision === 0n) {
+    throw new TypeError(`${name} returned zero revision`);
+  }
+  if (expectedRevision !== undefined && revision !== expectedRevision + 1n) {
+    throw new TypeError(`${name} revision does not match requested expectedRevision`);
+  }
+  return {
+    disposition: result.disposition,
+    revision,
+  };
+}
+
 function cloneBatchWriteResults(
   results: readonly DbProxyBatchSnapshotWriteResult[],
-  expectedCount: number,
+  writes: readonly DbProxySnapshotWrite[],
 ): DbProxyBatchSnapshotWriteResult[] {
-  if (!Array.isArray(results) || results.length !== expectedCount) {
+  if (!Array.isArray(results) || results.length !== writes.length) {
     throw new TypeError("batch save result count does not match its request");
   }
-  return results.map((entry) => {
+  return results.map((entry, index) => {
+    if (!entry || typeof entry.ok !== "boolean") {
+      throw new TypeError("batch save entry has an invalid result shape");
+    }
     if (entry.ok) {
       return {
         ok: true,
-        result: {
-          disposition: entry.result.disposition,
-          revision: requireUint64(entry.result.revision, "batchSave.result.revision"),
-        },
+        result: cloneSnapshotWriteResult(
+          entry.result,
+          writes[index].expectedRevision,
+          "batchSave.result",
+        ),
       };
     }
     return { ok: false, error: cloneBatchWriteError(entry.error) };
@@ -1042,7 +1070,7 @@ function cloneOutboxEvent(event: DbProxyOutboxEvent): DbProxyOutboxEvent {
       MAX_OUTBOX_PARTITION_KEY_BYTES,
     ),
     payload: copyBytes(event.payload),
-    occurredAtUnixMs: requireUint64(
+    occurredAtUnixMs: requirePersistedUint64(
       event.occurredAtUnixMs,
       "outboxEvent.occurredAtUnixMs",
     ),
@@ -1134,10 +1162,10 @@ function requireTradeReceiptMatches(
 
   const expectedPostingIds = transaction.ledgerPostings
     .map((posting) => posting.postingId)
-    .sort();
-  const actualPostingIds = [...receipt.ledgerPostingIds].sort();
-  const expectedEventIds = transaction.outboxEvents.map((event) => event.eventId).sort();
-  const actualEventIds = [...receipt.outboxEventIds].sort();
+    .sort(compareUtf8);
+  const actualPostingIds = [...receipt.ledgerPostingIds].sort(compareUtf8);
+  const expectedEventIds = transaction.outboxEvents.map((event) => event.eventId).sort(compareUtf8);
+  const actualEventIds = [...receipt.outboxEventIds].sort(compareUtf8);
   if (!stringArraysEqual(expectedPostingIds, actualPostingIds)
     || !stringArraysEqual(expectedEventIds, actualEventIds)) {
     throw new TypeError("trade transaction receipt identifiers do not match the request");
@@ -1148,8 +1176,8 @@ function compareRecordReceipts(
   left: DbProxyMultiTransactionRecordReceipt,
   right: DbProxyMultiTransactionRecordReceipt,
 ): number {
-  return left.record.namespace.localeCompare(right.record.namespace)
-    || left.record.key.localeCompare(right.record.key);
+  return compareUtf8(left.record.namespace, right.record.namespace)
+    || compareUtf8(left.record.key, right.record.key);
 }
 
 function stringArraysEqual(left: readonly string[], right: readonly string[]): boolean {
