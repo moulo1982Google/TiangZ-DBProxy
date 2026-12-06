@@ -2,7 +2,7 @@
 //! Generic transaction effects with opaque, domain-owned content.
 use std::collections::HashSet;
 
-use crate::{RecordKey, StoreError};
+use crate::{RecordKey, StoreError, validate_persisted_i64};
 
 /// 与权威记录原子提交、至少一次投递的不透明事件。
 /// Opaque event committed with authoritative records and delivered at least once.
@@ -41,9 +41,12 @@ impl CommitEffects {
             (&a.record.namespace, &a.record.key).cmp(&(&b.record.namespace, &b.record.key))
         });
         for append in &self.appends {
-            RecordKey::new(&append.record.namespace, &append.record.key)?;
+            append.record.validate()?;
             if append.schema.trim().is_empty() {
                 return Err(StoreError::InvalidKey("append schema is empty"));
+            }
+            if append.schema.contains('\0') {
+                return Err(StoreError::InvalidField("append schema contains NUL"));
             }
         }
         for pair in self.appends.windows(2) {
@@ -66,6 +69,14 @@ impl CommitEffects {
                     "event identity or route is empty",
                 ));
             }
+            if event.event_id.contains('\0')
+                || event.topic.contains('\0')
+                || event.partition_key.contains('\0')
+            {
+                return Err(StoreError::InvalidOutboxEvent(
+                    "event identity or route contains NUL",
+                ));
+            }
             if !ids.insert(&event.event_id) {
                 return Err(StoreError::DuplicateOutboxEvent {
                     event_id: event.event_id.clone(),
@@ -73,6 +84,24 @@ impl CommitEffects {
             }
         }
         Ok(self)
+    }
+
+    /// 校验通用事务效果中的时间戳满足 PostgreSQL `BIGINT` 上界。
+    /// Validates that effect timestamps fit within PostgreSQL `BIGINT`.
+    pub fn validate_persisted(&self) -> Result<(), StoreError> {
+        for append in &self.appends {
+            validate_persisted_i64(
+                append.occurred_at_unix_ms,
+                "append.occurred_at_unix_ms exceeds i64::MAX",
+            )?;
+        }
+        for event in &self.outbox_events {
+            validate_persisted_i64(
+                event.occurred_at_unix_ms,
+                "outbox_event.occurred_at_unix_ms exceeds i64::MAX",
+            )?;
+        }
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {

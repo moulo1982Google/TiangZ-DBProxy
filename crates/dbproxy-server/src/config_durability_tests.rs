@@ -37,7 +37,7 @@ fn old_configuration_keeps_two_second_aof_and_separate_local_deadlines() {
 #[test]
 fn enqueue_and_background_publishing_have_independent_profiles() {
     let config = resolve(
-        json!({"aofAckTimeoutMs":3000,"redisResponseTimeoutMs":4000,"enqueueTimeoutMs":6000}),
+        json!({"aofAckTimeoutMs":3000,"redisResponseTimeoutMs":4000,"enqueueTimeoutMs":6000,"requestRetentionMs":600000}),
         json!({"aofAckTimeoutMs":5000,"redisResponseTimeoutMs":6000,"publishTimeoutMs":8500}),
     )
     .unwrap();
@@ -48,6 +48,10 @@ fn enqueue_and_background_publishing_have_independent_profiles() {
     assert_eq!(
         config.backlog_enqueue_config.total_timeout,
         Duration::from_secs(6)
+    );
+    assert_eq!(
+        config.backlog_enqueue_config.request_retention,
+        Duration::from_secs(600)
     );
     assert_eq!(
         config.outbox_relay.durability.aof_ack_timeout,
@@ -65,6 +69,8 @@ fn invalid_or_incomplete_profiles_fail_before_reading_secrets() {
         json!({"enqueueTimeoutMs":4000}),
         json!({"redisResponseTimeoutMs":2000}),
         json!({"enqueueTimeoutMs":u64::MAX}),
+        json!({"requestRetentionMs":4000}),
+        json!({"requestRetentionMs":86400001}),
     ] {
         assert!(resolve(backlog, json!({})).is_err());
     }

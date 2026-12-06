@@ -78,8 +78,9 @@ pub use latency::{STORAGE_LATENCY_BOUNDS_MS, StorageStageSnapshot};
 use latency::{Stage, StorageLatency};
 
 pub use backlog::{
-    EnqueueAck, EnqueueBatchConfig, RedisSnapshotBacklog, RedisSnapshotBacklogStats,
-    SnapshotBacklogAck, SnapshotBacklogLease,
+    DEFAULT_BACKLOG_REQUEST_RETENTION_MS, EnqueueAck, EnqueueBatchConfig,
+    MAX_BACKLOG_QUARANTINE_ENTRIES, MAX_BACKLOG_REQUEST_RETENTION_MS, RedisSnapshotBacklog,
+    RedisSnapshotBacklogStats, SnapshotBacklogAck, SnapshotBacklogLease,
 };
 pub use cache_repair::{CacheRepairLease, CacheRepairStats, PostgresCacheRepairQueue};
 mod outbox_publisher;
@@ -329,8 +330,40 @@ impl StorageMetrics {
     }
 }
 
-const REVISION_AWARE_CACHE_PUT_SCRIPT: &str = r#"
-local current = redis.call('GET', KEYS[2])
+const CACHE_VALUE_REVISION_TAG: &[u8] = b"\0R1:";
+const CACHE_VALUE_REVISION_HEADER_LEN: usize = 4 + 20 + 1;
+
+macro_rules! cache_revision_lua {
+    () => {
+        r#"
+local function effective_revision(val_key, rev_key)
+    local best = nil
+    local raw = redis.call('GET', val_key)
+    if raw and #raw > 25 and string.sub(raw, 1, 4) == '\0R1:' and string.byte(raw, 25) == 58 then
+        local embedded = string.sub(raw, 5, 24)
+        if string.match(embedded, '^%d+$') then
+            best = embedded
+        end
+    end
+    local separate = redis.call('GET', rev_key)
+    if separate then
+        if not best
+            or string.len(separate) > string.len(best)
+            or (string.len(separate) == string.len(best) and separate > best)
+        then
+            best = separate
+        end
+    end
+    return best, raw ~= false
+end
+"#
+    };
+}
+
+const REVISION_AWARE_CACHE_PUT_SCRIPT: &str = concat!(
+    cache_revision_lua!(),
+    r#"
+local current = effective_revision(KEYS[1], KEYS[2])
 if current then
     if string.len(current) > string.len(ARGV[2]) then
         return 0
@@ -339,39 +372,41 @@ if current then
         return 0
     end
 end
-redis.call('SET', KEYS[1], ARGV[1])
-redis.call('SET', KEYS[2], ARGV[2])
+redis.call('SET', KEYS[1], '\0R1:' .. ARGV[2] .. ':' .. ARGV[1], 'PX', ARGV[4])
+redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[4])
 redis.call('DEL', KEYS[4])
 redis.call('SET', KEYS[3], '1', 'PX', ARGV[3])
-redis.call('PEXPIRE', KEYS[1], ARGV[4])
-redis.call('PEXPIRE', KEYS[2], ARGV[4])
 return 1
-"#;
+"#
+);
 
-const REVISION_AWARE_CACHE_PUT_MULTI_SCRIPT: &str = r#"
+const REVISION_AWARE_CACHE_PUT_MULTI_SCRIPT: &str = concat!(
+    cache_revision_lua!(),
+    r#"
 local stored = 0
 for index = 1, #ARGV, 4 do
     local key_index = index
-    local current = redis.call('GET', KEYS[key_index + 1])
+    local current = effective_revision(KEYS[key_index], KEYS[key_index + 1])
     local incoming_revision = ARGV[index + 1]
     if not current
         or string.len(current) < string.len(incoming_revision)
         or (string.len(current) == string.len(incoming_revision) and current <= incoming_revision)
     then
-        redis.call('SET', KEYS[key_index], ARGV[index])
-        redis.call('SET', KEYS[key_index + 1], incoming_revision)
+        redis.call('SET', KEYS[key_index], '\0R1:' .. incoming_revision .. ':' .. ARGV[index], 'PX', ARGV[index + 3])
+        redis.call('SET', KEYS[key_index + 1], incoming_revision, 'PX', ARGV[index + 3])
         redis.call('DEL', KEYS[key_index + 3])
         redis.call('SET', KEYS[key_index + 2], '1', 'PX', ARGV[index + 2])
-        redis.call('PEXPIRE', KEYS[key_index], ARGV[index + 3])
-        redis.call('PEXPIRE', KEYS[key_index + 1], ARGV[index + 3])
         stored = stored + 1
     end
 end
 return stored
-"#;
+"#
+);
 
-const NEGATIVE_CACHE_PUT_SCRIPT: &str = r#"
-local current = redis.call('GET', KEYS[2])
+const NEGATIVE_CACHE_PUT_SCRIPT: &str = concat!(
+    cache_revision_lua!(),
+    r#"
+local current, has_val = effective_revision(KEYS[1], KEYS[2])
 if ARGV[2] ~= '' then
     if current ~= ARGV[2] then
         return 0
@@ -380,14 +415,15 @@ if ARGV[2] ~= '' then
     redis.call('SET', KEYS[4], '1', 'PX', ARGV[1])
     return 1
 end
-if redis.call('EXISTS', KEYS[1]) == 1 or current then
+if has_val then
     redis.call('DEL', KEYS[4])
     return 0
 end
-redis.call('DEL', KEYS[3])
+redis.call('DEL', KEYS[2], KEYS[3])
 redis.call('SET', KEYS[4], '1', 'PX', ARGV[1])
 return 1
-"#;
+"#
+);
 
 const CACHE_DELETE_SCRIPT: &str = "return redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4])";
 
@@ -544,6 +580,36 @@ impl StorageError {
             *code == tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED
                 || *code == tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
         })
+    }
+
+    /// PostgreSQL SQLSTATE 22xxx 数据异常（如非法字节序列、数值越界）；整批失败时用于触发单条归因。
+    /// PostgreSQL class-22 data exception; used on batch failure to trigger per-entry attribution.
+    pub fn is_data_exception(&self) -> bool {
+        let Self::Postgres(error) = self else {
+            return false;
+        };
+        error
+            .code()
+            .is_some_and(|code| code.code().starts_with("22"))
+    }
+
+    /// 判断积压队列中的单条落库失败是否属于不可通过原样重试恢复的永久数据错误。
+    /// Returns true if an attributed per-item backlog flush failure is permanently unpersistable.
+    pub fn is_permanent_backlog_item_error(&self) -> bool {
+        match self {
+            Self::Core(
+                StoreError::InvalidKey(_)
+                | StoreError::InvalidField(_)
+                | StoreError::EmptyRequestId
+                | StoreError::QueuedSnapshotRequiresUnconditionalWrite { .. }
+                | StoreError::IdempotencyConflict { .. }
+                | StoreError::RevisionExhausted { .. },
+            )
+            | Self::TimestampTooLarge { .. }
+            | Self::RevisionTooLarge { .. }
+            | Self::SchemaVersionTooLarge { .. } => true,
+            other => other.is_data_exception(),
+        }
     }
 }
 
@@ -749,53 +815,29 @@ fn duration_millis(duration: Duration) -> u64 {
 }
 
 fn validate_request(request: &SnapshotWrite) -> Result<(), StorageError> {
-    if request.request_id.trim().is_empty() {
-        return Err(StoreError::EmptyRequestId.into());
-    }
-    if request.record.namespace.trim().is_empty() {
-        return Err(StoreError::InvalidKey("namespace is empty").into());
-    }
-    if request.record.key.trim().is_empty() {
-        return Err(StoreError::InvalidKey("key is empty").into());
-    }
+    request.validate_persisted()?;
     Ok(())
 }
 
 fn validate_transaction_request(request: &TransactionalWrite) -> Result<(), StorageError> {
-    if request.operation_id.trim().is_empty() {
-        return Err(StoreError::EmptyOperationId.into());
-    }
-    if request.record.namespace.trim().is_empty() {
-        return Err(StoreError::InvalidKey("namespace is empty").into());
-    }
-    if request.record.key.trim().is_empty() {
-        return Err(StoreError::InvalidKey("key is empty").into());
-    }
+    request.validate_persisted()?;
     Ok(())
 }
 
 fn validate_receipt_lookup(operation_id: &str, record: &RecordKey) -> Result<(), StorageError> {
-    if operation_id.trim().is_empty() {
-        return Err(StoreError::EmptyOperationId.into());
-    }
-    if record.namespace.trim().is_empty() {
-        return Err(StoreError::InvalidKey("namespace is empty").into());
-    }
-    if record.key.trim().is_empty() {
-        return Err(StoreError::InvalidKey("key is empty").into());
-    }
+    tiangz_dbproxy_core::validate_persisted_text(
+        operation_id,
+        StoreError::EmptyOperationId,
+        "operation_id contains NUL",
+    )?;
+    record.validate()?;
     Ok(())
 }
 
 fn validate_multi_transaction_request(
     request: &MultiRecordTransactionalWrite,
 ) -> Result<(), StorageError> {
-    if request.operation_id.trim().is_empty() {
-        return Err(StoreError::EmptyOperationId.into());
-    }
-    if request.writes.is_empty() {
-        return Err(StoreError::EmptyTransactionRecords.into());
-    }
+    request.validate_persisted()?;
     let mut records = request
         .writes
         .iter()
@@ -812,17 +854,6 @@ fn validate_multi_transaction_request(
                 record: pair[0].clone(),
             }
             .into());
-        }
-    }
-    for write in &request.writes {
-        if write.record.namespace.trim().is_empty() {
-            return Err(StoreError::InvalidKey("namespace is empty").into());
-        }
-        if write.record.key.trim().is_empty() {
-            return Err(StoreError::InvalidKey("key is empty").into());
-        }
-        if write.schema.trim().is_empty() {
-            return Err(StoreError::InvalidKey("schema is empty").into());
         }
     }
     Ok(())
@@ -1805,7 +1836,7 @@ impl PostgresSnapshotStore {
         }
         Ok(records
             .iter()
-            .map(|record| snapshots.remove(record))
+            .map(|record| snapshots.get(record).cloned())
             .collect())
     }
 
@@ -1907,34 +1938,87 @@ impl PostgresSnapshotStore {
         let _postgres_timer = self.metrics.latency.start(Stage::PostgresOperation);
         let _kind_timer = self.metrics.latency.start(Stage::PostgresWriteOperation);
         client.ensure_connected().await?;
-        let transaction = client.transaction().await?;
-        if fence_sequences.is_some() {
-            transaction
-                .batch_execute(&format!(
-                    "SET LOCAL statement_timeout = {QUEUED_FLUSH_STATEMENT_TIMEOUT_MS}"
-                ))
-                .await?;
-        }
-        for (index, values) in prepared.into_iter().enumerate() {
-            let Some((schema_version, expected, updated_at, fence)) = values else {
-                continue;
-            };
-            match save_snapshot_in_transaction(
-                &transaction,
-                &requests[index],
-                schema_version,
-                expected,
-                updated_at,
-                fence,
-            )
-            .await
-            {
-                Ok(outcome) => results[index] = Some(Ok(outcome)),
-                Err(error @ StorageError::Core(_)) => results[index] = Some(Err(error)),
-                Err(error) => return Err(error),
+        let mut batch_data_exception = false;
+        {
+            let transaction = client.transaction().await?;
+            if fence_sequences.is_some() {
+                transaction
+                    .batch_execute(&format!(
+                        "SET LOCAL statement_timeout = {QUEUED_FLUSH_STATEMENT_TIMEOUT_MS}"
+                    ))
+                    .await?;
+            }
+            for (index, values) in prepared.iter().enumerate() {
+                let Some((schema_version, expected, updated_at, fence)) = *values else {
+                    continue;
+                };
+                match save_snapshot_in_transaction(
+                    &transaction,
+                    &requests[index],
+                    schema_version,
+                    expected,
+                    updated_at,
+                    fence,
+                )
+                .await
+                {
+                    Ok(outcome) => results[index] = Some(Ok(outcome)),
+                    Err(error @ StorageError::Core(_)) => results[index] = Some(Err(error)),
+                    Err(error) if fence_sequences.is_some() && error.is_data_exception() => {
+                        // Whole-batch SQLSTATE 22xxx only triggers per-item attribution; never mark
+                        // unrelated valid siblings dead-lettered.
+                        batch_data_exception = true;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if !batch_data_exception {
+                transaction.commit().await?;
             }
         }
-        transaction.commit().await?;
+        if batch_data_exception {
+            struct PostgresSingleRunner<'a, 'g> {
+                client: &'a mut postgres_diagnostics::PostgresGuard<'g>,
+                requests: &'a [SnapshotWrite],
+            }
+            impl FencedSingleRunner<(i64, Option<i64>, i64, Option<i64>)> for PostgresSingleRunner<'_, '_> {
+                async fn run_single(
+                    &mut self,
+                    index: usize,
+                    (schema_version, expected, updated_at, fence): (
+                        i64,
+                        Option<i64>,
+                        i64,
+                        Option<i64>,
+                    ),
+                ) -> Result<SnapshotWriteOutcome, StorageError> {
+                    self.client.ensure_connected().await?;
+                    let transaction = self.client.transaction().await?;
+                    transaction
+                        .batch_execute(&format!(
+                            "SET LOCAL statement_timeout = {QUEUED_FLUSH_STATEMENT_TIMEOUT_MS}"
+                        ))
+                        .await?;
+                    let outcome = save_snapshot_in_transaction(
+                        &transaction,
+                        &self.requests[index],
+                        schema_version,
+                        expected,
+                        updated_at,
+                        fence,
+                    )
+                    .await?;
+                    transaction.commit().await?;
+                    Ok(outcome)
+                }
+            }
+            let mut runner = PostgresSingleRunner {
+                client: &mut client,
+                requests,
+            };
+            attribute_fenced_batch_after_data_exception(&prepared, &mut results, &mut runner).await;
+        }
         Ok(results
             .into_iter()
             .map(|result| {
@@ -1950,6 +2034,30 @@ impl PostgresSnapshotStore {
 
 /// 排队写落库语句的超时，远小于默认30秒积压租约。 / Statement timeout for queued flushes, well under the default 30 s lease.
 pub const QUEUED_FLUSH_STATEMENT_TIMEOUT_MS: u64 = 10_000;
+
+trait FencedSingleRunner<T> {
+    async fn run_single(
+        &mut self,
+        index: usize,
+        values: T,
+    ) -> Result<SnapshotWriteOutcome, StorageError>;
+}
+
+async fn attribute_fenced_batch_after_data_exception<T, R>(
+    prepared: &[Option<T>],
+    results: &mut [Option<Result<SnapshotWriteOutcome, StorageError>>],
+    runner: &mut R,
+) where
+    T: Copy,
+    R: FencedSingleRunner<T>,
+{
+    for (index, values) in prepared.iter().copied().enumerate() {
+        let Some(values) = values else {
+            continue;
+        };
+        results[index] = Some(runner.run_single(index, values).await);
+    }
+}
 
 async fn save_snapshot_in_transaction(
     transaction: &Transaction<'_>,
@@ -2450,22 +2558,59 @@ impl AsyncMultiRecordTransactionStore for PostgresSnapshotStore {
         let _postgres_timer = self.metrics.latency.start(Stage::PostgresOperation);
         let _kind_timer = self.metrics.latency.start(Stage::PostgresReadOperation);
         client.ensure_connected().await?;
-        let header = client
-            .query_opt(
-                "SELECT result, record_count FROM dbproxy_multi_transactions WHERE operation_id = $1",
+        // 单条语句内完成头表、退休标记与明细行读取，保证同一 MVCC 快照，避免退休竞态误报 OperationIdConflict。
+        // Read header, retirement marker, and record rows in one statement/MVCC snapshot so concurrent
+        // retirement never splits the query into a false OperationIdConflict.
+        let rows = client
+            .query(
+                r#"
+WITH header AS (
+    SELECT result, record_count
+    FROM dbproxy_multi_transactions
+    WHERE operation_id = $1
+),
+claim AS (
+    SELECT EXISTS (
+        SELECT 1
+        FROM dbproxy_operation_claims
+        WHERE operation_id = $1
+          AND operation_kind = 'multi'
+          AND retired_at IS NOT NULL
+    ) AS retired
+),
+records AS (
+    SELECT namespace, record_key, new_revision
+    FROM dbproxy_multi_transaction_records
+    WHERE operation_id = $1
+)
+SELECT
+    (SELECT retired FROM claim) AS retired,
+    CASE
+        WHEN ROW_NUMBER() OVER (ORDER BY r.namespace COLLATE "C", r.record_key COLLATE "C") = 1
+        THEN h.result
+        ELSE NULL
+    END AS result,
+    h.record_count,
+    r.namespace,
+    r.record_key,
+    r.new_revision
+FROM (SELECT 1) AS anchor
+LEFT JOIN header h ON TRUE
+LEFT JOIN records r ON h.record_count IS NOT NULL
+ORDER BY r.namespace COLLATE "C", r.record_key COLLATE "C"
+"#,
                 &[&operation_id],
             )
             .await?;
-        let Some(header) = header else {
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let retired: bool = first.get(0);
+        let expected_count: Option<i64> = first.get(2);
+        let Some(expected_count) = expected_count else {
             // A retired receipt is "expired", never "not executed": the caller must not run the
             // operation again because its receipt is gone.
-            let retired = client
-                .query_opt(
-                    "SELECT 1 FROM dbproxy_operation_claims WHERE operation_id = $1 AND operation_kind = 'multi' AND retired_at IS NOT NULL",
-                    &[&operation_id],
-                )
-                .await?;
-            if retired.is_some() {
+            if retired {
                 return Err(StoreError::OperationExpired {
                     operation_id: operation_id.to_string(),
                 }
@@ -2473,30 +2618,30 @@ impl AsyncMultiRecordTransactionStore for PostgresSnapshotStore {
             }
             return Ok(None);
         };
-        // 与 sorted_unique_records 的 Rust 字节序逐位比对，必须按 "C"（字节）排序，不能用库默认排序规则。
-        // Compared by position with the Rust byte order of sorted_unique_records: sort with "C"
-        // (bytes), never the database default collation.
-        let rows = client
-            .query(
-                "SELECT namespace, record_key, new_revision FROM dbproxy_multi_transaction_records WHERE operation_id = $1 ORDER BY namespace COLLATE \"C\", record_key COLLATE \"C\"",
-                &[&operation_id],
-            )
-            .await?;
-        let expected_count: i64 = header.get(1);
+        let result_bytes: Vec<u8> = first.get::<_, Option<Vec<u8>>>(1).unwrap_or_default();
+        let record_rows = rows
+            .iter()
+            .filter_map(|row| {
+                let namespace: Option<String> = row.get(3);
+                let key: Option<String> = row.get(4);
+                let new_revision: Option<i64> = row.get(5);
+                Some((namespace?, key?, new_revision?))
+            })
+            .collect::<Vec<_>>();
         if expected_count < 0
-            || rows.len() != expected_records.len()
-            || rows.len() as i64 != expected_count
+            || record_rows.len() != expected_records.len()
+            || record_rows.len() as i64 != expected_count
         {
             return Err(StoreError::OperationIdConflict {
                 operation_id: operation_id.to_string(),
             }
             .into());
         }
-        let mut receipts = Vec::with_capacity(rows.len());
-        for (row, expected) in rows.iter().zip(expected_records.iter()) {
-            if row.get::<_, String>(0) != expected.namespace
-                || row.get::<_, String>(1) != expected.key
-            {
+        let mut receipts = Vec::with_capacity(record_rows.len());
+        for ((namespace, key, new_revision), expected) in
+            record_rows.into_iter().zip(expected_records.iter())
+        {
+            if namespace != expected.namespace || key != expected.key {
                 return Err(StoreError::OperationIdConflict {
                     operation_id: operation_id.to_string(),
                 }
@@ -2504,13 +2649,13 @@ impl AsyncMultiRecordTransactionStore for PostgresSnapshotStore {
             }
             receipts.push(TransactionRecordReceipt {
                 record: expected.clone(),
-                new_revision: revision_from_i64(expected, row.get(2))?,
+                new_revision: revision_from_i64(expected, new_revision)?,
             });
         }
         Ok(Some(MultiRecordTransactionReceipt {
             operation_id: operation_id.to_string(),
             records: receipts,
-            result: header.get(0),
+            result: result_bytes,
         }))
     }
 
@@ -2531,6 +2676,7 @@ impl PostgresSnapshotStore {
         effects: CommitEffects,
     ) -> Result<MultiRecordTransactionalWriteOutcome, StorageError> {
         let effects = effects.normalize()?;
+        effects.validate_persisted()?;
         validate_multi_transaction_request(&request)?;
         let mut request = request;
         request.writes.sort_by(|left, right| {
@@ -2765,6 +2911,51 @@ enum CacheFallbackCircuitPermit {
     HalfOpen { generation: u64 },
 }
 
+/// RAII 熔断许可守卫：若持许可的 Future 被取消或 panic，Drop 自动按失败结算，防止 HalfOpen 永久锁死。
+/// RAII guard for a circuit-breaker permit: dropping without explicit settlement records failure so a
+/// cancelled or panicked HalfOpen probe never bricks the breaker.
+struct CacheFallbackCircuitGuard {
+    circuit: Arc<CacheFallbackCircuit>,
+    permit: Option<CacheFallbackCircuitPermit>,
+}
+
+impl CacheFallbackCircuitGuard {
+    fn succeeded(mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.circuit.succeeded(permit);
+        }
+    }
+
+    fn failed(mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.circuit.failed(permit);
+        }
+    }
+}
+
+impl Drop for CacheFallbackCircuitGuard {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.circuit.failed(permit);
+        }
+    }
+}
+
+struct RefreshingGuard {
+    refreshing: Arc<StdMutex<HashSet<RecordKey>>>,
+    record: RecordKey,
+}
+
+impl Drop for RefreshingGuard {
+    fn drop(&mut self) {
+        let mut refreshing = self
+            .refreshing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        refreshing.remove(&self.record);
+    }
+}
+
 /// Small in-process circuit breaker around PostgreSQL cache-fallback reads.
 ///
 /// Each TieredSnapshotStore owns one breaker for its connection shard. The semaphore still caps
@@ -2910,7 +3101,7 @@ struct CacheReadCoordinator {
     refresh_slots: Arc<Semaphore>,
     fallback_timeout: Duration,
     fallback_timeout_ms: u64,
-    fallback_circuit: CacheFallbackCircuit,
+    fallback_circuit: Arc<CacheFallbackCircuit>,
     fallback_lock: CacheFallbackLockConfig,
 }
 
@@ -2930,7 +3121,7 @@ impl CacheReadCoordinator {
             refresh_slots: Arc::new(Semaphore::new(config.max_concurrent)),
             fallback_timeout: config.timeout,
             fallback_timeout_ms: config.timeout_ms(),
-            fallback_circuit: CacheFallbackCircuit::new(circuit_config)?,
+            fallback_circuit: Arc::new(CacheFallbackCircuit::new(circuit_config)?),
             fallback_lock: lock_config,
         })
     }
@@ -2967,16 +3158,12 @@ impl CacheReadCoordinator {
         }
     }
 
-    fn allow_fallback(&self) -> Result<CacheFallbackCircuitPermit, StorageError> {
-        self.fallback_circuit.allow()
-    }
-
-    fn fallback_succeeded(&self, permit: CacheFallbackCircuitPermit) {
-        self.fallback_circuit.succeeded(permit);
-    }
-
-    fn fallback_failed(&self, permit: CacheFallbackCircuitPermit) {
-        self.fallback_circuit.failed(permit);
+    fn allow_fallback(&self) -> Result<CacheFallbackCircuitGuard, StorageError> {
+        let permit = self.fallback_circuit.allow()?;
+        Ok(CacheFallbackCircuitGuard {
+            circuit: Arc::clone(&self.fallback_circuit),
+            permit: Some(permit),
+        })
     }
 
     fn fallback_lock_config(&self) -> CacheFallbackLockConfig {
@@ -3004,7 +3191,7 @@ impl CacheReadCoordinator {
 /// Redis snapshot cache; it only caches PostgreSQL-committed envelopes.
 #[derive(Clone)]
 pub struct RedisSnapshotCache {
-    connection: Arc<Mutex<ConnectionManager>>,
+    connection: ConnectionManager,
     metrics: Arc<StorageMetrics>,
     policy: SnapshotCacheConfig,
 }
@@ -3052,7 +3239,7 @@ impl RedisSnapshotCache {
         let policy = policy.validate()?;
         let connection = open_redis_connection_manager(url).await?;
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection,
             metrics,
             policy,
         })
@@ -3113,9 +3300,18 @@ impl RedisSnapshotCache {
                 Ok(CacheLookup::Miss)
             };
         };
-        let snapshot = bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-            .map(|(snapshot, _)| snapshot)
-            .map_err(|error| StorageError::Codec(error.to_string()))?;
+        let payload_bytes = if bytes.len() > CACHE_VALUE_REVISION_HEADER_LEN
+            && bytes.starts_with(CACHE_VALUE_REVISION_TAG)
+            && bytes[CACHE_VALUE_REVISION_HEADER_LEN - 1] == b':'
+        {
+            &bytes[CACHE_VALUE_REVISION_HEADER_LEN..]
+        } else {
+            bytes.as_slice()
+        };
+        let snapshot =
+            bincode::serde::decode_from_slice(payload_bytes, bincode::config::standard())
+                .map(|(snapshot, _)| snapshot)
+                .map_err(|error| StorageError::Codec(error.to_string()))?;
         // Freshness is a short-lived Redis marker rather than an application-clock timestamp.
         // Missing markers include both naturally stale entries and entries from older versions.
         let stale = values[1].is_none();
@@ -3137,7 +3333,7 @@ impl RedisSnapshotCache {
     }
 
     async fn lookup_unobserved(&self, record: &RecordKey) -> Result<CacheLookup, StorageError> {
-        let mut connection = self.connection.lock().await;
+        let mut connection = self.connection.clone();
         let keys = [
             Self::cache_key(record),
             Self::freshness_key(record),
@@ -3145,7 +3341,7 @@ impl RedisSnapshotCache {
         ];
         let values: Vec<Option<Vec<u8>>> = redis::cmd("MGET")
             .arg(&keys)
-            .query_async(&mut *connection)
+            .query_async(&mut connection)
             .await?;
         Self::decode_lookup(&values)
     }
@@ -3173,10 +3369,10 @@ impl RedisSnapshotCache {
                 ]
             })
             .collect::<Vec<_>>();
-        let mut connection = self.connection.lock().await;
+        let mut connection = self.connection.clone();
         let values: Vec<Option<Vec<u8>>> = redis::cmd("MGET")
             .arg(keys)
-            .query_async(&mut *connection)
+            .query_async(&mut connection)
             .await?;
         if values.len() != records.len().saturating_mul(3) {
             return Err(StorageError::CacheProtocol(format!(
@@ -3243,24 +3439,24 @@ impl RedisSnapshotCache {
         token: &str,
         lease_ms: u64,
     ) -> Result<bool, StorageError> {
-        let mut connection = self.connection.lock().await;
+        let mut connection = self.connection.clone();
         let result: Option<String> = redis::cmd("SET")
             .arg(Self::fallback_lock_key(record))
             .arg(token)
             .arg("NX")
             .arg("PX")
             .arg(lease_ms)
-            .query_async(&mut *connection)
+            .query_async(&mut connection)
             .await?;
         Ok(result.is_some())
     }
 
     async fn release_fallback_lock(&self, lock: &CacheFallbackLock) -> Result<(), StorageError> {
-        let mut connection = self.connection.lock().await;
+        let mut connection = self.connection.clone();
         let _: i64 = Script::new(CACHE_FALLBACK_LOCK_RELEASE_SCRIPT)
             .key(&lock.key)
             .arg(&lock.token)
-            .invoke_async(&mut *connection)
+            .invoke_async(&mut connection)
             .await?;
         Ok(())
     }
@@ -3274,7 +3470,7 @@ impl RedisSnapshotCache {
             let revision = Self::revision_token(snapshot.revision);
             let fresh_ttl = self.policy.fresh_ttl_ms(&snapshot.record);
             let hard_ttl = self.policy.hard_ttl_ms(&snapshot.record);
-            let mut connection = self.connection.lock().await;
+            let mut connection = self.connection.clone();
             let _: i64 = Script::new(REVISION_AWARE_CACHE_PUT_SCRIPT)
                 .key(Self::cache_key(&snapshot.record))
                 .key(Self::revision_key(&snapshot.record))
@@ -3284,7 +3480,7 @@ impl RedisSnapshotCache {
                 .arg(revision)
                 .arg(fresh_ttl)
                 .arg(hard_ttl)
-                .invoke_async(&mut *connection)
+                .invoke_async(&mut connection)
                 .await?;
             Ok(())
         }
@@ -3330,8 +3526,8 @@ impl RedisSnapshotCache {
                     .arg(hard_ttl);
             }
             let _: i64 = {
-                let mut connection = self.connection.lock().await;
-                invocation.invoke_async(&mut *connection).await?
+                let mut connection = self.connection.clone();
+                invocation.invoke_async(&mut connection).await?
             };
             Ok(())
         }
@@ -3357,7 +3553,7 @@ impl RedisSnapshotCache {
             return Ok(());
         }
         let result = async {
-            let mut connection = self.connection.lock().await;
+            let mut connection = self.connection.clone();
             let stored: i64 = Script::new(NEGATIVE_CACHE_PUT_SCRIPT)
                 .key(Self::cache_key(record))
                 .key(Self::revision_key(record))
@@ -3369,7 +3565,7 @@ impl RedisSnapshotCache {
                         .map(Self::revision_token)
                         .unwrap_or_default(),
                 )
-                .invoke_async(&mut *connection)
+                .invoke_async(&mut connection)
                 .await?;
             Ok(stored == 1)
         }
@@ -3386,13 +3582,13 @@ impl RedisSnapshotCache {
     /// Delete one snapshot cache entry; repair uses this when the durable record is absent.
     pub async fn delete(&self, record: &RecordKey) -> Result<(), StorageError> {
         let result = async {
-            let mut connection = self.connection.lock().await;
+            let mut connection = self.connection.clone();
             let _: i64 = Script::new(CACHE_DELETE_SCRIPT)
                 .key(Self::cache_key(record))
                 .key(Self::revision_key(record))
                 .key(Self::freshness_key(record))
                 .key(Self::negative_key(record))
-                .invoke_async(&mut *connection)
+                .invoke_async(&mut connection)
                 .await?;
             Ok(())
         }
@@ -3542,7 +3738,7 @@ impl TieredSnapshotStore {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let mut outcomes = match &fence_sequences {
+        let outcomes = match &fence_sequences {
             Some(sequences) => {
                 self.postgres
                     .save_queued_batch(&requests, sequences)
@@ -3563,26 +3759,30 @@ impl TieredSnapshotStore {
         }
 
         if !duplicate_indexes.is_empty() {
-            // 重复写的事务已提交并释放写连接；这里的回读走读池（或无读池时的分片连接），
-            // 新连接必能看到已提交版本。读池满时该回读会返回连接等待错误，不影响已提交数据。
-            // The duplicate's transaction has committed and released the write connection; this
-            // re-read uses the read pool (or the shard connection without a pool), where the
-            // committed revision is always visible. A saturated pool surfaces a wait error here
-            // without affecting the committed data.
+            // 重复写事务已提交并登记持久缓存修复；回读仅用于加速缓存回写，失败时降级交给修复队列收敛，绝不把已提交结果改写成错误。
+            // The duplicate transaction already committed and registered durable cache repair; readback is
+            // best-effort warmup only and must never turn a committed write into an error.
             let records = duplicate_indexes
                 .iter()
                 .map(|index| requests[*index].record.clone())
                 .collect::<Vec<_>>();
-            let loaded = self.postgres.load_multi(&records).await?;
-            for (index, snapshot) in duplicate_indexes.into_iter().zip(loaded) {
-                match snapshot {
-                    Some(snapshot) => snapshots.push(snapshot),
-                    None => {
-                        outcomes[index] = Err(StorageError::MissingAfterWrite {
-                            record: requests[index].record.clone(),
-                        });
+            match self.postgres.load_multi(&records).await {
+                Ok(loaded) => {
+                    for (index, snapshot) in duplicate_indexes.into_iter().zip(loaded) {
+                        match snapshot {
+                            Some(snapshot) => snapshots.push(snapshot),
+                            None => tracing::warn!(
+                                record = ?requests[index].record,
+                                "post-commit duplicate readback returned no row; deferring to cache repair"
+                            ),
+                        }
                     }
                 }
+                Err(error) => tracing::warn!(
+                    %error,
+                    record_count = records.len(),
+                    "post-commit duplicate readback failed; deferring to cache repair"
+                ),
             }
         }
         self.synchronize_committed_cache_multi(&snapshots).await;
@@ -3929,12 +4129,17 @@ impl TieredSnapshotStore {
         if !should_start {
             return;
         }
+        let refresh_guard = RefreshingGuard {
+            refreshing: Arc::clone(&self.refreshing),
+            record: record.clone(),
+        };
         self.metrics.cache_refresh_started();
         let store = self.clone();
         let record = record.clone();
         tokio::spawn(
             async move {
                 let _refresh_slot = refresh_slot;
+                let _refresh_guard = refresh_guard;
                 match store.refresh_cache(&record).await {
                     Ok(()) => store.metrics.cache_refresh_completed(),
                     Err(error) => {
@@ -3942,11 +4147,6 @@ impl TieredSnapshotStore {
                         tracing::debug!(%error, namespace = %record.namespace, key = %record.key, "stale snapshot refresh failed")
                     }
                 }
-                let mut refreshing = store
-                    .refreshing
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                refreshing.remove(&record);
             }
             .in_current_span(),
         );
@@ -3995,11 +4195,11 @@ impl TieredSnapshotStore {
         let loaded =
             match timeout(self.read_coordinator.timeout(), self.postgres.load(record)).await {
                 Ok(Ok(snapshot)) => {
-                    self.read_coordinator.fallback_succeeded(circuit_permit);
+                    circuit_permit.succeeded();
                     snapshot
                 }
                 Ok(Err(error)) => {
-                    self.read_coordinator.fallback_failed(circuit_permit);
+                    circuit_permit.failed();
                     self.record_fallback_error(&error);
                     if let Some(lock) = distributed_lock.take() {
                         self.release_fallback_lock(lock).await;
@@ -4007,7 +4207,7 @@ impl TieredSnapshotStore {
                     return Err(error);
                 }
                 Err(_) => {
-                    self.read_coordinator.fallback_failed(circuit_permit);
+                    circuit_permit.failed();
                     let error = self.read_coordinator.timeout_error();
                     self.record_fallback_error(&error);
                     if let Some(lock) = distributed_lock.take() {
@@ -4185,16 +4385,16 @@ impl TieredSnapshotStore {
         let fallback_result =
             match timeout(self.read_coordinator.timeout(), self.postgres.load(record)).await {
                 Ok(Ok(snapshot)) => {
-                    self.read_coordinator.fallback_succeeded(circuit_permit);
+                    circuit_permit.succeeded();
                     Ok(snapshot)
                 }
                 Ok(Err(error)) => {
-                    self.read_coordinator.fallback_failed(circuit_permit);
+                    circuit_permit.failed();
                     self.record_fallback_error(&error);
                     Err(error)
                 }
                 Err(_) => {
-                    self.read_coordinator.fallback_failed(circuit_permit);
+                    circuit_permit.failed();
                     let error = self.read_coordinator.timeout_error();
                     self.record_fallback_error(&error);
                     Err(error)
@@ -4446,17 +4646,17 @@ impl TieredSnapshotStore {
         .await
         {
             Ok(Ok(loaded)) => {
-                self.read_coordinator.fallback_succeeded(circuit_permit);
+                circuit_permit.succeeded();
                 loaded
             }
             Ok(Err(error)) => {
-                self.read_coordinator.fallback_failed(circuit_permit);
+                circuit_permit.failed();
                 self.record_fallback_error(&error);
                 self.release_fallback_locks(distributed_locks).await;
                 return Err(error);
             }
             Err(_) => {
-                self.read_coordinator.fallback_failed(circuit_permit);
+                circuit_permit.failed();
                 let error = self.read_coordinator.timeout_error();
                 self.record_fallback_error(&error);
                 self.release_fallback_locks(distributed_locks).await;
@@ -4523,17 +4723,23 @@ impl AsyncTransactionalStore for TieredSnapshotStore {
             TransactionalWriteOutcome::Applied { new_revision, .. } => (*new_revision, false),
             TransactionalWriteOutcome::Duplicate { new_revision, .. } => (*new_revision, true),
         };
-        let snapshot = if duplicate {
-            self.postgres
-                .load(&committed_write.record)
-                .await?
-                .ok_or_else(|| StorageError::MissingAfterWrite {
-                    record: committed_write.record.clone(),
-                })?
+        if duplicate {
+            match self.postgres.load(&committed_write.record).await {
+                Ok(Some(snapshot)) => self.synchronize_committed_cache(&snapshot).await,
+                Ok(None) => tracing::warn!(
+                    record = ?committed_write.record,
+                    "post-commit duplicate transaction readback returned no row; deferring to cache repair"
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    record = ?committed_write.record,
+                    "post-commit duplicate transaction readback failed; deferring to cache repair"
+                ),
+            }
         } else {
-            snapshot_from_single_transactional_write(&committed_write, revision)
-        };
-        self.synchronize_committed_cache(&snapshot).await;
+            let snapshot = snapshot_from_single_transactional_write(&committed_write, revision);
+            self.synchronize_committed_cache(&snapshot).await;
+        }
         Ok(outcome)
     }
 }
@@ -4579,15 +4785,17 @@ impl TieredSnapshotStore {
                 .iter()
                 .map(|write| write.record.clone())
                 .collect::<Vec<_>>();
-            self.postgres
-                .load_multi(&keys)
-                .await?
-                .into_iter()
-                .zip(keys)
-                .map(|(snapshot, record)| {
-                    snapshot.ok_or(StorageError::MissingAfterWrite { record })
-                })
-                .collect::<Result<Vec<_>, _>>()?
+            match self.postgres.load_multi(&keys).await {
+                Ok(loaded) => loaded.into_iter().flatten().collect::<Vec<_>>(),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        record_count = keys.len(),
+                        "post-commit duplicate multi-transaction readback failed; deferring to cache repair"
+                    );
+                    Vec::new()
+                }
+            }
         } else {
             let revisions = records
                 .iter()
@@ -4606,7 +4814,9 @@ impl TieredSnapshotStore {
                 })
                 .collect::<Result<Vec<_>, StorageError>>()?
         };
-        self.synchronize_committed_cache_multi(&snapshots).await;
+        if !snapshots.is_empty() {
+            self.synchronize_committed_cache_multi(&snapshots).await;
+        }
         Ok(outcome)
     }
 }
@@ -4950,6 +5160,132 @@ mod tests {
         assert!(matches!(
             RedisSnapshotCache::decode_lookup(&[None, None, None]).unwrap(),
             CacheLookup::Miss
+        ));
+
+        let mut tagged = format!("\0R1:{:020}:", snapshot.revision.0).into_bytes();
+        tagged.extend_from_slice(&bytes);
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[Some(tagged), Some(vec![b'1']), None]).unwrap(),
+            CacheLookup::Fresh(value) if value == snapshot
+        ));
+    }
+
+    #[test]
+    fn dropping_half_open_probe_guard_reopens_circuit_instead_of_deadlocking() {
+        let coordinator = CacheReadCoordinator::new_with_circuit_and_lock(
+            CacheFallbackConfig::default(),
+            CacheFallbackCircuitConfig {
+                failure_threshold: 1,
+                cooldown: Duration::from_millis(10),
+            },
+            CacheFallbackLockConfig::default(),
+        )
+        .unwrap();
+
+        // Trigger Open state via a dropped Closed guard (e.g. cancelled fallback future).
+        let first_guard = coordinator.allow_fallback().unwrap();
+        drop(first_guard);
+        assert!(matches!(
+            coordinator.allow_fallback(),
+            Err(StorageError::CacheFallbackCircuitOpen { .. })
+        ));
+
+        // Wait for cooldown -> HalfOpen probe acquired -> dropped without settling -> must re-open, NOT wedge!
+        std::thread::sleep(Duration::from_millis(20));
+        let probe_guard = coordinator.allow_fallback().unwrap();
+        assert!(matches!(
+            probe_guard.permit,
+            Some(CacheFallbackCircuitPermit::HalfOpen { .. })
+        ));
+        drop(probe_guard);
+        assert!(matches!(
+            coordinator.allow_fallback(),
+            Err(StorageError::CacheFallbackCircuitOpen { .. })
+        ));
+
+        // Next cooldown allows a fresh HalfOpen probe that can recover the circuit to Closed.
+        std::thread::sleep(Duration::from_millis(20));
+        let recovery_guard = coordinator.allow_fallback().unwrap();
+        recovery_guard.succeeded();
+        assert!(coordinator.allow_fallback().is_ok());
+    }
+
+    #[test]
+    fn refreshing_guard_removes_record_on_drop_including_unwind() {
+        let set = Arc::new(StdMutex::new(HashSet::new()));
+        let key = RecordKey::new("tests", "swr-guard").unwrap();
+        set.lock().unwrap().insert(key.clone());
+        let guard = RefreshingGuard {
+            refreshing: Arc::clone(&set),
+            record: key.clone(),
+        };
+        assert!(set.lock().unwrap().contains(&key));
+        drop(guard);
+        assert!(!set.lock().unwrap().contains(&key));
+    }
+
+    #[tokio::test]
+    async fn fenced_batch_data_exception_attribution_keeps_committed_siblings_when_later_slot_fails()
+     {
+        struct FakeSingleRunner {
+            seen: Vec<usize>,
+        }
+        impl FencedSingleRunner<u64> for FakeSingleRunner {
+            async fn run_single(
+                &mut self,
+                index: usize,
+                fence: u64,
+            ) -> Result<SnapshotWriteOutcome, StorageError> {
+                self.seen.push(index);
+                match index {
+                    0 => Ok(SnapshotWriteOutcome::Applied {
+                        revision: Revision(fence),
+                    }),
+                    1 => Err(StorageError::PersistenceProtocol(
+                        "22021 invalid byte sequence".to_string(),
+                    )),
+                    2 => Err(StorageError::PostgresConnectTimeout { timeout_ms: 100 }),
+                    _ => unreachable!("unprepared slot must not execute"),
+                }
+            }
+        }
+
+        let prepared = [Some(10_u64), Some(20_u64), Some(30_u64), None];
+        let mut results: Vec<Option<Result<SnapshotWriteOutcome, StorageError>>> = vec![
+            Some(Ok(SnapshotWriteOutcome::Applied {
+                revision: Revision(999),
+            })),
+            None,
+            None,
+            Some(Err(StorageError::Core(StoreError::InvalidField(
+                "schema is empty",
+            )))),
+        ];
+        let mut runner = FakeSingleRunner { seen: Vec::new() };
+        attribute_fenced_batch_after_data_exception(&prepared, &mut results, &mut runner).await;
+
+        assert_eq!(runner.seen, vec![0, 1, 2]);
+        assert!(matches!(
+            results[0],
+            Some(Ok(SnapshotWriteOutcome::Applied {
+                revision: Revision(10)
+            }))
+        ));
+        assert!(matches!(
+            results[1],
+            Some(Err(StorageError::PersistenceProtocol(_)))
+        ));
+        assert!(matches!(
+            results[2],
+            Some(Err(StorageError::PostgresConnectTimeout {
+                timeout_ms: 100
+            }))
+        ));
+        assert!(matches!(
+            results[3],
+            Some(Err(StorageError::Core(StoreError::InvalidField(
+                "schema is empty"
+            ))))
         ));
     }
 }

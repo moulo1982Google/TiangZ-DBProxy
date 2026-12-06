@@ -445,7 +445,35 @@ async fn run_servers(
     // 只有启用崩溃诊断且设置了自测环境变量时才会触发，用于验证报告与转储。
     // Fires only with crash diagnostics on and the self-test variable set; used to verify reports and dumps.
     crash_diagnostics::run_self_test_if_requested();
-    let serve_result = server.serve(shutdown_rx.clone()).await;
+    let mut worker_exit_error: Option<std::io::Error> = None;
+    let serve_result = {
+        let mut serve_future = std::pin::pin!(server.serve(shutdown_rx.clone()));
+        loop {
+            tokio::select! {
+                result = &mut serve_future => break result,
+                Some(joined) = workers.join_next(), if !workers.is_empty() => {
+                    if !*shutdown_rx.borrow() {
+                        match joined {
+                            Ok(()) => tracing::error!("DBProxy background worker exited unexpectedly; initiating graceful shutdown"),
+                            Err(error) => tracing::error!(%error, "DBProxy background worker panicked; initiating graceful shutdown"),
+                        }
+                        if worker_exit_error.is_none() {
+                            worker_exit_error = Some(std::io::Error::other(
+                                "DBProxy background worker stopped unexpectedly",
+                            ));
+                        }
+                        admission_metrics.mark_stopping();
+                        for metrics in &tenant_metrics {
+                            metrics.mark_stopping();
+                        }
+                        let _ = shutdown_tx.send(true);
+                    } else if let Err(error) = joined {
+                        tracing::error!(%error, "DBProxy worker stopped unexpectedly during shutdown");
+                    }
+                }
+            }
+        }
+    };
     signal_task.abort();
     admission_metrics.mark_stopping();
     for metrics in &tenant_metrics {
@@ -470,6 +498,13 @@ async fn run_servers(
         monitor.stop().await;
     }
     serve_result?;
+    if let Some(error) = worker_exit_error {
+        for metrics in &tenant_metrics {
+            metrics.mark_stopped();
+        }
+        admission_metrics.mark_stopped();
+        return Err(error.into());
+    }
     for metrics in &tenant_metrics {
         metrics.mark_stopped();
     }

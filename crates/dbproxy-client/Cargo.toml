@@ -13,3 +13,6 @@ thiserror.workspace = true
 tiangz-dbproxy-core = { path = "../dbproxy-core" }
 tiangz-dbproxy-protocol = { path = "../dbproxy-protocol" }
 tokio.workspace = true
+
+[lints]
+workspace = true

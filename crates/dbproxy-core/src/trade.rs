@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     OutboxEvent, Revision, StoreError, TransactionRecordReceipt, TransactionalRecordWrite,
+    validate_persisted_i64, validate_persisted_text,
 };
 
 /// DBProxy认可的最小托管状态机；Settled和Cancelled是终态。
@@ -128,12 +129,24 @@ fn is_valid_transition(from: Option<TradeState>, to: TradeState) -> bool {
 pub fn normalize_trade_transaction(
     mut request: TradeTransaction,
 ) -> Result<TradeTransaction, StoreError> {
-    if request.operation_id.trim().is_empty() {
-        return Err(StoreError::EmptyOperationId);
-    }
-    if request.transition.trade_id.trim().is_empty() {
-        return Err(StoreError::EmptyTradeId);
-    }
+    validate_persisted_text(
+        &request.operation_id,
+        StoreError::EmptyOperationId,
+        "operation_id contains NUL",
+    )?;
+    validate_persisted_text(
+        &request.transition.trade_id,
+        StoreError::EmptyTradeId,
+        "trade_id contains NUL",
+    )?;
+    validate_persisted_i64(
+        request.transition.expected_version.0,
+        "trade.expected_version exceeds i64::MAX",
+    )?;
+    validate_persisted_i64(
+        request.transition.updated_at_unix_ms,
+        "trade.updated_at_unix_ms exceeds i64::MAX",
+    )?;
     if request.writes.is_empty() {
         return Err(StoreError::EmptyTradeRecords);
     }
@@ -162,12 +175,7 @@ pub fn normalize_trade_transaction(
             .then_with(|| left.record.key.cmp(&right.record.key))
     });
     for write in &request.writes {
-        if write.record.namespace.trim().is_empty() {
-            return Err(StoreError::InvalidKey("namespace is empty"));
-        }
-        if write.record.key.trim().is_empty() {
-            return Err(StoreError::InvalidKey("key is empty"));
-        }
+        write.validate_persisted()?;
     }
     for pair in request.writes.windows(2) {
         if pair[0].record == pair[1].record {
@@ -186,6 +194,9 @@ pub fn normalize_trade_transaction(
         if posting.posting_id.trim().is_empty() {
             return Err(StoreError::InvalidLedgerPosting("posting id is empty"));
         }
+        if posting.posting_id.contains('\0') {
+            return Err(StoreError::InvalidLedgerPosting("posting id contains NUL"));
+        }
         if !posting_ids.insert(posting.posting_id.clone()) {
             return Err(StoreError::DuplicateLedgerPosting {
                 posting_id: posting.posting_id.clone(),
@@ -194,8 +205,14 @@ pub fn normalize_trade_transaction(
         if posting.account_id.trim().is_empty() {
             return Err(StoreError::InvalidLedgerPosting("account id is empty"));
         }
+        if posting.account_id.contains('\0') {
+            return Err(StoreError::InvalidLedgerPosting("account id contains NUL"));
+        }
         if posting.asset.trim().is_empty() {
             return Err(StoreError::InvalidLedgerPosting("asset is empty"));
+        }
+        if posting.asset.contains('\0') {
+            return Err(StoreError::InvalidLedgerPosting("asset contains NUL"));
         }
         if posting.amount == 0 {
             return Err(StoreError::InvalidLedgerPosting("amount is zero"));
@@ -219,6 +236,9 @@ pub fn normalize_trade_transaction(
         if event.event_id.trim().is_empty() {
             return Err(StoreError::InvalidOutboxEvent("event id is empty"));
         }
+        if event.event_id.contains('\0') {
+            return Err(StoreError::InvalidOutboxEvent("event id contains NUL"));
+        }
         if !event_ids.insert(event.event_id.clone()) {
             return Err(StoreError::DuplicateOutboxEvent {
                 event_id: event.event_id.clone(),
@@ -227,9 +247,19 @@ pub fn normalize_trade_transaction(
         if event.topic.trim().is_empty() {
             return Err(StoreError::InvalidOutboxEvent("topic is empty"));
         }
+        if event.topic.contains('\0') {
+            return Err(StoreError::InvalidOutboxEvent("topic contains NUL"));
+        }
         if event.partition_key.trim().is_empty() {
             return Err(StoreError::InvalidOutboxEvent("partition key is empty"));
         }
+        if event.partition_key.contains('\0') {
+            return Err(StoreError::InvalidOutboxEvent("partition key contains NUL"));
+        }
+        validate_persisted_i64(
+            event.occurred_at_unix_ms,
+            "outbox_event.occurred_at_unix_ms exceeds i64::MAX",
+        )?;
     }
     Ok(request)
 }

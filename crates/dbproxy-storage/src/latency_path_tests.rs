@@ -46,46 +46,68 @@ pub(super) async fn postgres(
     (store, arrived, peer)
 }
 
-async fn cache(metrics: Arc<StorageMetrics>, fail: bool) -> (RedisSnapshotCache, Peer) {
+async fn cache_with_stall(
+    metrics: Arc<StorageMetrics>,
+    fail: bool,
+    stall: Arc<std::sync::atomic::AtomicBool>,
+) -> (RedisSnapshotCache, Peer) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("redis://{}/", listener.local_addr().unwrap());
     let peer = Peer(tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).await.unwrap() == 0 {
-                break;
-            }
-            let count: usize = line.trim().strip_prefix('*').unwrap().parse().unwrap();
-            assert!(count <= 128);
-            let mut args = Vec::new();
-            for _ in 0..count {
-                line.clear();
-                reader.read_line(&mut line).await.unwrap();
-                let size: usize = line.trim().strip_prefix('$').unwrap().parse().unwrap();
-                assert!(size <= 65536);
-                let mut value = vec![0; size + 2];
-                reader.read_exact(&mut value).await.unwrap();
-                value.truncate(size);
-                args.push(value);
-            }
-            let script = matches!(args[0].as_slice(), b"EVAL" | b"EVALSHA");
-            let response: &[u8] = if script && fail {
-                b"-ERR injected cache failure\r\n"
-            } else if script {
-                b":1\r\n"
-            } else {
-                b"+OK\r\n"
-            };
-            writer.write_all(response).await.unwrap();
+        while let Ok((stream, _)) = listener.accept().await {
+            let stall = Arc::clone(&stall);
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(reader);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let count: usize = line.trim().strip_prefix('*').unwrap().parse().unwrap();
+                    assert!(count <= 128);
+                    let mut args = Vec::new();
+                    for _ in 0..count {
+                        line.clear();
+                        reader.read_line(&mut line).await.unwrap();
+                        let size: usize = line.trim().strip_prefix('$').unwrap().parse().unwrap();
+                        assert!(size <= 65536);
+                        let mut value = vec![0; size + 2];
+                        reader.read_exact(&mut value).await.unwrap();
+                        value.truncate(size);
+                        args.push(value);
+                    }
+                    if stall.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    let script = matches!(args[0].as_slice(), b"EVAL" | b"EVALSHA");
+                    let response: &[u8] = if script && fail {
+                        b"-ERR injected cache failure\r\n"
+                    } else if script {
+                        b":1\r\n"
+                    } else {
+                        b"+OK\r\n"
+                    };
+                    if writer.write_all(response).await.is_err() {
+                        break;
+                    }
+                }
+            });
         }
     }));
     let cache = RedisSnapshotCache::connect_with_metrics(&url, metrics)
         .await
         .unwrap();
     (cache, peer)
+}
+
+async fn cache(metrics: Arc<StorageMetrics>, fail: bool) -> (RedisSnapshotCache, Peer) {
+    cache_with_stall(
+        metrics,
+        fail,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .await
 }
 
 fn stage(metrics: &StorageMetrics, name: &str) -> StorageStageSnapshot {
@@ -469,16 +491,33 @@ async fn request_postgres_reconnect_failure_is_shared_by_waiters() {
     .expect("reconnect fixture deadline");
 }
 
-// 固定住缓存连接锁，验证预算覆盖排队，而不是仅覆盖已经发出的 Redis 命令。
-// Hold the cache mutex: the independent budget must include queueing, not just network I/O.
+// 模拟缓存通道停滞，验证缓存预算独立生效，不拖累 2 秒 PG 预算且不误发 repair ack。
+// Stall the Redis cache peer: the independent cache budget must expire cleanly without touching PG or repair ack.
 #[tokio::test]
 async fn cache_queue_timeouts_use_cache_budget_without_attempting_repair_ack() {
     timeout(Duration::from_secs(1), async {
-        let (mut store, mut arrived, _pg, _redis) = tiered(false).await;
-        let coordinator = Arc::get_mut(&mut store.read_coordinator).unwrap();
+        let metrics = Arc::new(StorageMetrics::default());
+        let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (postgres, mut arrived, _pg) = postgres(metrics.clone()).await;
+        let (cache, _redis) = cache_with_stall(metrics.clone(), false, Arc::clone(&stall)).await;
+        let mut coordinator = CacheReadCoordinator::new_with_circuit_and_lock(
+            CacheFallbackConfig::default(),
+            CacheFallbackCircuitConfig::default(),
+            CacheFallbackLockConfig::default(),
+        )
+        .unwrap();
+        coordinator.metrics = metrics.clone();
         coordinator.cache_operation_timeout = Duration::from_millis(20);
-        assert_eq!(coordinator.timeout(), Duration::from_secs(2));
-        let held = store.cache.connection.lock().await;
+        let store = TieredSnapshotStore {
+            postgres,
+            cache,
+            read_coordinator: Arc::new(coordinator),
+            metrics,
+            refreshing: Arc::new(StdMutex::new(HashSet::new())),
+            cache_acknowledgements: None,
+        };
+        assert_eq!(store.read_coordinator.timeout(), Duration::from_secs(2));
+        stall.store(true, Ordering::SeqCst);
         let snapshot = snapshot();
         let record = &snapshot.record;
         let records = [record.clone()];
@@ -527,7 +566,6 @@ async fn cache_queue_timeouts_use_cache_budget_without_attempting_repair_ack() {
                 .iter()
                 .all(|s| s.in_flight == 0)
         );
-        drop(held);
     })
     .await
     .expect("cache queue must not wait for the 2-second PG budget");

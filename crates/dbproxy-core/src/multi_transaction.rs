@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use super::{RecordKey, Revision, SnapshotEnvelope, StoreError};
+use super::{
+    RecordKey, Revision, SnapshotEnvelope, StoreError, validate_persisted_i64,
+    validate_persisted_text,
+};
 
 /// 多记录事务中的一个完整快照写入。 / One complete snapshot write in a multi-record transaction.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -22,6 +25,26 @@ pub struct TransactionalRecordWrite {
     pub updated_at_unix_ms: u64,
 }
 
+impl TransactionalRecordWrite {
+    pub fn validate_persisted(&self) -> Result<(), StoreError> {
+        self.record.validate()?;
+        validate_persisted_text(
+            &self.schema,
+            StoreError::InvalidKey("schema is empty"),
+            "schema contains NUL",
+        )?;
+        validate_persisted_i64(
+            self.expected_revision.0,
+            "expected_revision exceeds i64::MAX",
+        )?;
+        validate_persisted_i64(
+            self.updated_at_unix_ms,
+            "updated_at_unix_ms exceeds i64::MAX",
+        )?;
+        Ok(())
+    }
+}
+
 /// 一次跨记录原子事务。 / One atomic transaction spanning multiple records.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MultiRecordTransactionalWrite {
@@ -30,6 +53,23 @@ pub struct MultiRecordTransactionalWrite {
     pub writes: Vec<TransactionalRecordWrite>,
     /// 提交后返回给业务的原始结果。 / Opaque result returned to the business after commit.
     pub result: Vec<u8>,
+}
+
+impl MultiRecordTransactionalWrite {
+    pub fn validate_persisted(&self) -> Result<(), StoreError> {
+        validate_persisted_text(
+            &self.operation_id,
+            StoreError::EmptyOperationId,
+            "operation_id contains NUL",
+        )?;
+        if self.writes.is_empty() {
+            return Err(StoreError::EmptyTransactionRecords);
+        }
+        for write in &self.writes {
+            write.validate_persisted()?;
+        }
+        Ok(())
+    }
 }
 
 /// 一个已提交记录的新版本。 / New revision of one committed record.
@@ -100,12 +140,7 @@ impl InMemoryMultiRecordTransactionStore {
     fn normalize(
         request: MultiRecordTransactionalWrite,
     ) -> Result<MultiRecordTransactionalWrite, StoreError> {
-        if request.operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId);
-        }
-        if request.writes.is_empty() {
-            return Err(StoreError::EmptyTransactionRecords);
-        }
+        request.validate_persisted()?;
         let mut request = request;
         request.writes.sort_by(|left, right| {
             left.record
@@ -137,8 +172,13 @@ impl AsyncMultiRecordTransactionStore for InMemoryMultiRecordTransactionStore {
         operation_id: &str,
         records: &[RecordKey],
     ) -> Result<Option<MultiRecordTransactionReceipt>, Self::Error> {
-        if operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId);
+        validate_persisted_text(
+            operation_id,
+            StoreError::EmptyOperationId,
+            "operation_id contains NUL",
+        )?;
+        for record in records {
+            record.validate()?;
         }
         let mut expected = records.to_vec();
         expected.sort_by(|left, right| {

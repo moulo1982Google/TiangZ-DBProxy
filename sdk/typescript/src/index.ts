@@ -402,9 +402,15 @@ export class DbProxyClient {
   }
 
   Load(record: DbProxyRecordKey): Promise<DbProxySnapshotEnvelope | undefined> {
-    return this.transport.load(cloneRecordKey(record), ...this.requestOptions()).then((snapshot) =>
-      snapshot ? cloneSnapshot(snapshot) : undefined
-    );
+    const stable = cloneRecordKey(record);
+    return this.transport.load(stable, ...this.requestOptions()).then((snapshot) => {
+      if (!snapshot) return undefined;
+      const cloned = cloneSnapshot(snapshot);
+      if (cloned.record.namespace !== stable.namespace || cloned.record.key !== stable.key) {
+        throw new TypeError("load snapshot identity does not match its request");
+      }
+      return cloned;
+    });
   }
 
   LoadMulti(
@@ -493,11 +499,21 @@ export class DbProxyClient {
   ApplyTransaction(
     write: DbProxyTransactionalWrite,
   ): Promise<DbProxyTransactionalWriteResult> {
-    return this.transport.applyTransaction(cloneTransactionalWrite(write), ...this.requestOptions()).then((result) => ({
-      disposition: result.disposition,
-      newRevision: requireUint64(result.newRevision, "transaction.newRevision"),
-      result: copyBytes(result.result),
-    }));
+    const stable = cloneTransactionalWrite(write);
+    return this.transport.applyTransaction(stable, ...this.requestOptions()).then((result) => {
+      if (result.disposition !== "applied" && result.disposition !== "duplicate") {
+        throw new TypeError("transaction returned an invalid disposition");
+      }
+      const newRevision = requireUint64(result.newRevision, "transaction.newRevision");
+      if (newRevision !== stable.expectedRevision + 1n) {
+        throw new TypeError("transaction newRevision does not match requested expectedRevision");
+      }
+      return {
+        disposition: result.disposition,
+        newRevision,
+        result: copyBytes(result.result),
+      };
+    });
   }
 
   LoadTransaction(
@@ -510,20 +526,43 @@ export class DbProxyClient {
       MAX_IDEMPOTENCY_KEY_BYTES,
     );
     const stableRecord = cloneRecordKey(record);
-    return this.transport.loadTransaction(stableOperationId, stableRecord, ...this.requestOptions()).then((receipt) =>
-      receipt ? cloneTransactionReceipt(receipt) : undefined
-    );
+    return this.transport.loadTransaction(stableOperationId, stableRecord, ...this.requestOptions()).then((receipt) => {
+      if (!receipt) return undefined;
+      const cloned = cloneTransactionReceipt(receipt);
+      if (cloned.operationId !== stableOperationId
+        || cloned.record.namespace !== stableRecord.namespace
+        || cloned.record.key !== stableRecord.key
+        || cloned.newRevision === 0n) {
+        throw new TypeError("transaction receipt identity does not match its request");
+      }
+      return cloned;
+    });
   }
 
   ApplyMultiTransaction(
     write: DbProxyMultiTransactionalWrite,
   ): Promise<DbProxyMultiTransactionalWriteResult> {
     const stable = cloneMultiTransactionalWrite(write);
-    return this.transport.applyMultiTransaction(stable, ...this.requestOptions()).then((result) => ({
-      disposition: result.disposition,
-      records: result.records.map(cloneMultiTransactionRecordReceipt),
-      result: copyBytes(result.result),
-    }));
+    return this.transport.applyMultiTransaction(stable, ...this.requestOptions()).then((result) => {
+      if (result.disposition !== "applied" && result.disposition !== "duplicate") {
+        throw new TypeError("multiTransaction returned an invalid disposition");
+      }
+      const records = result.records.map(cloneMultiTransactionRecordReceipt);
+      if (records.length !== stable.writes.length
+        || new Set(records.map((item) => `${item.record.namespace}\u0000${item.record.key}`)).size !== records.length
+        || stable.writes.some((expected) => !records.some((actual) =>
+          actual.record.namespace === expected.record.namespace
+            && actual.record.key === expected.record.key
+            && actual.newRevision === expected.expectedRevision + 1n
+        ))) {
+        throw new TypeError("multiTransaction receipt does not match requested records");
+      }
+      return {
+        disposition: result.disposition,
+        records,
+        result: copyBytes(result.result),
+      };
+    });
   }
 
   LoadMultiTransaction(
@@ -538,15 +577,33 @@ export class DbProxyClient {
     const stableRecords = cloneMultiTransactionRecords(records);
     return this.transport
       .loadMultiTransaction(stableOperationId, stableRecords, ...this.requestOptions())
-      .then((receipt) => receipt ? cloneMultiTransactionReceipt(receipt) : undefined);
+      .then((receipt) => {
+        if (!receipt) return undefined;
+        const cloned = cloneMultiTransactionReceipt(receipt);
+        if (cloned.operationId !== stableOperationId
+          || cloned.records.length !== stableRecords.length
+          || new Set(cloned.records.map((item) => `${item.record.namespace}\u0000${item.record.key}`)).size !== cloned.records.length
+          || cloned.records.some((item) => item.newRevision === 0n)
+          || stableRecords.some((expected) => !cloned.records.some((actual) =>
+            actual.record.namespace === expected.namespace && actual.record.key === expected.key
+          ))) {
+          throw new TypeError("multiTransaction receipt does not match requested records");
+        }
+        return cloned;
+      });
   }
 
   LoadTrade(tradeId: string): Promise<DbProxyTradeEnvelope | undefined> {
     if (!this.transport.loadTrade) throw new Error("DBProxy transport does not support legacy trades");
     const stableTradeId = requireText(tradeId, "trade.tradeId", MAX_TRADE_ID_BYTES);
-    return this.transport.loadTrade(stableTradeId, ...this.requestOptions()).then((trade) =>
-      trade ? cloneTradeEnvelope(trade) : undefined
-    );
+    return this.transport.loadTrade(stableTradeId, ...this.requestOptions()).then((trade) => {
+      if (!trade) return undefined;
+      const cloned = cloneTradeEnvelope(trade);
+      if (cloned.tradeId !== stableTradeId) {
+        throw new TypeError("trade envelope identity does not match its request");
+      }
+      return cloned;
+    });
   }
 
   ApplyTradeTransaction(
@@ -577,18 +634,30 @@ export class DbProxyClient {
     const stableTradeId = requireText(tradeId, "trade.tradeId", MAX_TRADE_ID_BYTES);
     return this.transport
       .loadTradeTransaction(stableOperationId, stableTradeId, ...this.requestOptions())
-      .then((receipt) => receipt ? cloneTradeReceipt(receipt) : undefined);
+      .then((receipt) => {
+        if (!receipt) return undefined;
+        const cloned = cloneTradeReceipt(receipt);
+        if (cloned.operationId !== stableOperationId || cloned.tradeId !== stableTradeId) {
+          throw new TypeError("trade receipt identity does not match its request");
+        }
+        return cloned;
+      });
   }
 }
 
 /** 校验、复制并规范化事务效果，避免等待期间调用者修改缓冲区。 / Validates and snapshots effects before asynchronous submission. */
 export function CloneDbProxyCommitEffects(effects: DbProxyCommitEffects): DbProxyCommitEffects {
   if (effects.appends.length > MAX_TRANSACTION_RECORDS || effects.outboxEvents.length > MAX_OUTBOX_EVENTS) throw new TypeError("commit effect count exceeds limits");
-  const appends = effects.appends.map(a => ({ record: cloneRecordKey(a.record), schema: requireText(a.schema, "append.schema", MAX_SCHEMA_BYTES), schemaVersion: requireUint32(a.schemaVersion, "append.schemaVersion"), payload: copyBytes(a.payload), occurredAtUnixMs: requireUint64(a.occurredAtUnixMs, "append.occurredAtUnixMs") }));
+  const appends = effects.appends.map(a => ({ record: cloneRecordKey(a.record), schema: requireText(a.schema, "append.schema", MAX_SCHEMA_BYTES), schemaVersion: requireUint32(a.schemaVersion, "append.schemaVersion"), payload: copyBytes(a.payload), occurredAtUnixMs: requirePersistedUint64(a.occurredAtUnixMs, "append.occurredAtUnixMs") }));
   const outboxEvents = effects.outboxEvents.map(cloneOutboxEvent);
-  appends.sort((a,b) => JSON.stringify(a.record).localeCompare(JSON.stringify(b.record)));
-  outboxEvents.sort((a,b) => a.eventId.localeCompare(b.eventId));
-  if (new Set(appends.map(a => JSON.stringify(a.record))).size !== appends.length || new Set(outboxEvents.map(e => e.eventId)).size !== outboxEvents.length) throw new TypeError("duplicate commit effect identity");
+  appends.sort((a, b) =>
+    compareUtf8(a.record.namespace, b.record.namespace) || compareUtf8(a.record.key, b.record.key)
+  );
+  outboxEvents.sort((a, b) => compareUtf8(a.eventId, b.eventId));
+  if (new Set(appends.map(a => `${a.record.namespace}\u0000${a.record.key}`)).size !== appends.length
+    || new Set(outboxEvents.map(e => e.eventId)).size !== outboxEvents.length) {
+    throw new TypeError("duplicate commit effect identity");
+  }
   return { appends, outboxEvents };
 }
 
@@ -623,8 +692,8 @@ function cloneSnapshotWrite(write: DbProxySnapshotWrite): DbProxySnapshotWrite {
     payload: copyBytes(write.payload),
     expectedRevision: write.expectedRevision === undefined
       ? undefined
-      : requireUint64(write.expectedRevision, "write.expectedRevision"),
-    updatedAtUnixMs: requireUint64(write.updatedAtUnixMs, "write.updatedAtUnixMs"),
+      : requirePersistedUint64(write.expectedRevision, "write.expectedRevision"),
+    updatedAtUnixMs: requirePersistedUint64(write.updatedAtUnixMs, "write.updatedAtUnixMs"),
   };
 }
 
@@ -640,13 +709,13 @@ function cloneTransactionalWrite(
     record: cloneRecordKey(write.record),
     schema: requireText(write.schema, "transaction.schema", MAX_SCHEMA_BYTES),
     schemaVersion: requireUint32(write.schemaVersion, "transaction.schemaVersion"),
-    expectedRevision: requireUint64(
+    expectedRevision: requirePersistedUint64(
       write.expectedRevision,
       "transaction.expectedRevision",
     ),
     payload: copyBytes(write.payload),
     result: copyBytes(write.result),
-    updatedAtUnixMs: requireUint64(
+    updatedAtUnixMs: requirePersistedUint64(
       write.updatedAtUnixMs,
       "transaction.updatedAtUnixMs",
     ),
@@ -701,12 +770,12 @@ function cloneMultiTransactionalRecordWrite(
     record: cloneRecordKey(write.record),
     schema: requireText(write.schema, "transactionalRecord.schema", MAX_SCHEMA_BYTES),
     schemaVersion: requireUint32(write.schemaVersion, "transactionalRecord.schemaVersion"),
-    expectedRevision: requireUint64(
+    expectedRevision: requirePersistedUint64(
       write.expectedRevision,
       "transactionalRecord.expectedRevision",
     ),
     payload: copyBytes(write.payload),
-    updatedAtUnixMs: requireUint64(
+    updatedAtUnixMs: requirePersistedUint64(
       write.updatedAtUnixMs,
       "transactionalRecord.updatedAtUnixMs",
     ),
@@ -910,7 +979,7 @@ function cloneTradeTransaction(
 function cloneTradeTransition(
   transition: DbProxyTradeTransition,
 ): DbProxyTradeTransition {
-  const expectedVersion = requireUint64(
+  const expectedVersion = requirePersistedUint64(
     transition.expectedVersion,
     "tradeTransition.expectedVersion",
   );
@@ -928,7 +997,7 @@ function cloneTradeTransition(
     expectedState,
     nextState,
     payload: copyBytes(transition.payload),
-    updatedAtUnixMs: requireUint64(
+    updatedAtUnixMs: requirePersistedUint64(
       transition.updatedAtUnixMs,
       "tradeTransition.updatedAtUnixMs",
     ),
@@ -1114,6 +1183,9 @@ function requireText(value: string, name: string, maximumBytes: number): string 
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new TypeError(`${name} must be a non-empty string`);
   }
+  if (value.includes("\u0000")) {
+    throw new TypeError(`${name} must not contain NUL bytes`);
+  }
   if (utf8ByteLength(value) > maximumBytes) {
     throw new RangeError(`${name} exceeds ${maximumBytes} UTF-8 bytes`);
   }
@@ -1121,12 +1193,27 @@ function requireText(value: string, name: string, maximumBytes: number): string 
 }
 
 /**
- * 在裸V8、Node和浏览器中计算一致的UTF-8字节数，不依赖TextEncoder全局对象。
- * 这里只计算协议限长，不能用它代替真正的字符串编码器。
+ * 确定性 UTF-8 字节序（等价于 Unicode 码点序）比较，不依赖宿主 localeCompare。
+ * Deterministic UTF-8 byte-order (code-point order) comparison without locale dependence.
+ */
+function compareUtf8(left: string, right: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < left.length && j < right.length) {
+    const lc = left.codePointAt(i)!;
+    const rc = right.codePointAt(j)!;
+    if (lc !== rc) return lc < rc ? -1 : 1;
+    i += lc > 0xffff ? 2 : 1;
+    j += rc > 0xffff ? 2 : 1;
+  }
+  return left.length - right.length;
+}
+
+/**
+ * 在裸V8、Node和浏览器中计算一致的UTF-8字节数，不依赖TextEncoder或ES2024 isWellFormed，同时拒绝孤立代理项。
  *
- * Computes a consistent UTF-8 byte length in bare V8, Node, and browsers
- * without requiring a global TextEncoder. This only validates protocol limits
- * and must not be used as a replacement for an actual string encoder.
+ * Computes a consistent UTF-8 byte length in bare V8, Node, and browsers without requiring
+ * TextEncoder or ES2024 isWellFormed(), and rejects unpaired UTF-16 surrogates.
  */
 function utf8ByteLength(value: string): number {
   let length = 0;
@@ -1140,13 +1227,20 @@ function utf8ByteLength(value: string): number {
       length += 2;
       continue;
     }
-    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff && index + 1 < value.length) {
-      const next = value.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        length += 4;
-        index += 1;
-        continue;
+    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+      if (index + 1 >= value.length) {
+        throw new TypeError("text contains an unpaired UTF-16 surrogate");
       }
+      const next = value.charCodeAt(index + 1);
+      if (next < 0xdc00 || next > 0xdfff) {
+        throw new TypeError("text contains an unpaired UTF-16 surrogate");
+      }
+      length += 4;
+      index += 1;
+      continue;
+    }
+    if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+      throw new TypeError("text contains an unpaired UTF-16 surrogate");
     }
     length += 3;
   }
@@ -1167,6 +1261,13 @@ function requireUint64(value: bigint, name: string): bigint {
   return value;
 }
 
+function requirePersistedUint64(value: bigint, name: string): bigint {
+  if (typeof value !== "bigint" || value < 0n || value > INT64_MAX) {
+    throw new RangeError(`${name} must fit signed int64 (0..${INT64_MAX})`);
+  }
+  return value;
+}
+
 function requireInt64(value: bigint, name: string): bigint {
   if (typeof value !== "bigint" || value < INT64_MIN || value > INT64_MAX) {
     throw new RangeError(`${name} must be int64 bigint`);
@@ -1178,7 +1279,9 @@ function copyBytes(value: Uint8Array): Uint8Array {
   if (!(value instanceof Uint8Array)) {
     throw new TypeError("DBProxy payload must be Uint8Array");
   }
-  return value.slice();
+  const copy = new Uint8Array(value.byteLength);
+  copy.set(value);
+  return copy;
 }
 
 /** 下限不满足时返回可重试错误，不将缺失伪装为成功。 / Unmet fences return a retryable error, including absence. */

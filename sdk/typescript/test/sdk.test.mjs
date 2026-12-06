@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import {
+  CloneDbProxyCommitEffects,
   DBPROXY_PROTOCOL_FINGERPRINT,
   DBPROXY_PROTOCOL_VERSION,
   DbProxyClient,
@@ -213,7 +214,7 @@ test("multi-record transaction keeps all records and result defensive", async ()
       captured = write;
       return {
         disposition: "applied",
-        records: write.writes.map((item, index) => ({ record: item.record, newRevision: BigInt(index + 1) })),
+        records: write.writes.map((item) => ({ record: item.record, newRevision: item.expectedRevision + 1n })),
         result,
       };
     },
@@ -396,4 +397,338 @@ test("SDK validation works in a bare V8 without TextEncoder", async () => {
   } finally {
     globalThis.TextEncoder = original;
   }
+});
+
+test("Uint8Array and Node Buffer stay isolated across delayed sends, retries, and returned values", async () => {
+  for (const [label, makeBytes] of [
+    ["Uint8Array", (values) => Uint8Array.from(values)],
+    ["Buffer", (values) => Buffer.from(values)],
+  ]) {
+    let releaseDelayed;
+    const delayedGate = new Promise((resolve) => {
+      releaseDelayed = resolve;
+    });
+    const delayedObserved = [];
+    const retryObserved = [];
+    const sourceSnapshotPayload = makeBytes([11, 12, 13]);
+    const sourceTxResult = makeBytes([21, 22]);
+
+    const client = new DbProxyClient({
+      load: async () => ({
+        record: { namespace: "player", key: "1001" },
+        schema: "tiangz.player",
+        schemaVersion: 1,
+        revision: 3n,
+        payload: sourceSnapshotPayload,
+        updatedAtUnixMs: 100n,
+      }),
+      loadMulti: async () => [],
+      save: async (write) => {
+        await delayedGate;
+        delayedObserved.push([...write.payload]);
+        return { disposition: "applied", revision: 1n };
+      },
+      enqueueSnapshot: async () => undefined,
+      applyTransaction: async (write) => {
+        // Simulate transport-level retry of the same submitted request across async ticks.
+        retryObserved.push({
+          payload: [...write.payload],
+          result: [...write.result],
+        });
+        await Promise.resolve();
+        retryObserved.push({
+          payload: [...write.payload],
+          result: [...write.result],
+        });
+        return {
+          disposition: "applied",
+          newRevision: 2n,
+          result: sourceTxResult,
+        };
+      },
+      loadTransaction: async () => undefined,
+      applyMultiTransaction: async () => ({ disposition: "applied", records: [], result: new Uint8Array() }),
+      loadMultiTransaction: async () => undefined,
+    });
+
+    // 1. Delayed send: mutating caller buffer before transport reads must not alter sent bytes.
+    const savePayload = makeBytes([7, 8, 9]);
+    const savePromise = client.Save({
+      requestId: `${label}-delayed-1`,
+      record: { namespace: "player", key: "1001" },
+      schema: "tiangz.player",
+      schemaVersion: 1,
+      payload: savePayload,
+      expectedRevision: 0n,
+      updatedAtUnixMs: 1n,
+    });
+    savePayload[0] = 99;
+    releaseDelayed();
+    await savePromise;
+    assert.deepEqual(delayedObserved, [[7, 8, 9]], `${label} delayed send mutated`);
+
+    // 2. Same-request retry: mutating caller buffers after submission must not alter retry attempts.
+    const txPayload = makeBytes([1, 2, 3]);
+    const txResult = makeBytes([4, 5]);
+    const txPromise = client.ApplyTransaction({
+      operationId: `${label}-retry-1`,
+      record: { namespace: "player", key: "1001" },
+      schema: "tiangz.player",
+      schemaVersion: 1,
+      expectedRevision: 1n,
+      payload: txPayload,
+      result: txResult,
+      updatedAtUnixMs: 2n,
+    });
+    txPayload[0] = 88;
+    txResult[0] = 77;
+    const applied = await txPromise;
+    assert.deepEqual(retryObserved, [
+      { payload: [1, 2, 3], result: [4, 5] },
+      { payload: [1, 2, 3], result: [4, 5] },
+    ], `${label} retry payload/result mutated`);
+
+    // 3. Return-value copy: mutating transport source buffers or caller returned buffers stays isolated.
+    const loaded = await client.Load({ namespace: "player", key: "1001" });
+    sourceSnapshotPayload[0] = 55;
+    sourceTxResult[0] = 66;
+    assert.deepEqual([...loaded.payload], [11, 12, 13], `${label} returned snapshot shared memory`);
+    assert.deepEqual([...applied.result], [21, 22], `${label} returned tx result shared memory`);
+    loaded.payload[1] = 44;
+    applied.result[1] = 33;
+    assert.equal(sourceSnapshotPayload[1], 12);
+    assert.equal(sourceTxResult[1], 22);
+  }
+});
+
+test("SDK rejects NUL text bytes and > INT64_MAX persisted timestamps/revisions before transport while allowing binary zero bytes", async () => {
+  let transportCalls = 0;
+  const client = new DbProxyClient({
+    supportsOutboxRelay: true,
+    load: async () => undefined,
+    save: async () => {
+      transportCalls += 1;
+      return { disposition: "written", revision: 1n };
+    },
+    enqueueSnapshot: async () => {
+      transportCalls += 1;
+    },
+    applyTransaction: async () => {
+      transportCalls += 1;
+      return { disposition: "applied", newRevision: 1n, result: new Uint8Array() };
+    },
+    loadTransaction: async () => undefined,
+    applyMultiTransaction: async () => {
+      transportCalls += 1;
+      return { disposition: "applied", records: [], result: new Uint8Array() };
+    },
+    loadMultiTransaction: async () => undefined,
+    commitRecords: async () => {
+      transportCalls += 1;
+      return { disposition: "applied", records: [], result: new Uint8Array() };
+    },
+  });
+
+  const overflow = 1n << 63n; // INT64_MAX + 1
+  const validRecord = { namespace: "player", key: "1001" };
+
+  assert.throws(() => client.Save({
+    requestId: "req\u0000bad",
+    record: validRecord,
+    schema: "tiangz.player",
+    schemaVersion: 1,
+    payload: new Uint8Array([1]),
+    updatedAtUnixMs: 1n,
+  }), /NUL/);
+  assert.throws(() => client.Save({
+    requestId: "req-1",
+    record: { namespace: "player\u0000ns", key: "1001" },
+    schema: "tiangz.player",
+    schemaVersion: 1,
+    payload: new Uint8Array([1]),
+    updatedAtUnixMs: 1n,
+  }), /NUL/);
+  assert.throws(() => client.EnqueueSnapshot({
+    requestId: "req-1",
+    record: validRecord,
+    schema: "tiangz\u0000player",
+    schemaVersion: 1,
+    payload: new Uint8Array([1]),
+    updatedAtUnixMs: 1n,
+  }), /NUL/);
+  assert.throws(() => client.Save({
+    requestId: "req-overflow-ts",
+    record: validRecord,
+    schema: "tiangz.player",
+    schemaVersion: 1,
+    payload: new Uint8Array([1]),
+    updatedAtUnixMs: overflow,
+  }), /int64/);
+  assert.throws(() => client.Save({
+    requestId: "req-overflow-rev",
+    record: validRecord,
+    schema: "tiangz.player",
+    schemaVersion: 1,
+    payload: new Uint8Array([1]),
+    expectedRevision: overflow,
+    updatedAtUnixMs: 1n,
+  }), /int64/);
+  assert.throws(() => client.ApplyTransaction({
+    operationId: "op-overflow",
+    record: validRecord,
+    schema: "tiangz.player",
+    schemaVersion: 1,
+    expectedRevision: 0n,
+    payload: new Uint8Array([1]),
+    result: new Uint8Array(),
+    updatedAtUnixMs: overflow,
+  }), /int64/);
+  assert.throws(() => client.CommitRecords({
+    operationId: "op-append-overflow",
+    writes: [{
+      record: validRecord,
+      schema: "tiangz.player",
+      schemaVersion: 1,
+      expectedRevision: 0n,
+      payload: new Uint8Array([1]),
+      updatedAtUnixMs: 1n,
+    }],
+    result: new Uint8Array(),
+    appends: [{
+      record: { namespace: "log", key: "1" },
+      schema: "tiangz.log",
+      schemaVersion: 1,
+      payload: new Uint8Array([0]),
+      occurredAtUnixMs: overflow,
+    }],
+    outboxEvents: [],
+  }), /int64/);
+  assert.equal(transportCalls, 0, "invalid persisted inputs must fail before transport");
+
+  await client.EnqueueSnapshot({
+    requestId: "req-binary-zeros",
+    record: validRecord,
+    schema: "tiangz.player",
+    schemaVersion: 1,
+    payload: new Uint8Array([0, 255, 0, 1]),
+    updatedAtUnixMs: (1n << 63n) - 1n,
+  });
+  assert.equal(transportCalls, 1);
+});
+
+test("SDK validates response identity, revision progression, deterministic commit effect order, and lone UTF-16 surrogates", async () => {
+  const wrongRecordClient = new DbProxyClient({
+    load: async () => ({
+      record: { namespace: "player", key: "wrong" },
+      schema: "tiangz.player",
+      schemaVersion: 1,
+      revision: 1n,
+      payload: new Uint8Array([1]),
+      updatedAtUnixMs: 1n,
+    }),
+    loadMulti: async () => [],
+    save: async () => ({ disposition: "applied", revision: 1n }),
+    enqueueSnapshot: async () => undefined,
+    applyTransaction: async () => ({
+      disposition: "applied",
+      newRevision: 99n,
+      result: new Uint8Array(),
+    }),
+    loadTransaction: async () => ({
+      operationId: "other-op",
+      record: { namespace: "player", key: "1" },
+      newRevision: 1n,
+      result: new Uint8Array(),
+    }),
+    applyMultiTransaction: async (write) => ({
+      disposition: "applied",
+      records: write.writes.map((item) => ({
+        record: item.record,
+        newRevision: item.expectedRevision, // invalid: did not increment by 1
+      })),
+      result: new Uint8Array(),
+    }),
+    loadMultiTransaction: async () => ({
+      operationId: "multi-op",
+      records: [{ record: { namespace: "player", key: "wrong" }, newRevision: 1n }],
+      result: new Uint8Array(),
+    }),
+    loadTrade: async () => ({
+      tradeId: "wrong-trade",
+      version: 1n,
+      state: "escrowed",
+      payload: new Uint8Array(),
+      updatedAtUnixMs: 1n,
+    }),
+  });
+
+  await assert.rejects(
+    () => wrongRecordClient.Load({ namespace: "player", key: "expected" }),
+    /identity/,
+  );
+  await assert.rejects(
+    () => wrongRecordClient.ApplyTransaction({
+      operationId: "tx-1",
+      record: { namespace: "player", key: "1" },
+      schema: "tiangz.player",
+      schemaVersion: 1,
+      expectedRevision: 2n,
+      payload: new Uint8Array([1]),
+      result: new Uint8Array(),
+      updatedAtUnixMs: 1n,
+    }),
+    /newRevision/,
+  );
+  await assert.rejects(
+    () => wrongRecordClient.LoadTransaction("tx-1", { namespace: "player", key: "1" }),
+    /identity/,
+  );
+  await assert.rejects(
+    () => wrongRecordClient.ApplyMultiTransaction({
+      operationId: "multi-op",
+      writes: [{
+        record: { namespace: "player", key: "1" },
+        schema: "tiangz.player",
+        schemaVersion: 1,
+        expectedRevision: 2n,
+        payload: new Uint8Array([1]),
+        updatedAtUnixMs: 1n,
+      }],
+      result: new Uint8Array(),
+    }),
+    /requested records/,
+  );
+  await assert.rejects(
+    () => wrongRecordClient.LoadMultiTransaction("multi-op", [{ namespace: "player", key: "1" }]),
+    /requested records/,
+  );
+  await assert.rejects(
+    () => wrongRecordClient.LoadTrade("expected-trade"),
+    /identity/,
+  );
+
+  // Lone UTF-16 surrogates must be rejected synchronously before transport.
+  assert.throws(
+    () => wrongRecordClient.Load({ namespace: "player", key: "bad\ud800key" }),
+    /surrogate/i,
+  );
+  assert.throws(
+    () => wrongRecordClient.Load({ namespace: "player", key: "bad\udc00key" }),
+    /surrogate/i,
+  );
+
+  // CloneDbProxyCommitEffects must sort deterministically by Unicode code point (UTF-8 order),
+  // matching Rust's Ord for str (e.g. 'B' (0x42) < 'a' (0x61), unlike localeCompare).
+  const cloned = CloneDbProxyCommitEffects({
+    appends: [
+      { record: { namespace: "log", key: "a" }, schema: "s", schemaVersion: 1, payload: new Uint8Array(), occurredAtUnixMs: 1n },
+      { record: { namespace: "log", key: "B" }, schema: "s", schemaVersion: 1, payload: new Uint8Array(), occurredAtUnixMs: 1n },
+    ],
+    outboxEvents: [
+      { eventId: "a", topic: "t", partitionKey: "p", payload: new Uint8Array(), occurredAtUnixMs: 1n },
+      { eventId: "B", topic: "t", partitionKey: "p", payload: new Uint8Array(), occurredAtUnixMs: 1n },
+    ],
+  });
+  assert.deepEqual(cloned.appends.map((item) => item.record.key), ["B", "a"]);
+  assert.deepEqual(cloned.outboxEvents.map((item) => item.eventId), ["B", "a"]);
 });

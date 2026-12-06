@@ -43,3 +43,6 @@ tiangz-dbproxy-client = { path = "../dbproxy-client" }
 
 [features]
 acceptance-trace = ["tiangz-dbproxy-storage/acceptance-trace"]
+
+[lints]
+workspace = true

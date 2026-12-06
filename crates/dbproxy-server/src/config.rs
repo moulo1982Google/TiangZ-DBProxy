@@ -227,6 +227,8 @@ pub struct BacklogSection {
     pub aof_ack_timeout_ms: u64,
     #[serde(default = "default_redis_response_timeout_ms")]
     pub redis_response_timeout_ms: u64,
+    #[serde(default = "default_backlog_request_retention_ms")]
+    pub request_retention_ms: u64,
 }
 
 fn default_enqueue_queue_wait_timeout_ms() -> u64 {
@@ -241,6 +243,9 @@ pub(crate) fn default_aof_ack_timeout_ms() -> u64 {
 pub(crate) fn default_redis_response_timeout_ms() -> u64 {
     tiangz_dbproxy_storage::DEFAULT_REDIS_RESPONSE_TIMEOUT_MS
 }
+pub(crate) fn default_backlog_request_retention_ms() -> u64 {
+    tiangz_dbproxy_storage::DEFAULT_BACKLOG_REQUEST_RETENTION_MS
+}
 
 impl BacklogSection {
     fn enqueue_config(&self) -> Result<tiangz_dbproxy_storage::EnqueueBatchConfig, ConfigError> {
@@ -248,6 +253,7 @@ impl BacklogSection {
             ack: self.enqueue_ack.into(),
             max_queue_wait: Duration::from_millis(self.enqueue_queue_wait_timeout_ms),
             total_timeout: Duration::from_millis(self.enqueue_timeout_ms),
+            request_retention: Duration::from_millis(self.request_retention_ms),
             durability: tiangz_dbproxy_storage::RedisDurabilityConfig {
                 aof_ack_timeout: Duration::from_millis(self.aof_ack_timeout_ms),
                 response_timeout: Duration::from_millis(self.redis_response_timeout_ms),
@@ -290,6 +296,7 @@ impl Default for BacklogSection {
             enqueue_timeout_ms: default_enqueue_timeout_ms(),
             aof_ack_timeout_ms: default_aof_ack_timeout_ms(),
             redis_response_timeout_ms: default_redis_response_timeout_ms(),
+            request_retention_ms: default_backlog_request_retention_ms(),
         }
     }
 }
@@ -628,6 +635,12 @@ impl DbProxyConfig {
             )));
         }
         require_positive("server.maxFrameBytes", self.server.max_frame_bytes)?;
+        if self.server.max_frame_bytes > tiangz_dbproxy_protocol::MAX_CONFIGURED_FRAME_BYTES {
+            return Err(ConfigError(format!(
+                "server.maxFrameBytes cannot exceed {}",
+                tiangz_dbproxy_protocol::MAX_CONFIGURED_FRAME_BYTES
+            )));
+        }
         if let Some(address) = self.observability.listen_addr {
             crate::observability::validate_binding(address, self.observability.allow_non_loopback)
                 .map_err(|error| ConfigError(error.to_string()))?;
@@ -894,9 +907,10 @@ pub(crate) fn validate_environment_name(name: &str) -> Result<(), ConfigError> {
         .next()
         .is_some_and(|value| value == '_' || value.is_ascii_alphabetic());
     if !valid_first || !characters.all(|value| value == '_' || value.is_ascii_alphanumeric()) {
-        return Err(ConfigError(format!(
-            "invalid environment variable name: {name}"
-        )));
+        return Err(ConfigError(
+            "invalid environment variable name (expected ASCII letters, digits, and '_', starting with a letter or '_'; raw value omitted)"
+                .to_string(),
+        ));
     }
     Ok(())
 }
@@ -2029,5 +2043,83 @@ mod tests {
             ),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn rejects_max_frame_bytes_above_protocol_ceiling() {
+        let too_large = tiangz_dbproxy_protocol::MAX_CONFIGURED_FRAME_BYTES + 1;
+        let path = write_config(&format!(
+            r#"{{
+          "configVersion": 1,
+          "server": {{ "listenAddr": "127.0.0.1:7800", "authTokenEnv": "AUTH", "maxFrameBytes": {too_large} }},
+          "storage": {{ "backend": "memory" }}
+        }}"#
+        ));
+        let error = load_config_with(&path, |name| {
+            (name == "AUTH").then(|| "memory-test-token".to_string())
+        })
+        .unwrap_err();
+        fs::remove_file(path).unwrap();
+        assert!(
+            error.to_string().contains("server.maxFrameBytes"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn invalid_env_var_name_error_redacts_accidentally_embedded_secret_url() {
+        for (config_json, secret_fragment) in [
+            (
+                r#"{
+                  "configVersion": 1,
+                  "server": { "listenAddr": "127.0.0.1:7800", "authTokenEnv": "raw-secret-token-value" },
+                  "storage": { "backend": "memory" }
+                }"#,
+                "raw-secret-token",
+            ),
+            (
+                r#"{
+                  "configVersion": 1,
+                  "server": { "listenAddr": "127.0.0.1:7800", "authTokenEnv": "AUTH" },
+                  "storage": {
+                    "backend": "postgresRedis",
+                    "postgresUrlEnv": "postgres://user:pg_super_secret@db.internal:5432/app",
+                    "redisUrlEnv": "REDIS"
+                  }
+                }"#,
+                "pg_super_secret",
+            ),
+            (
+                r#"{
+                  "configVersion": 1,
+                  "server": { "listenAddr": "127.0.0.1:7800", "authTokenEnv": "AUTH" },
+                  "storage": {
+                    "backend": "postgresRedis",
+                    "postgresUrlEnv": "PG",
+                    "redisUrlEnv": "redis://:redis_super_secret@127.0.0.1:6379/0"
+                  }
+                }"#,
+                "redis_super_secret",
+            ),
+        ] {
+            let path = write_config(config_json);
+            let error = load_config_with(&path, |name| match name {
+                "AUTH" => Some("0123456789abcdef".to_string()),
+                "PG" => Some("postgres://ok".to_string()),
+                "REDIS" => Some("redis://ok".to_string()),
+                _ => None,
+            })
+            .unwrap_err()
+            .to_string();
+            fs::remove_file(path).unwrap();
+            assert!(
+                error.contains("invalid environment variable name"),
+                "unexpected error: {error}"
+            );
+            assert!(
+                !error.contains(secret_fragment),
+                "config error leaked raw value `{secret_fragment}`: {error}"
+            );
+        }
     }
 }

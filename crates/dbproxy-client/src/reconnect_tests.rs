@@ -249,8 +249,9 @@ async fn candidate_loops_fail_immediately_on_local_configuration_errors() {
             _ => client.config.max_frame_bytes = 0,
         }
         client.current().shared.mark_unusable();
+        let deadline = tokio::time::Instant::now() + client.config.request_timeout;
         assert!(matches!(
-            client.reconnect_next().await,
+            client.reconnect_next(deadline).await,
             Err(ClientError::InvalidConfig(_))
         ));
         assert_eq!(observer.0.lock().unwrap().len(), 1);
@@ -282,7 +283,9 @@ async fn exhausted_candidates_preserve_the_handshake_rejection_in_both_loops() {
                 connection.endpoint_index = 2;
                 connection.shared.mark_unusable();
             }
-            client.reconnect_next().await.err().unwrap()
+            client.next_candidate.store(0, Ordering::Release);
+            let deadline = tokio::time::Instant::now() + client.config.request_timeout;
+            client.reconnect_next(deadline).await.err().unwrap()
         } else {
             DbProxyClient::connect(config).await.err().unwrap()
         };
@@ -383,7 +386,10 @@ async fn concurrent_recovery_reuses_the_repaired_connection_and_allows_later_fai
             let mut callers = JoinSet::new();
             for _ in 0..8 {
                 let client = client.clone();
-                callers.spawn(async move { client.reconnect_next().await });
+                callers.spawn(async move {
+                    let deadline = tokio::time::Instant::now() + client.config.request_timeout;
+                    client.reconnect_next(deadline).await
+                });
             }
             while let Some(result) = callers.join_next().await {
                 result.unwrap().unwrap();
@@ -399,4 +405,221 @@ async fn concurrent_recovery_reuses_the_repaired_connection_and_allows_later_fai
     .await;
     server.abort();
     outcome.expect("reconnect regression must finish within its deadline");
+}
+
+#[tokio::test]
+async fn reconnect_advances_past_hung_candidate_to_healthy_endpoint() {
+    let a = CandidateServer::new(CandidateBehavior::Healthy).await;
+    let hung_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_endpoint = hung_listener.local_addr().unwrap().to_string();
+    let b_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = hung_listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let c = CandidateServer::new(CandidateBehavior::Healthy).await;
+    let observer = Arc::new(CandidateObserver::default());
+    let mut config = candidate_config(
+        vec![a.endpoint.clone(), b_endpoint, c.endpoint.clone()],
+        observer.clone(),
+    );
+    // connect_timeout exceeds request_timeout on purpose: M4 requires splitting
+    // the remaining budget across candidates so hung B cannot starve C.
+    config.connect_timeout = Duration::from_secs(5);
+    config.request_timeout = Duration::from_millis(600);
+    let client = DbProxyClient::connect(config).await.unwrap();
+    a.task.abort();
+    while !a.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+
+    let result = timeout(
+        Duration::from_secs(2),
+        client.load(&RecordKey::new("test", "m4-hung-b").unwrap()),
+    )
+    .await
+    .expect("failover past hung candidate must finish within request budget");
+    assert!(result.unwrap().is_none());
+    let attempts = observer.0.lock().unwrap().clone();
+    assert_eq!(attempts[0], (0, ClientConnectionOutcome::Connected));
+    assert_eq!(attempts[1], (1, ClientConnectionOutcome::Timeout));
+    assert_eq!(attempts[2], (2, ClientConnectionOutcome::Connected));
+    b_task.abort();
+}
+
+#[tokio::test]
+async fn handshake_rejection_on_fallback_does_not_mask_unknown_write_outcome() {
+    let a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a_endpoint = a_listener.local_addr().unwrap().to_string();
+    let a_task = tokio::spawn(async move {
+        let (mut stream, _) = a_listener.accept().await.unwrap();
+        let _hello = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        write_message(
+            &mut stream,
+            &wire::ServerFrame {
+                body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                    supports_outbox_relay: true,
+                    accepted: true,
+                    error: None,
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        // Read the SaveSnapshot request so the client definitely sent bytes, then drop TCP.
+        let _req = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stream);
+        // Accept any wrap-around reconnect immediately and close it so Windows SYN-retry
+        // latency never turns the reconnect attempt into RequestTimeout before M5 triggers.
+        if let Ok((second, _)) = a_listener.accept().await {
+            drop(second);
+        }
+    });
+    let b = CandidateServer::new(CandidateBehavior::Denied(wire::ErrorCode::Unauthorized)).await;
+    let observer = Arc::new(CandidateObserver::default());
+    let client = DbProxyClient::connect(candidate_config(
+        vec![a_endpoint, b.endpoint.clone()],
+        observer.clone(),
+    ))
+    .await
+    .unwrap();
+
+    let write = SnapshotWrite {
+        request_id: "m5-write-unknown".to_string(),
+        record: RecordKey::new("test", "m5").unwrap(),
+        schema: "test.snapshot".to_string(),
+        schema_version: 1,
+        payload: b"hello".to_vec(),
+        expected_revision: Some(Revision::ZERO),
+        updated_at_unix_ms: 1,
+    };
+    let error = client.save(write).await.unwrap_err();
+    assert!(
+        matches!(error, ClientError::ConnectionClosed),
+        "must preserve unknown write transport error instead of masking with candidate Unauthorized: {error:?}"
+    );
+    a_task.abort();
+}
+
+#[tokio::test]
+async fn oversized_local_frame_rejects_without_marking_connection_unusable() {
+    let a = CandidateServer::new(CandidateBehavior::Healthy).await;
+    let observer = Arc::new(CandidateObserver::default());
+    let mut config = candidate_config(vec![a.endpoint.clone()], observer.clone());
+    config.max_frame_bytes = 512;
+    let client = DbProxyClient::connect(config).await.unwrap();
+    let oversized = SnapshotWrite {
+        request_id: "l7-oversized".to_string(),
+        record: RecordKey::new("test", "l7").unwrap(),
+        schema: "test.snapshot".to_string(),
+        schema_version: 1,
+        payload: vec![7u8; 1024],
+        expected_revision: Some(Revision::ZERO),
+        updated_at_unix_ms: 1,
+    };
+    let err = client.save(oversized).await.unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::Protocol(ProtocolError::InvalidFrameLength { .. })
+    ));
+    assert!(
+        client.current().shared.usable(),
+        "local frame size rejection before writing must keep the connection usable"
+    );
+    assert!(
+        client
+            .load(&RecordKey::new("test", "l7-followup").unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(observer.0.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn load_rejects_mismatched_snapshot_record_identity() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _hello = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        write_message(
+            &mut stream,
+            &wire::ServerFrame {
+                body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                    supports_outbox_relay: true,
+                    accepted: true,
+                    error: None,
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let frame = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(wire::client_frame::Body::Request(request)) = frame.body else {
+            panic!("expected request");
+        };
+        write_message(
+            &mut stream,
+            &wire::ServerFrame {
+                body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                    rpc_id: request.rpc_id,
+                    error: None,
+                    body: Some(wire::response_envelope::Body::LoadSnapshot(
+                        wire::LoadSnapshotResponse {
+                            snapshot: Some(wire::SnapshotEnvelope {
+                                record: Some(wire::RecordKey {
+                                    namespace: "player".to_string(),
+                                    key: "wrong-player".to_string(),
+                                }),
+                                schema: "player".to_string(),
+                                schema_version: 1,
+                                revision: 1,
+                                payload: b"oops".to_vec(),
+                                updated_at_unix_ms: 1,
+                            }),
+                        },
+                    )),
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+    });
+    let client = DbProxyClient::connect(ClientConfig::new(
+        endpoint,
+        "candidate-test-token",
+        "m13-test",
+    ))
+    .await
+    .unwrap();
+    let err = client
+        .load(&RecordKey::new("player", "expected-player").unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ClientError::UnexpectedResponse("load snapshot identity mismatch")
+    ));
+    server.abort();
 }

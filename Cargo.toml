@@ -28,6 +28,17 @@ license = "Apache-2.0"
 authors = ["郑昕"]
 repository = "https://github.com/moulo1982Google/TiangZ-DBProxy"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "warn"
+mem_forget = "warn"
+todo = "warn"
+unimplemented = "warn"
+
 [workspace.dependencies]
 async-trait = "0.1"
 bincode = { version = "2.0.1", features = ["serde"] }
@@ -53,3 +64,6 @@ serde_json.workspace = true
 prost.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
+
+[lints]
+workspace = true

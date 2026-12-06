@@ -1055,3 +1055,33 @@ async fn wire_reads_default_to_authority_and_cache_fences_fail_closed() {
     drop(client);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn rpc_rejects_unpersistable_nul_text_and_overflow_timestamps_while_allowing_binary_zeroes() {
+    const TOKEN: &str = "network-test-token-1234";
+    let server = TestServer::start(TOKEN).await;
+    let client = DbProxyClient::connect(ClientConfig::new(&server.endpoint, TOKEN, "h2-client"))
+        .await
+        .unwrap();
+
+    let mut binary_zero = snapshot("req-binary-zero", None);
+    binary_zero.payload = vec![0, 1, 0, 255];
+    client.enqueue_snapshot(binary_zero).await.unwrap();
+
+    let mut nul_schema = snapshot("req-nul-schema", None);
+    nul_schema.schema = "player\0bad".to_string();
+    assert!(matches!(
+        client.enqueue_snapshot(nul_schema).await,
+        Err(ClientError::Remote(remote)) if remote.code == wire::ErrorCode::InvalidRequest
+    ));
+
+    let mut overflow_ts = snapshot("req-overflow-ts", None);
+    overflow_ts.updated_at_unix_ms = (i64::MAX as u64) + 1;
+    assert!(matches!(
+        client.enqueue_snapshot(overflow_ts).await,
+        Err(ClientError::Remote(remote)) if remote.code == wire::ErrorCode::InvalidRequest
+    ));
+
+    drop(client);
+    server.stop().await;
+}

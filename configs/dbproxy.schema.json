@@ -36,8 +36,8 @@
       "properties": {
         "listenAddr": { "type": "string", "description": "单个DBProxy实例的监听地址。" },
         "authTokenEnv": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$", "description": "认证令牌所在的环境变量名。" },
-        "maxFrameBytes": { "type": "integer", "minimum": 1, "default": 8388608 },
-        "maxPayloadBytes": { "type": "integer", "minimum": 1, "default": 1048576 },
+        "maxFrameBytes": { "type": "integer", "minimum": 1, "maximum": 67108864, "default": 8388608 },
+        "maxPayloadBytes": { "type": "integer", "minimum": 1, "maximum": 67108864, "default": 1048576 },
         "maxConnections": { "type": "integer", "minimum": 1, "default": 256, "description": "每个实例的 TCP 连接上限，包含尚未完成握手的连接；超限立即关闭。" },
         "maxInFlightPerConnection": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 64, "description": "每条连接同时处理的请求上限，满额时停止读取该连接直到有请求完成；同一连接上涉及同一记录、操作或交易的请求仍按到达顺序执行。" },
         "handshakeTimeoutMs": { "type": "integer", "minimum": 1, "default": 5000 },
@@ -100,6 +100,7 @@
         "enqueueTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 60000, "default": 4500, "description": "组提交入口起排队、连接、写入、AOF 共享的总预算；必须大于 Redis I/O，且大于排队与 AOF 上限之和。SDK 总预算须另留网络和准入余量。" },
         "aofAckTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 59999, "default": 2000, "description": "WAITAOF 本地确认上限；实际等待受入队剩余总预算限制。不会降低 AOF 确认等级。" },
         "redisResponseTimeoutMs": { "type": "integer", "minimum": 2, "maximum": 60000, "default": 3000, "description": "入队连接和单次 Redis I/O 上限；必须大于 aofAckTimeoutMs。" },
+        "requestRetentionMs": { "type": "integer", "minimum": 2, "maximum": 86400000, "default": 3600000, "description": "Redis 入队 request_id 指纹与首次序号保留期（毫秒）；必须不小于 enqueueTimeoutMs 且不超过 86400000（24 小时）。" },
         "enqueueAck": {
           "enum": ["aof", "memory"],
           "default": "aof",

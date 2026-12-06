@@ -117,14 +117,14 @@ impl RedisOutboxPublisher {
             operation_id,
             trade_id,
         }];
-        let mut ids = self.publish_many_before(&messages, deadline).await?;
-        Ok(ids.remove(0))
+        let mut results = self.publish_many_before(&messages, deadline).await?;
+        results.remove(0)
     }
 
     async fn publish_many_to(
         &self,
         messages: &[crate::PublishMessage<'_>],
-    ) -> Result<Vec<String>, StorageError> {
+    ) -> Result<Vec<Result<String, StorageError>>, StorageError> {
         let _timer = self.metrics.latency.start(Stage::OutboxTotal);
         let deadline = Instant::now() + self.publish_timeout;
         let result = match timeout_at(deadline, self.publish_many_before(messages, deadline)).await
@@ -142,7 +142,7 @@ impl RedisOutboxPublisher {
         &self,
         messages: &[crate::PublishMessage<'_>],
         deadline: Instant,
-    ) -> Result<Vec<String>, StorageError> {
+    ) -> Result<Vec<Result<String, StorageError>>, StorageError> {
         let mut slot = self.connection.lock().await;
         if Instant::now() >= deadline {
             return Err(StorageError::RedisDurabilityDeadlineExceeded);
@@ -163,28 +163,63 @@ impl RedisOutboxPublisher {
         // acknowledging XADD on a possibly reconnected, unrelated WAITAOF connection.
         let mut connection = slot.take().expect("initialized connection");
         let mut pipeline = redis::pipe();
+        // 使用 ignore_errors() 逐条保留每个 XADD 的结果，防止单条 WRONGTYPE 等命令错误连坐整批健康流。
+        // Preserve per-item XADD responses so one bad stream key never poisons healthy sibling events.
+        pipeline.ignore_errors();
         for message in messages {
             pipeline.add_command(xadd_command(*message)?);
         }
         if Instant::now() >= deadline {
             return Err(StorageError::RedisDurabilityDeadlineExceeded);
         }
-        let stream_ids: Vec<String> = redis_result(
+        let raw_replies: Vec<redis::Value> = redis_result(
             pipeline.query_async(&mut connection).await,
             &self.metrics,
             Stage::OutboxWrite,
         )?;
-        if stream_ids.len() != messages.len() {
+        if raw_replies.len() != messages.len() {
             return Err(StorageError::QueueProtocol(
                 "outbox receipt count differs from batch".into(),
             ));
         }
+        let mut per_item = Vec::with_capacity(raw_replies.len());
+        let mut any_written = false;
+        for reply in raw_replies {
+            match reply {
+                redis::Value::BulkString(bytes) => match String::from_utf8(bytes) {
+                    Ok(id) => {
+                        any_written = true;
+                        per_item.push(Ok(id));
+                    }
+                    Err(_) => per_item.push(Err(StorageError::QueueProtocol(
+                        "outbox stream ID is not UTF-8".into(),
+                    ))),
+                },
+                redis::Value::SimpleString(id) => {
+                    any_written = true;
+                    per_item.push(Ok(id));
+                }
+                redis::Value::ServerError(err) => {
+                    per_item.push(Err(StorageError::QueueProtocol(format!(
+                        "outbox XADD rejected: {}",
+                        err.details().unwrap_or_else(|| err.code())
+                    ))));
+                }
+                other => {
+                    per_item.push(Err(StorageError::QueueProtocol(format!(
+                        "unexpected Redis XADD reply: {other:?}"
+                    ))));
+                }
+            }
+        }
         drop(timer);
-        self.durability
-            .wait_for_local_aof(&mut connection, deadline, &self.metrics, Stage::OutboxAof)
-            .await?;
+        if any_written {
+            self.durability
+                .wait_for_local_aof(&mut connection, deadline, &self.metrics, Stage::OutboxAof)
+                .await?;
+        }
         *slot = Some(connection);
-        Ok(stream_ids)
+        Ok(per_item)
     }
 }
 
@@ -276,10 +311,13 @@ impl crate::Publisher for RedisStreamPublisher {
             return results;
         }
         // Keep the controlled connection until all XADDs and their one shared WAITAOF finish.
-        // Partial writes or an unknown confirmation return no success and require republication.
-        if let Ok(ids) = self.publish_many_to(&valid).await {
-            for (index, message_id) in indices.into_iter().zip(ids) {
-                results[index] = Ok(crate::PublishReceipt { message_id });
+        // Only items that received a stream ID AND passed WAITAOF return Ok; per-item command
+        // rejections stay isolated to their own entry.
+        if let Ok(item_outcomes) = self.publish_many_to(&valid).await {
+            for (index, outcome) in indices.into_iter().zip(item_outcomes) {
+                if let Ok(message_id) = outcome {
+                    results[index] = Ok(crate::PublishReceipt { message_id });
+                }
             }
         }
         results

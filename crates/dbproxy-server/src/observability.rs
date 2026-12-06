@@ -16,12 +16,15 @@ use tiangz_dbproxy_storage::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
-    task::JoinHandle,
+    sync::{Semaphore, watch},
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 
 const MAX_HTTP_REQUEST_BYTES: usize = 8 * 1024;
+const MAX_OBSERVABILITY_CONNECTIONS: usize = 64;
+const OBSERVABILITY_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const OBSERVABILITY_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 // 故障恢复可能超过一秒；保留原桶并扩展尾部，避免秒级样本全部进入 +Inf。
 // Keep existing buckets and distinguish multi-second recovery latency before +Inf.
 const DURATION_BUCKETS_SECONDS: [f64; 14] = [
@@ -256,6 +259,8 @@ pub struct DbProxyMetrics {
     operation_marker_purge_deleted: AtomicU64,
     operation_marker_purge_failures: AtomicU64,
     backlog_committed: AtomicU64,
+    backlog_quarantined_polls: AtomicU64,
+    backlog_quarantined_items: AtomicU64,
     backlog_empty_polls: AtomicU64,
     backlog_failures: AtomicU64,
     backlog_duration_micros: AtomicU64,
@@ -281,6 +286,7 @@ pub struct DbProxyMetrics {
     cache_fallback_lock_release_errors: AtomicU64,
     backlog_pending: AtomicU64,
     backlog_processing: AtomicU64,
+    backlog_quarantined: AtomicU64,
     backlog_oldest_pending_age_ms: AtomicU64,
     cache_repair_results: [AtomicU64; DURABLE_QUEUE_RESULT_NAMES.len()],
     cache_repair_pending: AtomicU64,
@@ -326,6 +332,8 @@ impl Default for DbProxyMetrics {
             operation_marker_purge_deleted: AtomicU64::new(0),
             operation_marker_purge_failures: AtomicU64::new(0),
             backlog_committed: AtomicU64::new(0),
+            backlog_quarantined_polls: AtomicU64::new(0),
+            backlog_quarantined_items: AtomicU64::new(0),
             backlog_empty_polls: AtomicU64::new(0),
             backlog_failures: AtomicU64::new(0),
             backlog_duration_micros: AtomicU64::new(0),
@@ -351,6 +359,7 @@ impl Default for DbProxyMetrics {
             cache_fallback_lock_release_errors: AtomicU64::new(0),
             backlog_pending: AtomicU64::new(0),
             backlog_processing: AtomicU64::new(0),
+            backlog_quarantined: AtomicU64::new(0),
             backlog_oldest_pending_age_ms: AtomicU64::new(0),
             cache_repair_results: std::array::from_fn(|_| AtomicU64::new(0)),
             cache_repair_pending: AtomicU64::new(0),
@@ -518,6 +527,7 @@ impl DbProxyMetrics {
     pub(crate) fn backlog_finished(&self, result: BacklogMetricResult, elapsed: Duration) {
         match result {
             BacklogMetricResult::Committed => &self.backlog_committed,
+            BacklogMetricResult::Quarantined => &self.backlog_quarantined_polls,
             BacklogMetricResult::Empty => &self.backlog_empty_polls,
             BacklogMetricResult::Failure => &self.backlog_failures,
         }
@@ -526,6 +536,11 @@ impl DbProxyMetrics {
             elapsed.as_micros().min(u128::from(u64::MAX)) as u64,
             Ordering::Relaxed,
         );
+    }
+
+    pub(crate) fn backlog_quarantined_items(&self, count: u64) {
+        self.backlog_quarantined_items
+            .fetch_add(count, Ordering::Relaxed);
     }
 
     pub(crate) fn storage_metrics_updated(&self, snapshot: StorageMetricsSnapshot) {
@@ -706,10 +721,13 @@ impl DbProxyMetrics {
         &self,
         pending: u64,
         processing: u64,
+        quarantined: u64,
         oldest_pending_age_ms: Option<u64>,
     ) {
         self.backlog_pending.store(pending, Ordering::Relaxed);
         self.backlog_processing.store(processing, Ordering::Relaxed);
+        self.backlog_quarantined
+            .store(quarantined, Ordering::Relaxed);
         self.backlog_oldest_pending_age_ms
             .store(oldest_pending_age_ms.unwrap_or(0), Ordering::Relaxed);
     }
@@ -1226,6 +1244,12 @@ impl DbProxyMetrics {
         .unwrap();
         writeln!(
             output,
+            "dbproxy_backlog_polls_total{{result=\"quarantined\"}} {}",
+            self.backlog_quarantined_polls.load(Ordering::Relaxed)
+        )
+        .unwrap();
+        writeln!(
+            output,
             "dbproxy_backlog_polls_total{{result=\"empty\"}} {}",
             self.backlog_empty_polls.load(Ordering::Relaxed)
         )
@@ -1236,6 +1260,13 @@ impl DbProxyMetrics {
             self.backlog_failures.load(Ordering::Relaxed)
         )
         .unwrap();
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_backlog_quarantined_items_total",
+            "Total snapshot backlog items isolated into quarantine by workers",
+            "counter",
+            &self.backlog_quarantined_items,
+        );
         write_atomic_metric(
             &mut output,
             "dbproxy_backlog_processing_seconds_total",
@@ -1256,6 +1287,13 @@ impl DbProxyMetrics {
             "Current Redis snapshot backlog items leased by workers",
             "gauge",
             &self.backlog_processing,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_backlog_quarantined",
+            "Current quarantined Redis snapshot backlog items",
+            "gauge",
+            &self.backlog_quarantined,
         );
         write_atomic_metric(
             &mut output,
@@ -1302,6 +1340,7 @@ impl DbProxyMetrics {
 
 pub(crate) enum BacklogMetricResult {
     Committed,
+    Quarantined,
     Empty,
     Failure,
 }
@@ -1534,7 +1573,10 @@ impl ObservabilityServer {
         let listener = TcpListener::bind(listen_addr).await?;
         let local_addr = listener.local_addr()?;
         let task = tokio::spawn(async move {
+            let slots = Arc::new(Semaphore::new(MAX_OBSERVABILITY_CONNECTIONS));
+            let mut connections = JoinSet::new();
             loop {
+                while connections.try_join_next().is_some() {}
                 tokio::select! {
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() { break; }
@@ -1542,20 +1584,61 @@ impl ObservabilityServer {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
+                                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let metrics = Arc::clone(&metrics);
-                                tokio::spawn(async move {
-                                    if let Err(error) = serve_http(stream, &metrics, storage_backend).await {
-                                        tracing::debug!(%error, "DBProxy observability connection failed");
+                                connections.spawn(async move {
+                                    let _permit = permit;
+                                    match timeout(
+                                        OBSERVABILITY_REQUEST_TIMEOUT,
+                                        serve_http(stream, &metrics, storage_backend),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(error)) => {
+                                            tracing::debug!(%error, "DBProxy observability connection failed");
+                                        }
+                                        Err(_) => {
+                                            tracing::debug!("DBProxy observability request timed out");
+                                        }
                                     }
                                 });
                             }
-                            Err(error) => {
-                                tracing::error!(%error, "DBProxy observability listener failed");
-                                break;
+                            Err(error) => match crate::classify_accept_error(&error) {
+                                crate::AcceptErrorAction::RetryImmediately => {
+                                    tracing::debug!(%error, "DBProxy observability listener discarded transient peer accept error");
+                                    continue;
+                                }
+                                crate::AcceptErrorAction::Backoff => {
+                                    tracing::warn!(%error, "DBProxy observability listener resource-constrained on accept; backing off");
+                                    tokio::select! {
+                                        changed = shutdown.changed() => {
+                                            if changed.is_err() || *shutdown.borrow() { break; }
+                                        }
+                                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                                    }
+                                    continue;
+                                }
+                                crate::AcceptErrorAction::Permanent => {
+                                    tracing::error!(%error, "DBProxy observability listener failed");
+                                    break;
+                                }
                             }
                         }
                     }
                 }
+            }
+            if timeout(OBSERVABILITY_SHUTDOWN_GRACE, async {
+                while connections.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+            {
+                connections.abort_all();
+                while connections.join_next().await.is_some() {}
             }
         });
         Ok(Self { local_addr, task })
@@ -1627,20 +1710,26 @@ async fn serve_http(
 async fn read_path(stream: &mut TcpStream) -> io::Result<String> {
     let mut bytes = Vec::with_capacity(512);
     loop {
-        if bytes.len() >= MAX_HTTP_REQUEST_BYTES {
+        if bytes.len() > MAX_HTTP_REQUEST_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "HTTP request is too large",
             ));
         }
+        let remaining = (MAX_HTTP_REQUEST_BYTES + 1).saturating_sub(bytes.len());
         let mut chunk = [0_u8; 512];
-        let length = timeout(Duration::from_secs(2), stream.read(&mut chunk))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP request timed out"))??;
+        let to_read = remaining.min(chunk.len());
+        let length = stream.read(&mut chunk[..to_read]).await?;
         if length == 0 {
             break;
         }
         bytes.extend_from_slice(&chunk[..length]);
+        if bytes.len() > MAX_HTTP_REQUEST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP request is too large",
+            ));
+        }
         if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
             break;
         }
@@ -1692,7 +1781,7 @@ mod tests {
             cache_fallback_lock_errors: 6,
             cache_fallback_lock_release_errors: 7,
         });
-        metrics.backlog_depth_updated(4, 2, Some(2_500));
+        metrics.backlog_depth_updated(4, 2, 1, Some(2_500));
         metrics.durable_queue_finished(
             DurableQueueMetricKind::CacheRepair,
             DurableQueueMetricResult::RetryScheduled,
@@ -1736,6 +1825,7 @@ mod tests {
         assert!(output.contains("dbproxy_cache_fallback_lock_acquired_total 3"));
         assert!(output.contains("dbproxy_cache_fallback_lock_contention_total 4"));
         assert!(output.contains("dbproxy_backlog_pending 4"));
+        assert!(output.contains("dbproxy_backlog_quarantined 1"));
         assert!(output.contains("dbproxy_backlog_oldest_pending_age_seconds 2.500"));
         assert!(
             output
@@ -1979,6 +2069,45 @@ mod tests {
 
         shutdown.send(true).unwrap();
         server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn http_server_rejects_oversized_headers_and_drains_stalled_client_on_shutdown() {
+        let metrics = Arc::new(DbProxyMetrics::default());
+        metrics.mark_ready();
+        let (shutdown, receiver) = watch::channel(false);
+        let server = ObservabilityServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&metrics),
+            "memory",
+            receiver,
+        )
+        .await
+        .unwrap();
+
+        // Oversized header (> 8 KiB without CRLFCRLF) should be dropped promptly.
+        let mut oversized = TcpStream::connect(server.local_addr()).await.unwrap();
+        let junk = vec![b'A'; 10 * 1024];
+        let _ = oversized.write_all(&junk).await;
+        let mut response = Vec::new();
+        let read_outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            oversized.read_to_end(&mut response),
+        )
+        .await
+        .expect("oversized observability request must close promptly");
+        // Server closes the socket with unread client bytes; peer sees EOF or TCP RST.
+        assert!(matches!(read_outcome, Ok(0) | Err(_)));
+        assert!(response.is_empty());
+
+        // A stalled slowloris client must not hang ObservabilityServer::stop().
+        let mut stalled = TcpStream::connect(server.local_addr()).await.unwrap();
+        stalled.write_all(b"GET /met").await.unwrap();
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), server.stop())
+            .await
+            .expect("observability server must stop within grace even with stalled client");
+        drop(stalled);
     }
 }
 #[cfg(test)]

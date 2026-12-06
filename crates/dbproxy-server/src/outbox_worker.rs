@@ -7,13 +7,28 @@ use tokio::time::timeout;
 const OUTBOX_PUBLISH_BATCH_SIZE: usize = 16;
 
 impl StorageBackend {
+    fn enabled_outbox_publishers(&self) -> Vec<String> {
+        let mut ids = self.outbox_publishers.keys().cloned().collect::<Vec<_>>();
+        ids.sort();
+        ids
+    }
+
     pub async fn process_outbox_once(
         &self,
         worker_id: &str,
         policy: RetryWorkerPolicy,
     ) -> Result<DurableQueueProcessOutcome, BackendError> {
         let policy = policy.validate()?;
-        let Some(lease) = self.outbox.claim(worker_id, policy.lease_ms).await? else {
+        let enabled = self.enabled_outbox_publishers();
+        if enabled.is_empty() {
+            return Ok(DurableQueueProcessOutcome::Empty);
+        }
+        let Some(lease) = self
+            .outbox
+            .claim_batch_for_publishers(worker_id, policy.lease_ms, Some(&enabled), 1)
+            .await?
+            .pop()
+        else {
             return Ok(DurableQueueProcessOutcome::Empty);
         };
         let publisher = self
@@ -54,7 +69,16 @@ impl StorageBackend {
         policy: RetryWorkerPolicy,
     ) -> Result<Vec<Result<DurableQueueProcessOutcome, BackendError>>, BackendError> {
         let policy = policy.validate()?;
-        let Some(first) = self.outbox.claim(worker_id, policy.lease_ms).await? else {
+        let enabled = self.enabled_outbox_publishers();
+        if enabled.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(first) = self
+            .outbox
+            .claim_batch_for_publishers(worker_id, policy.lease_ms, Some(&enabled), 1)
+            .await?
+            .pop()
+        else {
             return Ok(Vec::new());
         };
         let publisher = self
@@ -100,8 +124,11 @@ impl StorageBackend {
                 .collect(),
         };
         let elapsed = started.elapsed().as_secs_f64();
-        let mut outcomes = Vec::with_capacity(leases.len());
-        for (lease, publication) in leases.iter().zip(publications) {
+        let mut outcomes: Vec<Option<Result<DurableQueueProcessOutcome, BackendError>>> =
+            std::iter::repeat_with(|| None).take(leases.len()).collect();
+        let mut succeeded_indices = Vec::new();
+        let mut failed_items = Vec::new();
+        for (index, (lease, publication)) in leases.iter().zip(publications).enumerate() {
             let status = if timed_out {
                 "timeout"
             } else if publication.is_ok() {
@@ -111,12 +138,57 @@ impl StorageBackend {
             };
             self.outbox_relay_metrics
                 .record(&lease.producer, &lease.publisher_id, status, elapsed);
-            outcomes.push(
-                self.finish_outbox_publication(lease, publication, policy)
+            match publication {
+                Ok(_) => succeeded_indices.push(index),
+                Err(error) => failed_items.push((index, error)),
+            }
+        }
+        if !succeeded_indices.is_empty() {
+            let succeeded_leases = succeeded_indices
+                .iter()
+                .map(|index| &leases[*index])
+                .collect::<Vec<_>>();
+            match self.outbox.acknowledge_batch(&succeeded_leases).await {
+                Ok(acked_ids) => {
+                    for index in succeeded_indices {
+                        let lease = &leases[index];
+                        if acked_ids.contains(&lease.event.event_id) {
+                            outcomes[index] = Some(Ok(DurableQueueProcessOutcome::Committed));
+                        } else {
+                            self.outbox_relay_metrics.record(
+                                &lease.producer,
+                                &lease.publisher_id,
+                                "lease_lost",
+                                0.0,
+                            );
+                            outcomes[index] = Some(Ok(DurableQueueProcessOutcome::LeaseLost));
+                        }
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    for index in succeeded_indices {
+                        outcomes[index] = Some(Err(BackendError::Worker(message.clone())));
+                    }
+                }
+            }
+        }
+        for (index, error) in failed_items {
+            outcomes[index] = Some(
+                self.finish_outbox_publication(&leases[index], Err(error), policy)
                     .await,
             );
         }
-        Ok(outcomes)
+        Ok(outcomes
+            .into_iter()
+            .map(|outcome| {
+                outcome.unwrap_or_else(|| {
+                    Err(BackendError::Worker(
+                        "outbox batch outcome is missing".to_string(),
+                    ))
+                })
+            })
+            .collect())
     }
 
     async fn finish_outbox_publication(

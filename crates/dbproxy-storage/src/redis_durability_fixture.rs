@@ -77,7 +77,7 @@ impl Fixture {
                             value.truncate(size);
                             args.push(value);
                         }
-                        let reply: &[u8] = if args[0] == plan.write {
+                        let reply_bytes: Vec<u8> = if args[0] == plan.write {
                             observed.lock().unwrap().writes.push(index);
                             observed
                                 .lock()
@@ -92,12 +92,19 @@ impl Fixture {
                                     && matches!(plan.failure, Failure::WriteError)
                                     && args[4] == b"batch-event-1"
                                 {
-                                    b"-WRONGTYPE fixture write failure\r\n"
+                                    b"-WRONGTYPE fixture write failure\r\n".to_vec()
                                 } else {
-                                    b"$3\r\n1-0\r\n"
+                                    b"$3\r\n1-0\r\n".to_vec()
                                 }
+                            } else if plan.write == b"EVALSHA" {
+                                let items = args.len().saturating_sub(7) / 5;
+                                let mut out = format!("*{items}\r\n").into_bytes();
+                                for _ in 0..items {
+                                    out.extend_from_slice(b":1\r\n");
+                                }
+                                out
                             } else {
-                                b":1\r\n"
+                                b":1\r\n".to_vec()
                             }
                         } else if args[0] == b"WAITAOF" {
                             assert_eq!(&args[1..3], &[b"1".to_vec(), b"0".to_vec()]);
@@ -123,19 +130,17 @@ impl Fixture {
                                         let _ = input.read(&mut probe).await;
                                         break;
                                     }
-                                    Failure::Unconfirmed => b"*2\r\n:0\r\n:0\r\n",
-                                    Failure::WriteError => {
-                                        panic!("failed pipeline cannot be acknowledged")
-                                    }
+                                    Failure::Unconfirmed => b"*2\r\n:0\r\n:0\r\n".to_vec(),
+                                    Failure::WriteError => b"*2\r\n:1\r\n:0\r\n".to_vec(),
                                 }
                             } else {
                                 tokio::time::sleep(plan.second_ack_delay).await;
-                                b"*2\r\n:1\r\n:0\r\n"
+                                b"*2\r\n:1\r\n:0\r\n".to_vec()
                             }
                         } else {
-                            b"+OK\r\n"
+                            b"+OK\r\n".to_vec()
                         };
-                        if output.write_all(reply).await.is_err() {
+                        if output.write_all(&reply_bytes).await.is_err() {
                             break;
                         }
                     }

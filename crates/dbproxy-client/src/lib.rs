@@ -16,7 +16,7 @@ use std::{
     io,
     sync::{
         Arc, Mutex as StdMutex, PoisonError, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -35,8 +35,11 @@ use tiangz_dbproxy_core::{
 use tiangz_dbproxy_protocol::{
     DEFAULT_MAX_FRAME_BYTES, MAX_AUTH_TOKEN_BYTES, MAX_BATCH_LOAD_RECORDS,
     MAX_BATCH_SNAPSHOT_WRITES, MAX_CLIENT_NAME_BYTES, MAX_TRANSACTION_RECORDS,
-    PROTOCOL_FINGERPRINT, PROTOCOL_VERSION, ProtocolError, read_message, wire, write_message,
+    PROTOCOL_FINGERPRINT, PROTOCOL_VERSION, ProtocolError, encoded_frame_len, read_message, wire,
+    write_message,
 };
+#[cfg(test)]
+use tokio::time::timeout;
 use tokio::{
     io::AsyncWrite,
     net::{
@@ -45,7 +48,6 @@ use tokio::{
     },
     sync::{Mutex, MutexGuard, Semaphore, oneshot},
     task::JoinHandle,
-    time::timeout,
 };
 
 /// 每条连接默认同时在途的请求数，与服务端默认值一致。
@@ -278,8 +280,7 @@ struct PendingResponses {
 
 /// 发送端与读取任务共享的连接状态。 / Connection state shared by senders and the reader task.
 struct ConnectionShared {
-    opened_at: Instant,
-    last_frame_micros: AtomicU64,
+    frames_received: AtomicU64,
     usable: AtomicBool,
     pending: StdMutex<PendingResponses>,
 }
@@ -287,8 +288,7 @@ struct ConnectionShared {
 impl ConnectionShared {
     fn new() -> Self {
         Self {
-            opened_at: Instant::now(),
-            last_frame_micros: AtomicU64::new(0),
+            frames_received: AtomicU64::new(0),
             usable: AtomicBool::new(true),
             pending: StdMutex::new(PendingResponses::default()),
         }
@@ -296,10 +296,6 @@ impl ConnectionShared {
 
     fn pending(&self) -> std::sync::MutexGuard<'_, PendingResponses> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn now_micros(&self) -> u64 {
-        u64::try_from(self.opened_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
     fn usable(&self) -> bool {
@@ -329,8 +325,7 @@ impl ConnectionShared {
     }
 
     fn complete(&self, response: wire::ResponseEnvelope) {
-        self.last_frame_micros
-            .store(self.now_micros(), Ordering::Release);
+        self.frames_received.fetch_add(1, Ordering::AcqRel);
         // 超时后才到的响应已无人等待，直接丢弃。 / Late responses after a timeout have no waiter.
         let waiter = self.pending().waiters.remove(&response.rpc_id);
         if let Some(waiter) = waiter {
@@ -387,7 +382,8 @@ impl<W> Drop for WriteAttempt<'_, W> {
     }
 }
 
-/// 在同一预算内写完整帧；部分写失败或取消时释放写端，禁止复用截断流。 / Writes one frame within the shared budget and drops the write side after partial failure or cancellation.
+/// 在同一预算内写完整帧；编码超限在动连接前直接拒绝，部分写失败或取消时释放写端。
+/// Checks encoded frame length before touching the connection or marking `may_have_sent`; drops the write side after partial failure or cancellation.
 async fn write_request<W: AsyncWrite + Unpin>(
     writer: MutexGuard<'_, Option<W>>,
     shared: &ConnectionShared,
@@ -396,6 +392,14 @@ async fn write_request<W: AsyncWrite + Unpin>(
     budget: &mut RequestBudget,
 ) -> Result<(), ClientError> {
     budget.check()?;
+    let frame_len = encoded_frame_len(frame);
+    if !(1..=maximum).contains(&frame_len) {
+        return Err(ProtocolError::InvalidFrameLength {
+            length: frame_len,
+            maximum,
+        }
+        .into());
+    }
     let mut attempt = WriteAttempt {
         writer,
         shared,
@@ -489,8 +493,8 @@ impl ClientConnection {
                 body: Some(body),
             })),
         };
+        let frames_before = self.shared.frames_received.load(Ordering::Acquire);
         write_request(writer, &self.shared, &frame, self.max_frame_bytes, budget).await?;
-        let sent_at = self.shared.now_micros();
         match tokio::time::timeout_at(budget.deadline, response).await {
             Ok(Ok(Ok(response))) if response.error.is_some() => {
                 Err(ClientError::Remote(remote_error(response.error)))
@@ -501,7 +505,7 @@ impl ClientConnection {
                 // 发出后连一帧都没收到才判定连接失效；其他请求有响应说明只是这个请求慢。
                 // Only a connection silent since this send is presumed dead; other responses mean this request is
                 // merely slow.
-                if self.shared.last_frame_micros.load(Ordering::Acquire) < sent_at {
+                if self.shared.frames_received.load(Ordering::Acquire) == frames_before {
                     self.shared.mark_unusable();
                 }
                 Err(ClientError::RequestTimeout)
@@ -533,6 +537,7 @@ async fn read_responses(mut reader: OwnedReadHalf, shared: Arc<ConnectionShared>
 pub struct DbProxyClient {
     connection: Arc<RwLock<Arc<ClientConnection>>>,
     reconnecting: Arc<Mutex<()>>,
+    next_candidate: Arc<AtomicUsize>,
     config: ClientConfig,
 }
 
@@ -807,11 +812,13 @@ impl DbProxyClient {
         let mut last_error = None;
         let mut last_rejection = None;
         for endpoint_index in 0..candidates.len() {
-            match Self::connect_observed(&config, endpoint_index).await {
+            match Self::connect_observed(&config, endpoint_index, config.connect_timeout).await {
                 Ok(connection) => {
+                    let next = (endpoint_index + 1) % candidates.len();
                     return Ok(Self {
                         connection: Arc::new(RwLock::new(Arc::new(connection))),
                         reconnecting: Arc::new(Mutex::new(())),
+                        next_candidate: Arc::new(AtomicUsize::new(next)),
                         config,
                     });
                 }
@@ -830,9 +837,10 @@ impl DbProxyClient {
     async fn connect_observed(
         config: &ClientConfig,
         endpoint_index: usize,
+        attempt_timeout: Duration,
     ) -> Result<ClientConnection, ClientError> {
         let started_at = Instant::now();
-        let result = Self::connect_single(config, endpoint_index).await;
+        let result = Self::connect_single(config, endpoint_index, attempt_timeout).await;
         if let Some(observer) = &config.observer {
             observer.connection_attempt(
                 endpoint_index,
@@ -846,6 +854,7 @@ impl DbProxyClient {
     async fn connect_single(
         config: &ClientConfig,
         endpoint_index: usize,
+        attempt_timeout: Duration,
     ) -> Result<ClientConnection, ClientError> {
         let candidates = config.endpoint_candidates()?;
         let endpoint = candidates
@@ -875,7 +884,8 @@ impl DbProxyClient {
         }
         RequestBudget::new(config.request_timeout)?;
 
-        let mut stream = timeout(config.connect_timeout, TcpStream::connect(endpoint))
+        let deadline = tokio::time::Instant::now() + attempt_timeout;
+        let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(endpoint))
             .await
             .map_err(|_| ClientError::ConnectTimeout)?
             .map_err(ProtocolError::from)?;
@@ -889,14 +899,14 @@ impl DbProxyClient {
                 client_name: config.client_name.clone(),
             })),
         };
-        timeout(
-            config.connect_timeout,
+        tokio::time::timeout_at(
+            deadline,
             write_message(&mut stream, &hello, config.max_frame_bytes),
         )
         .await
         .map_err(|_| ClientError::ConnectTimeout)??;
-        let frame = timeout(
-            config.connect_timeout,
+        let frame = tokio::time::timeout_at(
+            deadline,
             read_message::<_, wire::ServerFrame>(&mut stream, config.max_frame_bytes),
         )
         .await
@@ -977,21 +987,32 @@ impl DbProxyClient {
     ) -> Result<wire::ResponseEnvelope, ClientError> {
         match self.call_attempt(body.clone(), &mut budget).await {
             Ok(response) => Ok(response),
-            Err(error) if is_reconnectable(&error) => {
+            Err(first_error) if is_reconnectable(&first_error) => {
                 budget.check()?;
-                tokio::time::timeout_at(budget.deadline, self.reconnect_next())
-                    .await
-                    .map_err(|_| budget.timeout_error())??;
+                let reconnect_result =
+                    tokio::time::timeout_at(budget.deadline, self.reconnect_next(budget.deadline))
+                        .await
+                        .map_err(|_| budget.timeout_error())?;
+                if let Err(reconnect_error) = reconnect_result {
+                    budget.check()?;
+                    // 若首次尝试已开始写帧，禁止用候选节点的握手拒绝掩盖“原写入结果未知”语义。
+                    // Never mask an already-sent write's unknown outcome with a fallback candidate's handshake rejection.
+                    if budget.may_have_sent() && is_candidate_handshake_rejection(&reconnect_error)
+                    {
+                        return Err(first_error);
+                    }
+                    return Err(reconnect_error);
+                }
                 self.call_attempt(body, &mut budget).await
             }
             Err(error) => Err(error),
         }
     }
 
-    /// 当前连接失效时换到下一个候选地址；旧连接上已发出的请求仍可收到响应。
-    /// Replace an unusable connection with the next candidate; requests already sent on the old one may still
-    /// be answered.
-    async fn reconnect_next(&self) -> Result<(), ClientError> {
+    /// 当前连接失效时换到下一个候选地址；保留轮询游标并按剩余候选均分连接超时，防止挂起节点永久阻断后续候选。
+    /// Replace an unusable connection with the next candidate; advances a persistent failover cursor and
+    /// splits remaining budget across candidates so one hung endpoint cannot permanently starve later ones.
+    async fn reconnect_next(&self, deadline: tokio::time::Instant) -> Result<(), ClientError> {
         let candidates = self.config.endpoint_candidates()?;
         let _reconnecting = self.reconnecting.lock().await;
         let current = self.current();
@@ -1001,11 +1022,27 @@ impl DbProxyClient {
             return Ok(());
         }
         let current_index = current.endpoint_index;
+        let start_index = self.next_candidate.load(Ordering::Acquire) % candidates.len();
         let mut last_error = None;
         let mut last_rejection = None;
-        for offset in 1..=candidates.len() {
-            let endpoint_index = (current_index + offset) % candidates.len();
-            match Self::connect_observed(&self.config, endpoint_index).await {
+        for step in 0..candidates.len() {
+            let endpoint_index = (start_index + step) % candidates.len();
+            // 先推进游标再等待建连：即便在挂起节点上被外层预算取消，下一次重连也会从后续候选继续。
+            // Advance cursor before awaiting so budget cancellation on a hung endpoint advances to the next candidate.
+            self.next_candidate
+                .store((endpoint_index + 1) % candidates.len(), Ordering::Release);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ClientError::ConnectTimeout);
+            }
+            let remaining_candidates = (candidates.len() - step) as u32;
+            let slice = remaining
+                .checked_div(remaining_candidates)
+                .unwrap_or(remaining)
+                .max(Duration::from_millis(25))
+                .min(remaining);
+            let attempt_timeout = self.config.connect_timeout.min(slice);
+            match Self::connect_observed(&self.config, endpoint_index, attempt_timeout).await {
                 Ok(next) => {
                     *self
                         .connection
@@ -1066,11 +1103,20 @@ impl DbProxyClient {
                 "load returned another response type",
             ));
         };
-        result
+        let snapshot: Option<SnapshotEnvelope> = result
             .snapshot
             .map(TryInto::try_into)
             .transpose()
-            .map_err(Into::into)
+            .map_err(ClientError::from)?;
+        if snapshot
+            .as_ref()
+            .is_some_and(|snapshot| &snapshot.record != record)
+        {
+            return Err(ClientError::UnexpectedResponse(
+                "load snapshot identity mismatch",
+            ));
+        }
+        Ok(snapshot)
     }
 
     pub async fn load_multi(
@@ -1280,6 +1326,11 @@ impl DbProxyClient {
         request: TransactionalWrite,
     ) -> Result<TransactionalWriteOutcome, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
+        let expected_new_revision = request
+            .expected_revision
+            .0
+            .checked_add(1)
+            .ok_or(ClientError::InvalidConfig("expected revision overflow"))?;
         let response = self
             .call(
                 budget,
@@ -1291,6 +1342,11 @@ impl DbProxyClient {
                 "transaction returned another response type",
             ));
         };
+        if result.new_revision != expected_new_revision {
+            return Err(ClientError::UnexpectedResponse(
+                "transaction returned an unexpected revision",
+            ));
+        }
         match wire::WriteDisposition::try_from(result.disposition).ok() {
             Some(wire::WriteDisposition::Applied) => Ok(TransactionalWriteOutcome::Applied {
                 new_revision: Revision(result.new_revision),
@@ -1338,7 +1394,10 @@ impl DbProxyClient {
                 "transaction receipt is missing its record",
             ))?
             .try_into()?;
-        if receipt.operation_id != operation_id || &receipt_record != record {
+        if receipt.operation_id != operation_id
+            || &receipt_record != record
+            || receipt.new_revision == 0
+        {
             return Err(ClientError::UnexpectedResponse(
                 "transaction receipt identity mismatch",
             ));
@@ -1375,6 +1434,23 @@ impl DbProxyClient {
         if request.writes.is_empty() || request.writes.len() > MAX_TRANSACTION_RECORDS {
             return Err(ClientError::InvalidConfig(
                 "multi-record transaction size is outside the protocol limit",
+            ));
+        }
+        let expected_revisions = request
+            .writes
+            .iter()
+            .map(|write| {
+                let next = write
+                    .expected_revision
+                    .0
+                    .checked_add(1)
+                    .ok_or(ClientError::InvalidConfig("expected revision overflow"))?;
+                Ok((write.record.clone(), Revision(next)))
+            })
+            .collect::<Result<HashMap<_, _>, ClientError>>()?;
+        if expected_revisions.len() != request.writes.len() {
+            return Err(ClientError::InvalidConfig(
+                "multi-record transaction writes contain duplicate records",
             ));
         }
         let is_commit = effects.is_some();
@@ -1426,6 +1502,21 @@ impl DbProxyClient {
                 })
             })
             .collect::<Result<Vec<_>, ClientError>>()?;
+        if records.len() != expected_revisions.len()
+            || records
+                .iter()
+                .map(|r| &r.record)
+                .collect::<HashSet<_>>()
+                .len()
+                != records.len()
+            || records
+                .iter()
+                .any(|r| expected_revisions.get(&r.record) != Some(&r.new_revision))
+        {
+            return Err(ClientError::UnexpectedResponse(
+                "multi-transaction receipt does not match requested records",
+            ));
+        }
         let disposition = wire::WriteDisposition::try_from(result.disposition).map_err(|_| {
             ClientError::UnexpectedResponse("multi-transaction disposition is invalid")
         })?;
@@ -1500,6 +1591,22 @@ impl DbProxyClient {
                 })
             })
             .collect::<Result<Vec<_>, ClientError>>()?;
+        let expected_set: HashSet<&RecordKey> = records.iter().collect();
+        if receipts.len() != expected_set.len()
+            || receipts
+                .iter()
+                .map(|r| &r.record)
+                .collect::<HashSet<_>>()
+                .len()
+                != receipts.len()
+            || receipts
+                .iter()
+                .any(|r| !expected_set.contains(&r.record) || r.new_revision == Revision::ZERO)
+        {
+            return Err(ClientError::UnexpectedResponse(
+                "multi-transaction lookup receipt does not match requested records",
+            ));
+        }
         Ok(Some(MultiRecordTransactionReceipt {
             operation_id: receipt.operation_id,
             records: receipts,
@@ -1522,11 +1629,20 @@ impl DbProxyClient {
                 "trade lookup returned another response type",
             ));
         };
-        result
+        let trade: Option<TradeEnvelope> = result
             .trade
             .map(TryInto::try_into)
             .transpose()
-            .map_err(Into::into)
+            .map_err(ClientError::from)?;
+        if trade
+            .as_ref()
+            .is_some_and(|trade| trade.trade_id != trade_id)
+        {
+            return Err(ClientError::UnexpectedResponse(
+                "trade lookup identity mismatch",
+            ));
+        }
+        Ok(trade)
     }
 
     pub async fn apply_trade_transaction(

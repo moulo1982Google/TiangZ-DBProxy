@@ -230,12 +230,7 @@ impl MemoryBackend {
     fn normalize_multi(
         mut request: MultiRecordTransactionalWrite,
     ) -> Result<MultiRecordTransactionalWrite, StoreError> {
-        if request.operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId);
-        }
-        if request.writes.is_empty() {
-            return Err(StoreError::EmptyTransactionRecords);
-        }
+        request.validate_persisted()?;
         request.writes.sort_by(|left, right| {
             left.record
                 .namespace
@@ -308,9 +303,7 @@ impl DbProxyBackend for MemoryBackend {
     }
 
     async fn save(&self, request: SnapshotWrite) -> Result<SnapshotWriteOutcome, BackendError> {
-        if request.request_id.trim().is_empty() {
-            return Err(StoreError::EmptyRequestId.into());
-        }
+        request.validate_persisted()?;
         let receipt_index = self.receipt_index(&request.request_id);
         let mut receipts = self.receipt_shards[receipt_index].lock().await;
         let fingerprint = SnapshotFingerprint::from_request(&request);
@@ -391,9 +384,7 @@ impl DbProxyBackend for MemoryBackend {
         &self,
         request: TransactionalWrite,
     ) -> Result<TransactionalWriteOutcome, BackendError> {
-        if request.operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId.into());
-        }
+        request.validate_persisted()?;
         let receipt_index = self.receipt_index(&request.operation_id);
         let mut receipts = self.receipt_shards[receipt_index].lock().await;
         Self::claim_operation(&mut receipts, &request.operation_id, "single")?;
@@ -470,9 +461,12 @@ impl DbProxyBackend for MemoryBackend {
         operation_id: &str,
         record: &RecordKey,
     ) -> Result<Option<TransactionReceipt>, BackendError> {
-        if operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId.into());
-        }
+        tiangz_dbproxy_core::validate_persisted_text(
+            operation_id,
+            StoreError::EmptyOperationId,
+            "operation_id contains NUL",
+        )?;
+        record.validate()?;
         let receipts = self.receipt_shards[self.receipt_index(operation_id)]
             .lock()
             .await;
@@ -506,6 +500,7 @@ impl DbProxyBackend for MemoryBackend {
         effects: CommitEffects,
     ) -> Result<MultiRecordTransactionalWriteOutcome, BackendError> {
         let effects = effects.normalize()?;
+        effects.validate_persisted()?;
         let request = Self::normalize_multi(request)?;
         let receipt_index = self.receipt_index(&request.operation_id);
         let mut receipts = self.receipt_shards[receipt_index].lock().await;
@@ -633,8 +628,13 @@ impl DbProxyBackend for MemoryBackend {
         operation_id: &str,
         records: &[RecordKey],
     ) -> Result<Option<MultiRecordTransactionReceipt>, BackendError> {
-        if operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId.into());
+        tiangz_dbproxy_core::validate_persisted_text(
+            operation_id,
+            StoreError::EmptyOperationId,
+            "operation_id contains NUL",
+        )?;
+        for record in records {
+            record.validate()?;
         }
         let mut expected = records.to_vec();
         expected.sort_by(|left, right| {
@@ -667,9 +667,11 @@ impl DbProxyBackend for MemoryBackend {
     }
 
     async fn load_trade(&self, trade_id: &str) -> Result<Option<TradeEnvelope>, BackendError> {
-        if trade_id.trim().is_empty() {
-            return Err(StoreError::EmptyTradeId.into());
-        }
+        tiangz_dbproxy_core::validate_persisted_text(
+            trade_id,
+            StoreError::EmptyTradeId,
+            "trade_id contains NUL",
+        )?;
         let shard = self.trade_shards[self.trade_index(trade_id)].lock().await;
         Ok(shard.trades.get(trade_id).cloned())
     }
@@ -846,12 +848,16 @@ impl DbProxyBackend for MemoryBackend {
         operation_id: &str,
         trade_id: &str,
     ) -> Result<Option<TradeReceipt>, BackendError> {
-        if operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId.into());
-        }
-        if trade_id.trim().is_empty() {
-            return Err(StoreError::EmptyTradeId.into());
-        }
+        tiangz_dbproxy_core::validate_persisted_text(
+            operation_id,
+            StoreError::EmptyOperationId,
+            "operation_id contains NUL",
+        )?;
+        tiangz_dbproxy_core::validate_persisted_text(
+            trade_id,
+            StoreError::EmptyTradeId,
+            "trade_id contains NUL",
+        )?;
         let receipts = self.receipt_shards[self.receipt_index(operation_id)]
             .lock()
             .await;

@@ -1,5 +1,7 @@
 //! PostgreSQL outbox leases, fencing and retry state.
 
+use std::collections::HashSet;
+
 use crate::{SharedPostgresClient, StorageError};
 use tiangz_dbproxy_core::OutboxEvent;
 
@@ -67,11 +69,29 @@ impl PostgresOutboxQueue {
         publisher: Option<&str>,
         maximum: usize,
     ) -> Result<Vec<OutboxLease>, StorageError> {
+        let single = publisher.map(|id| vec![id.to_string()]);
+        self.claim_batch_for_publishers(worker_id, lease_ms, single.as_deref(), maximum)
+            .await
+    }
+
+    /// 仅从指定已启用 publisher 集合中领取队首事件，避免未配置或已禁用的历史 publisher 饿死健康队列。
+    /// Claim heads scoped to a set of enabled publishers so disabled or unconfigured publishers cannot
+    /// starve active workers.
+    pub async fn claim_batch_for_publishers(
+        &self,
+        worker_id: &str,
+        lease_ms: u64,
+        publishers: Option<&[String]>,
+        maximum: usize,
+    ) -> Result<Vec<OutboxLease>, StorageError> {
         validate_worker(worker_id, lease_ms)?;
         if !(1..=64).contains(&maximum) {
             return Err(StorageError::QueueProtocol(
                 "outbox claim batch must contain 1..=64 items".into(),
             ));
+        }
+        if matches!(publishers, Some([])) {
+            return Ok(Vec::new());
         }
         let maximum = maximum as i64;
         let lease_ms = i64::try_from(lease_ms)
@@ -85,7 +105,7 @@ impl PostgresOutboxQueue {
         let rows = client
             .query(
                 include_str!("outbox_claim.sql"),
-                &[&worker_id, &lease_ms, &publisher, &maximum],
+                &[&worker_id, &lease_ms, &publishers, &maximum],
             )
             .await?;
         rows.into_iter()
@@ -141,6 +161,59 @@ WHERE event_id = $1 AND lease_owner = $2 AND published_at IS NULL
             )
             .await?;
         Ok(updated == 1)
+    }
+
+    /// 批量带租约栅栏确认已发布事件：逐条核对 event_id、lease_owner、lease_token、未发布与未过期，返回实际确认的 event_id 集合。
+    /// Fenced batch acknowledgement verifying event_id, lease_owner, lease_token, unpublished status,
+    /// and unexpired lease per row; returns the exact set of acknowledged event IDs.
+    pub async fn acknowledge_batch(
+        &self,
+        leases: &[&OutboxLease],
+    ) -> Result<HashSet<String>, StorageError> {
+        if leases.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let event_ids = leases
+            .iter()
+            .map(|lease| lease.event.event_id.as_str())
+            .collect::<Vec<_>>();
+        let lease_owners = leases
+            .iter()
+            .map(|lease| lease.lease_owner.as_str())
+            .collect::<Vec<_>>();
+        let lease_tokens = leases
+            .iter()
+            .map(|lease| lease.lease_token)
+            .collect::<Vec<_>>();
+        let mut client = self
+            .client
+            .lock_for("outbox_acknowledge_batch", None, leases.len(), None)
+            .await
+            .expect("unbounded maintenance lock");
+        client.ensure_connected().await?;
+        let rows = client
+            .query(
+                r#"
+UPDATE dbproxy_outbox AS event
+SET published_at = clock_timestamp(),
+    lease_owner = NULL,
+    lease_until = NULL,
+    last_error = NULL
+FROM UNNEST($1::TEXT[], $2::TEXT[], $3::BIGINT[]) AS batch(event_id, lease_owner, lease_token)
+WHERE event.event_id = batch.event_id
+  AND event.lease_owner = batch.lease_owner
+  AND event.lease_token = batch.lease_token
+  AND event.published_at IS NULL
+  AND event.lease_until > clock_timestamp()
+RETURNING event.event_id
+"#,
+                &[&event_ids, &lease_owners, &lease_tokens],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect())
     }
 
     pub async fn fail(

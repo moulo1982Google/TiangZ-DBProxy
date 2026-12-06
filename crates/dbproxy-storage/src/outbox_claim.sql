@@ -12,7 +12,7 @@ WITH shortlist AS MATERIALIZED (
       -- 到期筛选使用语句时间；租约检查和新租约起点仍使用实时钟。
       -- Use statement time for eligibility, but wall-clock time for lease checks and grants.
       AND current_event.available_at <= statement_timestamp()
-      AND ($3::TEXT IS NULL OR current_event.publisher_id = $3)
+      AND ($3::TEXT[] IS NULL OR current_event.publisher_id = ANY($3))
       AND (current_event.lease_until IS NULL OR current_event.lease_until <= clock_timestamp())
     ORDER BY current_event.enqueue_order LIMIT GREATEST(32, $4::BIGINT)
 ), fast AS MATERIALIZED (
@@ -23,7 +23,7 @@ WITH shortlist AS MATERIALIZED (
       -- 到期筛选使用语句时间；租约检查和新租约起点仍使用实时钟。
       -- Use statement time for eligibility, but wall-clock time for lease checks and grants.
       AND current_event.available_at <= statement_timestamp()
-      AND ($3::TEXT IS NULL OR current_event.publisher_id = $3)
+      AND ($3::TEXT[] IS NULL OR current_event.publisher_id = ANY($3))
       AND (current_event.lease_until IS NULL OR current_event.lease_until <= clock_timestamp())
       AND NOT EXISTS (
           SELECT 1
@@ -43,7 +43,7 @@ WITH shortlist AS MATERIALIZED (
       -- 到期筛选使用语句时间；租约检查和新租约起点仍使用实时钟。
       -- Use statement time for eligibility, but wall-clock time for lease checks and grants.
       AND current_event.available_at <= statement_timestamp()
-      AND ($3::TEXT IS NULL OR current_event.publisher_id = $3)
+      AND ($3::TEXT[] IS NULL OR current_event.publisher_id = ANY($3))
       AND (current_event.lease_until IS NULL OR current_event.lease_until <= clock_timestamp())
       AND NOT EXISTS (SELECT 1 FROM fast)
       AND EXISTS (SELECT 1 FROM shortlist)
@@ -53,7 +53,7 @@ WITH shortlist AS MATERIALIZED (
               SELECT publisher_id, destination, partition_key, MIN(enqueue_order) AS enqueue_order
               FROM dbproxy_outbox
               WHERE published_at IS NULL
-                AND ($3::TEXT IS NULL OR publisher_id = $3)
+                AND ($3::TEXT[] IS NULL OR publisher_id = ANY($3))
               GROUP BY publisher_id, destination, partition_key
           ) AS prior_event
           WHERE prior_event.publisher_id = current_event.publisher_id

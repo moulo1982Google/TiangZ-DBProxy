@@ -653,15 +653,17 @@ impl AsyncTradeStore for TieredSnapshotStore {
                 .iter()
                 .map(|write| write.record.clone())
                 .collect::<Vec<_>>();
-            self.postgres
-                .load_multi(&records)
-                .await?
-                .into_iter()
-                .zip(records)
-                .map(|(snapshot, record)| {
-                    snapshot.ok_or(StorageError::MissingAfterWrite { record })
-                })
-                .collect::<Result<Vec<_>, _>>()?
+            match self.postgres.load_multi(&records).await {
+                Ok(loaded) => loaded.into_iter().flatten().collect::<Vec<_>>(),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        record_count = records.len(),
+                        "post-commit duplicate trade readback failed; deferring to cache repair"
+                    );
+                    Vec::new()
+                }
+            }
         } else {
             let revisions = outcome
                 .receipt()
@@ -682,7 +684,9 @@ impl AsyncTradeStore for TieredSnapshotStore {
                 })
                 .collect::<Result<Vec<_>, StorageError>>()?
         };
-        self.synchronize_committed_cache_multi(&snapshots).await;
+        if !snapshots.is_empty() {
+            self.synchronize_committed_cache_multi(&snapshots).await;
+        }
         Ok(outcome)
     }
 }
