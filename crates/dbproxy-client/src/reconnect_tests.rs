@@ -948,9 +948,21 @@ async fn two_candidate_failover_recovers_on_primary_when_secondary_hangs_handsha
 
 #[tokio::test]
 async fn post_handshake_pre_execution_rejection_on_fallback_preserves_unknown_write_outcome() {
-    for rejection_code in [
-        wire::ErrorCode::Unauthorized,
-        wire::ErrorCode::ProtocolMismatch,
+    #[derive(Clone, Copy, Debug)]
+    enum FallbackFault {
+        Remote(wire::ErrorCode),
+        MismatchedResponseBody,
+        MalformedSaveBody,
+        MalformedEmptyFrame,
+    }
+
+    for fault in [
+        FallbackFault::Remote(wire::ErrorCode::Unauthorized),
+        FallbackFault::Remote(wire::ErrorCode::ProtocolMismatch),
+        FallbackFault::Remote(wire::ErrorCode::InvalidRequest),
+        FallbackFault::MismatchedResponseBody,
+        FallbackFault::MalformedSaveBody,
+        FallbackFault::MalformedEmptyFrame,
     ] {
         let a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let a_endpoint = a_listener.local_addr().unwrap().to_string();
@@ -983,7 +995,7 @@ async fn post_handshake_pre_execution_rejection_on_fallback_preserves_unknown_wr
             drop(stream);
         });
 
-        // Fallback B completes handshake OK, then rejects the replayed SaveSnapshot pre-execution.
+        // Fallback B completes handshake OK, then rejects pre-execution or returns a malformed/mismatched response.
         let b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let b_endpoint = b_listener.local_addr().unwrap().to_string();
         let b_task = tokio::spawn(async move {
@@ -1014,9 +1026,8 @@ async fn post_handshake_pre_execution_rejection_on_fallback_preserves_unknown_wr
             let Some(wire::client_frame::Body::Request(request)) = frame.body else {
                 panic!("expected replayed write request on fallback");
             };
-            write_message(
-                &mut stream,
-                &wire::ServerFrame {
+            let reply = match fault {
+                FallbackFault::Remote(rejection_code) => wire::ServerFrame {
                     body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
                         rpc_id: request.rpc_id,
                         error: Some(wire::RpcError {
@@ -1027,10 +1038,32 @@ async fn post_handshake_pre_execution_rejection_on_fallback_preserves_unknown_wr
                         body: None,
                     })),
                 },
-                DEFAULT_MAX_FRAME_BYTES,
-            )
-            .await
-            .unwrap();
+                FallbackFault::MismatchedResponseBody => wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                        rpc_id: request.rpc_id,
+                        error: None,
+                        body: Some(wire::response_envelope::Body::LoadSnapshot(
+                            wire::LoadSnapshotResponse { snapshot: None },
+                        )),
+                    })),
+                },
+                FallbackFault::MalformedSaveBody => wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                        rpc_id: request.rpc_id,
+                        error: None,
+                        body: Some(wire::response_envelope::Body::SaveSnapshot(
+                            wire::SaveSnapshotResponse {
+                                disposition: wire::WriteDisposition::Unspecified as i32,
+                                revision: 0,
+                            },
+                        )),
+                    })),
+                },
+                FallbackFault::MalformedEmptyFrame => wire::ServerFrame { body: None },
+            };
+            write_message(&mut stream, &reply, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap();
         });
 
         let observer = Arc::new(CandidateObserver::default());
@@ -1040,7 +1073,7 @@ async fn post_handshake_pre_execution_rejection_on_fallback_preserves_unknown_wr
                 .unwrap();
 
         let write = SnapshotWrite {
-            request_id: format!("fallback-reject-{rejection_code:?}"),
+            request_id: format!("fallback-reject-{fault:?}"),
             record: RecordKey::new("test", "fallback-reject").unwrap(),
             schema: "test.snapshot".to_string(),
             schema_version: 1,
@@ -1051,7 +1084,7 @@ async fn post_handshake_pre_execution_rejection_on_fallback_preserves_unknown_wr
         let error = client.save(write).await.unwrap_err();
         assert!(
             matches!(error, ClientError::ConnectionClosed),
-            "post-handshake {rejection_code:?} on fallback must not mask unknown write outcome on primary: {error:?}"
+            "post-handshake {fault:?} on fallback must not mask unknown write outcome on primary: {error:?}"
         );
         a_task.abort();
         b_task.abort();

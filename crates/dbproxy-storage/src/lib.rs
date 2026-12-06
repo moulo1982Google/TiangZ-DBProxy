@@ -786,6 +786,62 @@ impl SnapshotCacheConfig {
     }
 }
 
+const LOAD_RECENT_QUEUED_IDEMPOTENCY_PAGE_SQL: &str = r#"
+WITH candidates AS (
+    SELECT
+        request_id,
+        namespace,
+        record_key,
+        schema_name,
+        schema_version,
+        payload,
+        updated_at_unix_ms,
+        recorded_at,
+        GREATEST(
+            1,
+            FLOOR(
+                EXTRACT(
+                    EPOCH FROM (
+                        (recorded_at + make_interval(secs => $1::double precision)) - clock_timestamp()
+                    )
+                ) * 1000.0
+            )
+        )::BIGINT AS remaining_ttl_ms
+    FROM dbproxy_idempotency
+    WHERE recorded_at >= statement_timestamp() - make_interval(secs => $1::double precision)
+      AND expected_revision IS NULL
+      AND revision > 0
+      AND ($2::TIMESTAMPTZ IS NULL OR (recorded_at, request_id) < ($2::TIMESTAMPTZ, $3::TEXT))
+    ORDER BY recorded_at DESC, request_id DESC
+    LIMIT $4::BIGINT
+),
+budgeted AS (
+    SELECT
+        *,
+        ROW_NUMBER() OVER (ORDER BY recorded_at DESC, request_id DESC) AS rn,
+        COUNT(*) OVER () AS candidate_count,
+        SUM(octet_length(payload)::BIGINT + 256) OVER (
+            ORDER BY recorded_at DESC, request_id DESC
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS cumulative_bytes
+    FROM candidates
+)
+SELECT
+    request_id,
+    namespace,
+    record_key,
+    schema_name,
+    schema_version,
+    payload,
+    updated_at_unix_ms,
+    recorded_at,
+    remaining_ttl_ms,
+    candidate_count
+FROM budgeted
+WHERE rn = 1 OR cumulative_bytes <= $5::BIGINT
+ORDER BY recorded_at DESC, request_id DESC
+"#;
+
 /// Default per-page byte budget for startup PostgreSQL idempotency backfill queries (4 MiB).
 pub const IDEMPOTENCY_BACKFILL_PAGE_BYTE_BUDGET: i64 = 4 * 1024 * 1024;
 
@@ -1896,61 +1952,7 @@ impl PostgresSnapshotStore {
         client.ensure_connected().await?;
         let rows = client
             .query(
-                r#"
-WITH candidates AS (
-    SELECT
-        request_id,
-        namespace,
-        record_key,
-        schema_name,
-        schema_version,
-        payload,
-        updated_at_unix_ms,
-        recorded_at,
-        GREATEST(
-            1,
-            FLOOR(
-                EXTRACT(
-                    EPOCH FROM (
-                        (recorded_at + make_interval(secs => $1::double precision)) - clock_timestamp()
-                    )
-                ) * 1000.0
-            )
-        )::BIGINT AS remaining_ttl_ms
-    FROM dbproxy_idempotency
-    WHERE recorded_at >= statement_timestamp() - make_interval(secs => $1::double precision)
-      AND expected_revision IS NULL
-      AND revision > 0
-      AND ($2::TIMESTAMPTZ IS NULL OR (recorded_at, request_id) < ($2, $3))
-    ORDER BY recorded_at DESC, request_id DESC
-    LIMIT $4
-),
-budgeted AS (
-    SELECT
-        *,
-        ROW_NUMBER() OVER (ORDER BY recorded_at DESC, request_id DESC) AS rn,
-        COUNT(*) OVER () AS candidate_count,
-        SUM(octet_length(payload)::BIGINT + 256) OVER (
-            ORDER BY recorded_at DESC, request_id DESC
-            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-        ) AS cumulative_bytes
-    FROM candidates
-)
-SELECT
-    request_id,
-    namespace,
-    record_key,
-    schema_name,
-    schema_version,
-    payload,
-    updated_at_unix_ms,
-    recorded_at,
-    remaining_ttl_ms,
-    candidate_count
-FROM budgeted
-WHERE rn = 1 OR cumulative_bytes <= $5
-ORDER BY recorded_at DESC, request_id DESC
-"#,
+                LOAD_RECENT_QUEUED_IDEMPOTENCY_PAGE_SQL,
                 &[
                     &retention_secs,
                     &after_recorded_at,
@@ -5866,5 +5868,47 @@ mod tests {
             ),
             Err(StoreError::InvalidField("trade_id contains NUL"))
         ));
+    }
+
+    #[test]
+    fn load_recent_queued_idempotency_page_sql_explicitly_casts_every_parameter() {
+        let sql = LOAD_RECENT_QUEUED_IDEMPOTENCY_PAGE_SQL;
+        for required in [
+            "$1::double precision",
+            "$2::TIMESTAMPTZ IS NULL",
+            "($2::TIMESTAMPTZ, $3::TEXT)",
+            "$3::TEXT",
+            "LIMIT $4::BIGINT",
+            "$4::BIGINT",
+            "cumulative_bytes <= $5::BIGINT",
+            "$5::BIGINT",
+        ] {
+            assert!(
+                sql.contains(required),
+                "idempotency backfill SQL must contain explicit cast `{required}`"
+            );
+        }
+
+        let bytes = sql.as_bytes();
+        let mut idx = 0;
+        let mut param_count = 0;
+        while idx < bytes.len() {
+            if bytes[idx] == b'$' {
+                idx += 1;
+                let digit_start = idx;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+                assert!(
+                    idx > digit_start && sql[idx..].starts_with("::"),
+                    "every positional parameter in LOAD_RECENT_QUEUED_IDEMPOTENCY_PAGE_SQL must carry an explicit `::TYPE` cast, failed near `{}`",
+                    &sql[digit_start.saturating_sub(1)..(idx + 16).min(sql.len())]
+                );
+                param_count += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        assert_eq!(param_count, 7);
     }
 }

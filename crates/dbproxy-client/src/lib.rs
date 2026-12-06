@@ -985,13 +985,26 @@ impl DbProxyClient {
         result
     }
 
+    #[cfg(test)]
     async fn call(
+        &self,
+        budget: RequestBudget,
+        body: wire::request_envelope::Body,
+    ) -> Result<wire::ResponseEnvelope, ClientError> {
+        self.call_parsed(budget, body, Ok).await
+    }
+
+    async fn call_parsed<T, F>(
         &self,
         mut budget: RequestBudget,
         body: wire::request_envelope::Body,
-    ) -> Result<wire::ResponseEnvelope, ClientError> {
+        parse: F,
+    ) -> Result<T, ClientError>
+    where
+        F: FnOnce(wire::ResponseEnvelope) -> Result<T, ClientError>,
+    {
         match self.call_attempt(body.clone(), &mut budget).await {
-            Ok(response) => Ok(response),
+            Ok(response) => parse(response),
             Err(first_error) if is_reconnectable(&first_error) => {
                 budget.check()?;
                 let reconnect_result = tokio::time::timeout_at(
@@ -1010,7 +1023,7 @@ impl DbProxyClient {
                         ReconnectError::Failed(error) => Err(error),
                     };
                 }
-                match self.call_attempt(body, &mut budget).await {
+                match self.call_attempt(body, &mut budget).await.and_then(parse) {
                     Ok(response) => Ok(response),
                     Err(ClientError::RequestNotSentTimeout) if budget.may_have_sent() => {
                         Err(ClientError::RequestTimeout)
@@ -1020,8 +1033,12 @@ impl DbProxyClient {
                         | ClientError::ConnectionUnusable
                         | ClientError::InvalidConfig(_)
                         | ClientError::Protocol(_)
+                        | ClientError::UnexpectedResponse(_)
                         | ClientError::Remote(RemoteError {
-                            code: wire::ErrorCode::Unauthorized | wire::ErrorCode::ProtocolMismatch,
+                            code:
+                                wire::ErrorCode::Unauthorized
+                                | wire::ErrorCode::ProtocolMismatch
+                                | wire::ErrorCode::InvalidRequest,
                             ..
                         }),
                     ) if budget.may_have_sent() => Err(first_error),
@@ -1143,35 +1160,37 @@ impl DbProxyClient {
         min_revision: Option<Revision>,
     ) -> Result<Option<SnapshotEnvelope>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadSnapshot(wire::LoadSnapshotRequest {
-                    record: Some(record.into()),
-                    allow_stale,
-                    min_revision: min_revision.map(|r| r.0),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadSnapshot(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "load returned another response type",
-            ));
-        };
-        let snapshot: Option<SnapshotEnvelope> = result
-            .snapshot
-            .map(TryInto::try_into)
-            .transpose()
-            .map_err(ClientError::from)?;
-        if snapshot
-            .as_ref()
-            .is_some_and(|snapshot| &snapshot.record != record)
-        {
-            return Err(ClientError::UnexpectedResponse(
-                "load snapshot identity mismatch",
-            ));
-        }
-        Ok(snapshot)
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadSnapshot(wire::LoadSnapshotRequest {
+                record: Some(record.into()),
+                allow_stale,
+                min_revision: min_revision.map(|r| r.0),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadSnapshot(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "load returned another response type",
+                    ));
+                };
+                let snapshot: Option<SnapshotEnvelope> = result
+                    .snapshot
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .map_err(ClientError::from)?;
+                if snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| &snapshot.record != record)
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "load snapshot identity mismatch",
+                    ));
+                }
+                Ok(snapshot)
+            },
+        )
+        .await
     }
 
     pub async fn load_multi(
@@ -1214,64 +1233,68 @@ impl DbProxyClient {
                 "batch load records contain duplicates",
             ));
         }
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadMultiSnapshot(wire::LoadMultiSnapshotRequest {
-                    records: records.iter().map(Into::into).collect(),
-                    allow_stale,
-                    min_revisions: min_revisions.iter().map(|r| r.0).collect(),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadMultiSnapshot(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "batch load returned another response type",
-            ));
-        };
-        if result.entries.len() != records.len() {
-            return Err(ClientError::UnexpectedResponse(
-                "batch load returned a mismatched result count",
-            ));
-        }
-        result
-            .entries
-            .into_iter()
-            .zip(records)
-            .map(|(entry, expected)| {
-                let snapshot = entry
-                    .snapshot
-                    .map(TryInto::try_into)
-                    .transpose()
-                    .map_err(ClientError::from)?;
-                if snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot: &SnapshotEnvelope| &snapshot.record != expected)
-                {
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadMultiSnapshot(wire::LoadMultiSnapshotRequest {
+                records: records.iter().map(Into::into).collect(),
+                allow_stale,
+                min_revisions: min_revisions.iter().map(|r| r.0).collect(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadMultiSnapshot(result)) = response.body
+                else {
                     return Err(ClientError::UnexpectedResponse(
-                        "batch load snapshot identity mismatch",
+                        "batch load returned another response type",
+                    ));
+                };
+                if result.entries.len() != records.len() {
+                    return Err(ClientError::UnexpectedResponse(
+                        "batch load returned a mismatched result count",
                     ));
                 }
-                Ok(snapshot)
-            })
-            .collect()
+                result
+                    .entries
+                    .into_iter()
+                    .zip(records)
+                    .map(|(entry, expected)| {
+                        let snapshot = entry
+                            .snapshot
+                            .map(TryInto::try_into)
+                            .transpose()
+                            .map_err(ClientError::from)?;
+                        if snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot: &SnapshotEnvelope| &snapshot.record != expected)
+                        {
+                            return Err(ClientError::UnexpectedResponse(
+                                "batch load snapshot identity mismatch",
+                            ));
+                        }
+                        Ok(snapshot)
+                    })
+                    .collect()
+            },
+        )
+        .await
     }
 
     pub async fn save(&self, request: SnapshotWrite) -> Result<SnapshotWriteOutcome, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
         let expected_revision = request.expected_revision;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::SaveSnapshot((&request).into()),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::SaveSnapshot(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "save returned another response type",
-            ));
-        };
-        snapshot_write_outcome(result, expected_revision)
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::SaveSnapshot((&request).into()),
+            |response| {
+                let Some(wire::response_envelope::Body::SaveSnapshot(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "save returned another response type",
+                    ));
+                };
+                snapshot_write_outcome(result, expected_revision)
+            },
+        )
+        .await
     }
 
     pub async fn save_multi(
@@ -1280,38 +1303,40 @@ impl DbProxyClient {
     ) -> Result<Vec<BatchSnapshotWriteOutcome>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
         validate_snapshot_write_batch(requests)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotRequest {
-                    writes: requests.iter().map(Into::into).collect(),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::SaveMultiSnapshot(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "batch save returned another response type",
-            ));
-        };
-        if result.entries.len() != requests.len() {
-            return Err(ClientError::UnexpectedResponse(
-                "batch save returned a mismatched result count",
-            ));
-        }
-        result
-            .entries
-            .into_iter()
-            .zip(requests)
-            .map(|(entry, request)| match (entry.result, entry.error) {
-                (Some(result), None) => {
-                    snapshot_write_outcome(result, request.expected_revision).map(Ok)
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotRequest {
+                writes: requests.iter().map(Into::into).collect(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::SaveMultiSnapshot(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "batch save returned another response type",
+                    ));
+                };
+                if result.entries.len() != requests.len() {
+                    return Err(ClientError::UnexpectedResponse(
+                        "batch save returned a mismatched result count",
+                    ));
                 }
-                (None, Some(error)) => Ok(Err(remote_error(Some(error)))),
-                _ => Err(ClientError::UnexpectedResponse(
-                    "batch save entry has an invalid result shape",
-                )),
-            })
-            .collect()
+                result
+                    .entries
+                    .into_iter()
+                    .zip(requests)
+                    .map(|(entry, request)| match (entry.result, entry.error) {
+                        (Some(result), None) => {
+                            snapshot_write_outcome(result, request.expected_revision).map(Ok)
+                        }
+                        (None, Some(error)) => Ok(Err(remote_error(Some(error)))),
+                        _ => Err(ClientError::UnexpectedResponse(
+                            "batch save entry has an invalid result shape",
+                        )),
+                    })
+                    .collect()
+            },
+        )
+        .await
     }
 
     /// 把允许回退的普通快照写入 Redis 持久积压；成功只表示 backlog 已接收，
@@ -1319,25 +1344,27 @@ impl DbProxyClient {
     /// backlog accepted it, not that PostgreSQL has already committed it.
     pub async fn enqueue_snapshot(&self, request: SnapshotWrite) -> Result<(), ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::EnqueueSnapshot(wire::EnqueueSnapshotRequest {
-                    write: Some((&request).into()),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::EnqueueSnapshot(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "enqueue returned another response type",
-            ));
-        };
-        if !result.accepted {
-            return Err(ClientError::UnexpectedResponse(
-                "enqueue returned accepted=false without an error",
-            ));
-        }
-        Ok(())
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::EnqueueSnapshot(wire::EnqueueSnapshotRequest {
+                write: Some((&request).into()),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::EnqueueSnapshot(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "enqueue returned another response type",
+                    ));
+                };
+                if !result.accepted {
+                    return Err(ClientError::UnexpectedResponse(
+                        "enqueue returned accepted=false without an error",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     pub async fn enqueue_multi_snapshot(
@@ -1346,38 +1373,38 @@ impl DbProxyClient {
     ) -> Result<Vec<BatchSnapshotEnqueueOutcome>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
         validate_snapshot_write_batch(requests)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::EnqueueMultiSnapshot(
-                    wire::EnqueueMultiSnapshotRequest {
-                        writes: requests.iter().map(Into::into).collect(),
-                    },
-                ),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::EnqueueMultiSnapshot(result)) = response.body
-        else {
-            return Err(ClientError::UnexpectedResponse(
-                "batch enqueue returned another response type",
-            ));
-        };
-        if result.entries.len() != requests.len() {
-            return Err(ClientError::UnexpectedResponse(
-                "batch enqueue returned a mismatched result count",
-            ));
-        }
-        result
-            .entries
-            .into_iter()
-            .map(|entry| match (entry.accepted, entry.error) {
-                (true, None) => Ok(Ok(())),
-                (false, Some(error)) => Ok(Err(remote_error(Some(error)))),
-                _ => Err(ClientError::UnexpectedResponse(
-                    "batch enqueue entry has an invalid result shape",
-                )),
-            })
-            .collect()
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::EnqueueMultiSnapshot(wire::EnqueueMultiSnapshotRequest {
+                writes: requests.iter().map(Into::into).collect(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::EnqueueMultiSnapshot(result)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "batch enqueue returned another response type",
+                    ));
+                };
+                if result.entries.len() != requests.len() {
+                    return Err(ClientError::UnexpectedResponse(
+                        "batch enqueue returned a mismatched result count",
+                    ));
+                }
+                result
+                    .entries
+                    .into_iter()
+                    .map(|entry| match (entry.accepted, entry.error) {
+                        (true, None) => Ok(Ok(())),
+                        (false, Some(error)) => Ok(Err(remote_error(Some(error)))),
+                        _ => Err(ClientError::UnexpectedResponse(
+                            "batch enqueue entry has an invalid result shape",
+                        )),
+                    })
+                    .collect()
+            },
+        )
+        .await
     }
 
     pub async fn apply_transaction(
@@ -1390,35 +1417,41 @@ impl DbProxyClient {
             .0
             .checked_add(1)
             .ok_or(ClientError::InvalidConfig("expected revision overflow"))?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::ApplyTransaction((&request).into()),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::ApplyTransaction(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "transaction returned another response type",
-            ));
-        };
-        if result.new_revision != expected_new_revision {
-            return Err(ClientError::UnexpectedResponse(
-                "transaction returned an unexpected revision",
-            ));
-        }
-        match wire::WriteDisposition::try_from(result.disposition).ok() {
-            Some(wire::WriteDisposition::Applied) => Ok(TransactionalWriteOutcome::Applied {
-                new_revision: Revision(result.new_revision),
-                result: result.result,
-            }),
-            Some(wire::WriteDisposition::Duplicate) => Ok(TransactionalWriteOutcome::Duplicate {
-                new_revision: Revision(result.new_revision),
-                result: result.result,
-            }),
-            _ => Err(ClientError::UnexpectedResponse(
-                "transaction returned an invalid disposition",
-            )),
-        }
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::ApplyTransaction((&request).into()),
+            |response| {
+                let Some(wire::response_envelope::Body::ApplyTransaction(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "transaction returned another response type",
+                    ));
+                };
+                if result.new_revision != expected_new_revision {
+                    return Err(ClientError::UnexpectedResponse(
+                        "transaction returned an unexpected revision",
+                    ));
+                }
+                match wire::WriteDisposition::try_from(result.disposition).ok() {
+                    Some(wire::WriteDisposition::Applied) => {
+                        Ok(TransactionalWriteOutcome::Applied {
+                            new_revision: Revision(result.new_revision),
+                            result: result.result,
+                        })
+                    }
+                    Some(wire::WriteDisposition::Duplicate) => {
+                        Ok(TransactionalWriteOutcome::Duplicate {
+                            new_revision: Revision(result.new_revision),
+                            result: result.result,
+                        })
+                    }
+                    _ => Err(ClientError::UnexpectedResponse(
+                        "transaction returned an invalid disposition",
+                    )),
+                }
+            },
+        )
+        .await
     }
 
     /// 查询一次已经提交的事务结果；只用于恢复“提交成功但调用方未收到响应”的窄窗口。
@@ -1430,43 +1463,45 @@ impl DbProxyClient {
         record: &RecordKey,
     ) -> Result<Option<TransactionReceipt>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadTransaction(wire::LoadTransactionRequest {
-                    operation_id: operation_id.to_string(),
-                    record: Some(record.into()),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadTransaction(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "transaction lookup returned another response type",
-            ));
-        };
-        let Some(receipt) = result.receipt else {
-            return Ok(None);
-        };
-        let receipt_record: RecordKey = receipt
-            .record
-            .ok_or(ClientError::UnexpectedResponse(
-                "transaction receipt is missing its record",
-            ))?
-            .try_into()?;
-        if receipt.operation_id != operation_id
-            || &receipt_record != record
-            || receipt.new_revision == 0
-        {
-            return Err(ClientError::UnexpectedResponse(
-                "transaction receipt identity mismatch",
-            ));
-        }
-        Ok(Some(TransactionReceipt {
-            operation_id: receipt.operation_id,
-            record: receipt_record,
-            new_revision: Revision(receipt.new_revision),
-            result: receipt.result,
-        }))
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadTransaction(wire::LoadTransactionRequest {
+                operation_id: operation_id.to_string(),
+                record: Some(record.into()),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadTransaction(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "transaction lookup returned another response type",
+                    ));
+                };
+                let Some(receipt) = result.receipt else {
+                    return Ok(None);
+                };
+                let receipt_record: RecordKey = receipt
+                    .record
+                    .ok_or(ClientError::UnexpectedResponse(
+                        "transaction receipt is missing its record",
+                    ))?
+                    .try_into()?;
+                if receipt.operation_id != operation_id
+                    || &receipt_record != record
+                    || receipt.new_revision == 0
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "transaction receipt identity mismatch",
+                    ));
+                }
+                Ok(Some(TransactionReceipt {
+                    operation_id: receipt.operation_id,
+                    record: receipt_record,
+                    new_revision: Revision(receipt.new_revision),
+                    result: receipt.result,
+                }))
+            },
+        )
+        .await
     }
 
     pub async fn apply_multi_transaction(
@@ -1535,65 +1570,70 @@ impl DbProxyClient {
                 },
             )
         };
-        let response = self.call(budget, body).await?;
-        let result = match response.body {
-            Some(wire::response_envelope::Body::ApplyMultiTransaction(r)) if !is_commit => r,
-            Some(wire::response_envelope::Body::CommitRecords(r)) if is_commit => r,
-            _ => {
+        self.call_parsed(budget, body, |response| {
+            let result = match response.body {
+                Some(wire::response_envelope::Body::ApplyMultiTransaction(r)) if !is_commit => r,
+                Some(wire::response_envelope::Body::CommitRecords(r)) if is_commit => r,
+                _ => {
+                    return Err(ClientError::UnexpectedResponse(
+                        "record commit returned another response type",
+                    ));
+                }
+            };
+            let records = result
+                .records
+                .into_iter()
+                .map(|receipt| {
+                    let record = receipt
+                        .record
+                        .ok_or(ClientError::UnexpectedResponse(
+                            "multi-transaction receipt is missing its record",
+                        ))?
+                        .try_into()?;
+                    Ok(TransactionRecordReceipt {
+                        record,
+                        new_revision: Revision(receipt.new_revision),
+                    })
+                })
+                .collect::<Result<Vec<_>, ClientError>>()?;
+            if records.len() != expected_revisions.len()
+                || records
+                    .iter()
+                    .map(|r| &r.record)
+                    .collect::<HashSet<_>>()
+                    .len()
+                    != records.len()
+                || records
+                    .iter()
+                    .any(|r| expected_revisions.get(&r.record) != Some(&r.new_revision))
+            {
                 return Err(ClientError::UnexpectedResponse(
-                    "record commit returned another response type",
+                    "multi-transaction receipt does not match requested records",
                 ));
             }
-        };
-        let records = result
-            .records
-            .into_iter()
-            .map(|receipt| {
-                let record = receipt
-                    .record
-                    .ok_or(ClientError::UnexpectedResponse(
-                        "multi-transaction receipt is missing its record",
-                    ))?
-                    .try_into()?;
-                Ok(TransactionRecordReceipt {
-                    record,
-                    new_revision: Revision(receipt.new_revision),
-                })
-            })
-            .collect::<Result<Vec<_>, ClientError>>()?;
-        if records.len() != expected_revisions.len()
-            || records
-                .iter()
-                .map(|r| &r.record)
-                .collect::<HashSet<_>>()
-                .len()
-                != records.len()
-            || records
-                .iter()
-                .any(|r| expected_revisions.get(&r.record) != Some(&r.new_revision))
-        {
-            return Err(ClientError::UnexpectedResponse(
-                "multi-transaction receipt does not match requested records",
-            ));
-        }
-        let disposition = wire::WriteDisposition::try_from(result.disposition).map_err(|_| {
-            ClientError::UnexpectedResponse("multi-transaction disposition is invalid")
-        })?;
-        match disposition {
-            wire::WriteDisposition::Applied => Ok(MultiRecordTransactionalWriteOutcome::Applied {
-                records,
-                result: result.result,
-            }),
-            wire::WriteDisposition::Duplicate => {
-                Ok(MultiRecordTransactionalWriteOutcome::Duplicate {
-                    records,
-                    result: result.result,
-                })
+            let disposition =
+                wire::WriteDisposition::try_from(result.disposition).map_err(|_| {
+                    ClientError::UnexpectedResponse("multi-transaction disposition is invalid")
+                })?;
+            match disposition {
+                wire::WriteDisposition::Applied => {
+                    Ok(MultiRecordTransactionalWriteOutcome::Applied {
+                        records,
+                        result: result.result,
+                    })
+                }
+                wire::WriteDisposition::Duplicate => {
+                    Ok(MultiRecordTransactionalWriteOutcome::Duplicate {
+                        records,
+                        result: result.result,
+                    })
+                }
+                _ => Err(ClientError::UnexpectedResponse(
+                    "multi-transaction returned an invalid disposition",
+                )),
             }
-            _ => Err(ClientError::UnexpectedResponse(
-                "multi-transaction returned an invalid disposition",
-            )),
-        }
+        })
+        .await
     }
 
     pub async fn load_multi_transaction(
@@ -1610,98 +1650,99 @@ impl DbProxyClient {
                 "multi-transaction lookup arguments are invalid",
             ));
         }
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadMultiTransaction(
-                    wire::LoadMultiTransactionRequest {
-                        operation_id: operation_id.to_string(),
-                        records: records.iter().map(Into::into).collect(),
-                    },
-                ),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadMultiTransaction(result)) = response.body
-        else {
-            return Err(ClientError::UnexpectedResponse(
-                "multi-transaction lookup returned another response type",
-            ));
-        };
-        let Some(receipt) = result.receipt else {
-            return Ok(None);
-        };
-        if receipt.operation_id != operation_id {
-            return Err(ClientError::UnexpectedResponse(
-                "multi-transaction receipt identity mismatch",
-            ));
-        }
-        let receipts = receipt
-            .records
-            .into_iter()
-            .map(|item| {
-                Ok(TransactionRecordReceipt {
-                    record: item
-                        .record
-                        .ok_or(ClientError::UnexpectedResponse(
-                            "multi-transaction lookup record is missing",
-                        ))?
-                        .try_into()?,
-                    new_revision: Revision(item.new_revision),
-                })
-            })
-            .collect::<Result<Vec<_>, ClientError>>()?;
-        let expected_set: HashSet<&RecordKey> = records.iter().collect();
-        if receipts.len() != expected_set.len()
-            || receipts
-                .iter()
-                .map(|r| &r.record)
-                .collect::<HashSet<_>>()
-                .len()
-                != receipts.len()
-            || receipts
-                .iter()
-                .any(|r| !expected_set.contains(&r.record) || r.new_revision == Revision::ZERO)
-        {
-            return Err(ClientError::UnexpectedResponse(
-                "multi-transaction lookup receipt does not match requested records",
-            ));
-        }
-        Ok(Some(MultiRecordTransactionReceipt {
-            operation_id: receipt.operation_id,
-            records: receipts,
-            result: receipt.result,
-        }))
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadMultiTransaction(wire::LoadMultiTransactionRequest {
+                operation_id: operation_id.to_string(),
+                records: records.iter().map(Into::into).collect(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadMultiTransaction(result)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "multi-transaction lookup returned another response type",
+                    ));
+                };
+                let Some(receipt) = result.receipt else {
+                    return Ok(None);
+                };
+                if receipt.operation_id != operation_id {
+                    return Err(ClientError::UnexpectedResponse(
+                        "multi-transaction receipt identity mismatch",
+                    ));
+                }
+                let receipts = receipt
+                    .records
+                    .into_iter()
+                    .map(|item| {
+                        Ok(TransactionRecordReceipt {
+                            record: item
+                                .record
+                                .ok_or(ClientError::UnexpectedResponse(
+                                    "multi-transaction lookup record is missing",
+                                ))?
+                                .try_into()?,
+                            new_revision: Revision(item.new_revision),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, ClientError>>()?;
+                let expected_set: HashSet<&RecordKey> = records.iter().collect();
+                if receipts.len() != expected_set.len()
+                    || receipts
+                        .iter()
+                        .map(|r| &r.record)
+                        .collect::<HashSet<_>>()
+                        .len()
+                        != receipts.len()
+                    || receipts.iter().any(|r| {
+                        !expected_set.contains(&r.record) || r.new_revision == Revision::ZERO
+                    })
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "multi-transaction lookup receipt does not match requested records",
+                    ));
+                }
+                Ok(Some(MultiRecordTransactionReceipt {
+                    operation_id: receipt.operation_id,
+                    records: receipts,
+                    result: receipt.result,
+                }))
+            },
+        )
+        .await
     }
 
     pub async fn load_trade(&self, trade_id: &str) -> Result<Option<TradeEnvelope>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadTrade(wire::LoadTradeRequest {
-                    trade_id: trade_id.to_string(),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadTrade(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "trade lookup returned another response type",
-            ));
-        };
-        let trade: Option<TradeEnvelope> = result
-            .trade
-            .map(TryInto::try_into)
-            .transpose()
-            .map_err(ClientError::from)?;
-        if trade
-            .as_ref()
-            .is_some_and(|trade| trade.trade_id != trade_id)
-        {
-            return Err(ClientError::UnexpectedResponse(
-                "trade lookup identity mismatch",
-            ));
-        }
-        Ok(trade)
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadTrade(wire::LoadTradeRequest {
+                trade_id: trade_id.to_string(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadTrade(result)) = response.body else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade lookup returned another response type",
+                    ));
+                };
+                let trade: Option<TradeEnvelope> = result
+                    .trade
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .map_err(ClientError::from)?;
+                if trade
+                    .as_ref()
+                    .is_some_and(|trade| trade.trade_id != trade_id)
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade lookup identity mismatch",
+                    ));
+                }
+                Ok(trade)
+            },
+        )
+        .await
     }
 
     pub async fn apply_trade_transaction(
@@ -1711,41 +1752,45 @@ impl DbProxyClient {
         let budget = RequestBudget::new(self.config.request_timeout)?;
         let operation_id = request.operation_id.clone();
         let trade_id = request.transition.trade_id.clone();
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::ApplyTradeTransaction((&request).into()),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::ApplyTradeTransaction(result)) = response.body
-        else {
-            return Err(ClientError::UnexpectedResponse(
-                "trade transaction returned another response type",
-            ));
-        };
-        let receipt: TradeReceipt = result
-            .receipt
-            .ok_or(ClientError::UnexpectedResponse(
-                "trade transaction response is missing its receipt",
-            ))?
-            .try_into()?;
-        if receipt.operation_id != operation_id
-            || receipt.trade_id != trade_id
-            || !trade_receipt_matches_request(&receipt, &request)
-        {
-            return Err(ClientError::UnexpectedResponse(
-                "trade transaction receipt does not match the request",
-            ));
-        }
-        match wire::WriteDisposition::try_from(result.disposition).ok() {
-            Some(wire::WriteDisposition::Applied) => Ok(TradeTransactionOutcome::Applied(receipt)),
-            Some(wire::WriteDisposition::Duplicate) => {
-                Ok(TradeTransactionOutcome::Duplicate(receipt))
-            }
-            _ => Err(ClientError::UnexpectedResponse(
-                "trade transaction returned an invalid disposition",
-            )),
-        }
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::ApplyTradeTransaction((&request).into()),
+            |response| {
+                let Some(wire::response_envelope::Body::ApplyTradeTransaction(result)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade transaction returned another response type",
+                    ));
+                };
+                let receipt: TradeReceipt = result
+                    .receipt
+                    .ok_or(ClientError::UnexpectedResponse(
+                        "trade transaction response is missing its receipt",
+                    ))?
+                    .try_into()?;
+                if receipt.operation_id != operation_id
+                    || receipt.trade_id != trade_id
+                    || !trade_receipt_matches_request(&receipt, &request)
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade transaction receipt does not match the request",
+                    ));
+                }
+                match wire::WriteDisposition::try_from(result.disposition).ok() {
+                    Some(wire::WriteDisposition::Applied) => {
+                        Ok(TradeTransactionOutcome::Applied(receipt))
+                    }
+                    Some(wire::WriteDisposition::Duplicate) => {
+                        Ok(TradeTransactionOutcome::Duplicate(receipt))
+                    }
+                    _ => Err(ClientError::UnexpectedResponse(
+                        "trade transaction returned an invalid disposition",
+                    )),
+                }
+            },
+        )
+        .await
     }
 
     pub async fn load_trade_transaction(
@@ -1754,36 +1799,36 @@ impl DbProxyClient {
         trade_id: &str,
     ) -> Result<Option<TradeReceipt>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadTradeTransaction(
-                    wire::LoadTradeTransactionRequest {
-                        operation_id: operation_id.to_string(),
-                        trade_id: trade_id.to_string(),
-                    },
-                ),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadTradeTransaction(result)) = response.body
-        else {
-            return Err(ClientError::UnexpectedResponse(
-                "trade transaction lookup returned another response type",
-            ));
-        };
-        let receipt = result
-            .receipt
-            .map(TryInto::try_into)
-            .transpose()
-            .map_err(ClientError::from)?;
-        if receipt.as_ref().is_some_and(|receipt: &TradeReceipt| {
-            receipt.operation_id != operation_id || receipt.trade_id != trade_id
-        }) {
-            return Err(ClientError::UnexpectedResponse(
-                "trade transaction lookup identity mismatch",
-            ));
-        }
-        Ok(receipt)
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadTradeTransaction(wire::LoadTradeTransactionRequest {
+                operation_id: operation_id.to_string(),
+                trade_id: trade_id.to_string(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadTradeTransaction(result)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade transaction lookup returned another response type",
+                    ));
+                };
+                let receipt = result
+                    .receipt
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .map_err(ClientError::from)?;
+                if receipt.as_ref().is_some_and(|receipt: &TradeReceipt| {
+                    receipt.operation_id != operation_id || receipt.trade_id != trade_id
+                }) {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade transaction lookup identity mismatch",
+                    ));
+                }
+                Ok(receipt)
+            },
+        )
+        .await
     }
 }
 

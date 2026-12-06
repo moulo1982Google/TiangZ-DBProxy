@@ -2266,3 +2266,206 @@ async fn negative_cache_refuses_evicted_value_when_revision_key_survives() {
     );
     assert_eq!(rev_val.as_deref(), Some("00000000000000000004"));
 }
+
+#[tokio::test]
+#[ignore = "需要本机 PostgreSQL 和 Redis；使用 --ignored 显式运行"]
+async fn idempotency_backfill_sql_handles_empty_table_byte_budget_pages_and_oversized_single_row() {
+    let postgres_url =
+        std::env::var("DBPROXY_POSTGRES_URL").expect("DBPROXY_POSTGRES_URL must be set");
+    let redis_url = std::env::var("DBPROXY_REDIS_URL").expect("DBPROXY_REDIS_URL must be set");
+    let suffix = test_suffix();
+    let schema_name = format!("idempotency_backfill_{}", suffix.replace('-', "_"));
+
+    let (admin_sql, admin_conn) = tokio_postgres::connect(&postgres_url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = admin_conn.await;
+    });
+    admin_sql
+        .execute(&format!("CREATE SCHEMA {schema_name}"), &[])
+        .await
+        .unwrap();
+
+    let isolated_pg_url =
+        if postgres_url.starts_with("postgres://") || postgres_url.starts_with("postgresql://") {
+            let sep = if postgres_url.contains('?') { '&' } else { '?' };
+            format!("{postgres_url}{sep}options=-c%20search_path%3D{schema_name}")
+        } else {
+            format!("{postgres_url} options='-c search_path={schema_name}'")
+        };
+
+    let test_result = async {
+        let mut store = PostgresSnapshotStore::connect(&isolated_pg_url)
+            .await
+            .unwrap();
+        let backlog = RedisSnapshotBacklog::connect(&redis_url).await.unwrap();
+        let max_page_bytes = 2_048_i64;
+        let retention = Duration::from_secs(3_600);
+
+        // 1. Empty dbproxy_idempotency table startup (0 rows): verifies PostgreSQL PREPARE parameter types ($1..$5).
+        let empty_page = store
+            .load_recent_queued_idempotency_page_with_budget(retention, None, 256, max_page_bytes)
+            .await
+            .unwrap();
+        assert!(empty_page.records.is_empty());
+        assert_eq!(empty_page.scanned_rows, 0);
+        assert!(!empty_page.has_more);
+        assert!(empty_page.next_cursor.is_none());
+        assert_eq!(
+            backlog
+                .backfill_committed_idempotency_from_postgres(&store)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // 2. Multi-page pagination forced by byte budget (each 700-byte payload costs 700 + 256 = 956 bytes;
+        //    2 rows = 1,912 <= 2,048, 3rd row = 2,868 > 2,048 -> [2, 2, 1] across 3 pages).
+        let mut expected_ids = HashSet::new();
+        for idx in 0..5 {
+            let write = SnapshotWrite {
+                request_id: format!("req-budget-page-{idx}-{suffix}"),
+                record: RecordKey::new(format!("budget-page-{suffix}"), idx.to_string()).unwrap(),
+                schema: "player.snapshot".to_string(),
+                schema_version: 1,
+                payload: vec![b'p' + (idx as u8); 700],
+                expected_revision: None,
+                updated_at_unix_ms: 100 + idx as u64,
+            };
+            expected_ids.insert(write.request_id.clone());
+            store
+                .save_queued_batch(std::slice::from_ref(&write), &[0])
+                .await
+                .unwrap()[0]
+                .as_ref()
+                .unwrap();
+        }
+
+        let mut cursor = None;
+        let mut page_sizes = Vec::new();
+        let mut collected_ids = Vec::new();
+        loop {
+            let page = store
+                .load_recent_queued_idempotency_page_with_budget(
+                    retention,
+                    cursor.as_ref(),
+                    256,
+                    max_page_bytes,
+                )
+                .await
+                .unwrap();
+            assert!(page.scanned_rows > 0);
+            page_sizes.push(page.scanned_rows);
+            for rec in &page.records {
+                collected_ids.push(rec.request_id.clone());
+            }
+            cursor = page.next_cursor;
+            if !page.has_more {
+                break;
+            }
+            assert!(
+                cursor.is_some(),
+                "non-final page must provide a keyset cursor"
+            );
+        }
+        assert_eq!(page_sizes, vec![2, 2, 1]);
+        assert_eq!(collected_ids.len(), 5);
+        assert_eq!(
+            collected_ids.into_iter().collect::<HashSet<_>>(),
+            expected_ids
+        );
+
+        // 3. Single row whose payload exceeds max_page_bytes (4,096 + 256 > 2,048) -> rn = 1 forward-progress path.
+        let oversized_record = RecordKey::new(format!("budget-oversized-{suffix}"), "1").unwrap();
+        let oversized_write = SnapshotWrite {
+            request_id: format!("req-budget-oversized-{suffix}"),
+            record: oversized_record.clone(),
+            schema: "player.snapshot".to_string(),
+            schema_version: 1,
+            payload: vec![b'X'; 4_096],
+            expected_revision: None,
+            updated_at_unix_ms: 500,
+        };
+        store
+            .save_queued_batch(std::slice::from_ref(&oversized_write), &[0])
+            .await
+            .unwrap()[0]
+            .as_ref()
+            .unwrap();
+
+        let first_page = store
+            .load_recent_queued_idempotency_page_with_budget(retention, None, 256, max_page_bytes)
+            .await
+            .unwrap();
+        assert_eq!(
+            first_page.scanned_rows, 1,
+            "oversized newest row must still make forward progress via rn = 1"
+        );
+        assert_eq!(first_page.records[0].request_id, oversized_write.request_id);
+        assert!(
+            first_page.has_more,
+            "remaining rows behind oversized rn = 1 row must set has_more = true"
+        );
+
+        let mut total_after_oversized = first_page.scanned_rows;
+        let mut cursor = first_page.next_cursor;
+        while let Some(cur) = cursor.as_ref() {
+            let page = store
+                .load_recent_queued_idempotency_page_with_budget(
+                    retention,
+                    Some(cur),
+                    256,
+                    max_page_bytes,
+                )
+                .await
+                .unwrap();
+            total_after_oversized += page.scanned_rows;
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        assert_eq!(total_after_oversized, 6);
+
+        let seeded = backlog
+            .backfill_committed_idempotency_from_postgres(&store)
+            .await
+            .unwrap();
+        assert_eq!(seeded, 6);
+
+        let newer_b = SnapshotWrite {
+            request_id: format!("req-budget-newer-b-{suffix}"),
+            record: oversized_record.clone(),
+            schema: "player.snapshot".to_string(),
+            schema_version: 1,
+            payload: b"newer-after-oversized".to_vec(),
+            expected_revision: None,
+            updated_at_unix_ms: 600,
+        };
+        backlog.enqueue(newer_b).await.unwrap();
+        backlog.enqueue(oversized_write).await.unwrap();
+
+        let mut target_lease = None;
+        for lease in backlog.claim_multi(30_000, 1_024).await.unwrap() {
+            if lease.request.record == oversized_record {
+                target_lease = Some(lease);
+            } else {
+                backlog
+                    .release_multi(std::slice::from_ref(&lease))
+                    .await
+                    .unwrap();
+            }
+        }
+        let lease =
+            target_lease.expect("newer B must remain claimable after backfilled oversized retry");
+        assert_eq!(lease.request.payload, b"newer-after-oversized");
+        backlog.ack(&lease).await.unwrap();
+    }
+    .await;
+
+    let _ = admin_sql
+        .execute(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"), &[])
+        .await;
+    let () = test_result;
+}
