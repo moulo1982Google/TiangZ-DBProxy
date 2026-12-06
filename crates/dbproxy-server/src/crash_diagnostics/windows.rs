@@ -32,6 +32,14 @@ const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
 /// 异常线程最多等待转储线程多久；超时后照常交回系统处理。
 /// How long the faulting thread waits for the dump thread before handing over to the system anyway.
 const DUMP_WAIT: Duration = Duration::from_secs(120);
+/// `DUMP_WAIT` 到期后若转储线程正在 `COPYING` 阶段，最多再等该时长。
+/// `COPYING` 阶段只把两个定长 POD 结构体写入预分配缓冲区（零堆分配），正常调度下微秒级完成；
+/// 设置上限确保即使转储线程被操作系统灾难性冻结，异常线程也不会永久自旋。
+/// Maximum extra wait if the dump thread is mid-`COPYING` after `DUMP_WAIT` expires.
+/// `COPYING` performs zero heap allocations (only two fixed-size POD copies into pre-allocated
+/// storage), finishing in microseconds normally; bounding this wait guarantees the faulting thread
+/// cannot spin forever even under catastrophic OS thread freeze.
+const COPYING_GRACE_WAIT: Duration = Duration::from_millis(500);
 /// 等待其他线程释放 `dbghelp` 串行锁的最长时长；若持锁者正是异常线程本身则立刻放弃转储。
 /// Maximum wait for another thread to finish a `dbghelp` call; skipped immediately if the faulting thread holds it.
 const DBGHELP_WAIT: Duration = Duration::from_secs(5);
@@ -120,9 +128,46 @@ fn try_lock_dbghelp_for_faulting_thread(
     }
 }
 
+/// 安装过滤器前预分配好的异常副本缓冲区；`COPYING` 阶段直接就地写入，避免崩溃路径触发堆分配。
+/// Pre-allocated exception buffer created in `install()` so the `COPYING` phase performs zero heap allocations.
+struct PreallocatedExceptionStorage {
+    record: Box<std::mem::MaybeUninit<EXCEPTION_RECORD>>,
+    context: Box<std::mem::MaybeUninit<CONTEXT>>,
+}
+
+// SAFETY: `PreallocatedExceptionStorage` exclusively owns uninitialized POD buffers allocated in
+// `install()` before any crash; moving it once into the dedicated `crash-dump` thread transfers
+// sole ownership with no shared aliasing.
+unsafe impl Send for PreallocatedExceptionStorage {}
+
+impl PreallocatedExceptionStorage {
+    fn new() -> Self {
+        Self {
+            record: Box::new(std::mem::MaybeUninit::uninit()),
+            context: Box::new(std::mem::MaybeUninit::uninit()),
+        }
+    }
+}
+
 struct OwnedExceptionData {
-    record: Option<Box<EXCEPTION_RECORD>>,
-    context: Option<Box<CONTEXT>>,
+    record: Box<std::mem::MaybeUninit<EXCEPTION_RECORD>>,
+    has_record: bool,
+    context: Box<std::mem::MaybeUninit<CONTEXT>>,
+    has_context: bool,
+}
+
+impl OwnedExceptionData {
+    fn record(&self) -> Option<&EXCEPTION_RECORD> {
+        // SAFETY: `has_record` is set only after `self.record.write(...)` initialized the value.
+        self.has_record
+            .then(|| unsafe { self.record.assume_init_ref() })
+    }
+
+    fn context(&self) -> Option<&CONTEXT> {
+        // SAFETY: `has_context` is set only after `self.context.write(...)` initialized the value.
+        self.has_context
+            .then(|| unsafe { self.context.assume_init_ref() })
+    }
 }
 
 /// 一次未处理异常的自有副本摘要；拷贝完成后不再依赖异常线程栈，即使 120 秒等待超时也不会悬空。
@@ -139,7 +184,11 @@ impl NativeException {
     /// # Safety
     /// `pointers` 为空或指向异常线程仍在 `COPYING` 阶段冻结等待的有效 `EXCEPTION_POINTERS`。
     /// `pointers` is null or points to valid `EXCEPTION_POINTERS` while the faulting thread stays blocked in `COPYING`.
-    unsafe fn from_pointers(pointers: *mut EXCEPTION_POINTERS, thread_id: u32) -> Self {
+    unsafe fn from_pointers_into(
+        pointers: *mut EXCEPTION_POINTERS,
+        thread_id: u32,
+        mut storage: PreallocatedExceptionStorage,
+    ) -> Self {
         // SAFETY: 见函数说明。 / See the function contract.
         let Some(pointers_ref) = (unsafe { pointers.as_ref() }) else {
             return Self {
@@ -150,18 +199,36 @@ impl NativeException {
                 owned: None,
             };
         };
-        // SAFETY: 异常线程尚未离开过滤器，深拷贝后切断链式 ExceptionRecord 指针以防悬空。
-        // Faulting thread is still blocked in filter; deep-copy and clear chained ExceptionRecord pointer so nothing dangles.
-        let record = unsafe { pointers_ref.ExceptionRecord.as_ref() }.map(|record| {
-            let mut copied = Box::new(*record);
-            copied.ExceptionRecord = std::ptr::null_mut();
-            copied
-        });
-        // SAFETY: 同上；深拷贝 CONTEXT 到堆上，对齐由 Box 按 align_of::<CONTEXT>() 保证。
-        // Same contract; deep-copy CONTEXT onto the heap with proper alignment via Box.
-        let context = unsafe { pointers_ref.ContextRecord.as_ref() }.map(|ctx| Box::new(*ctx));
+        // SAFETY: 异常线程尚未离开过滤器，就地拷贝到预分配缓冲区（零堆分配）并切断链式 ExceptionRecord 指针以防悬空。
+        // Faulting thread is still blocked in filter; copy into pre-allocated storage with zero heap allocations
+        // and clear chained ExceptionRecord pointer so nothing dangles.
+        let has_record = match unsafe { pointers_ref.ExceptionRecord.as_ref() } {
+            Some(record) => {
+                let mut copied = *record;
+                copied.ExceptionRecord = std::ptr::null_mut();
+                storage.record.write(copied);
+                true
+            }
+            None => false,
+        };
+        // SAFETY: 同上；就地深拷贝 CONTEXT 到预分配缓冲区，对齐由 Box<MaybeUninit<CONTEXT>> 保证且零堆分配。
+        // Same contract; copy CONTEXT in-place into pre-allocated storage with proper alignment and zero allocation.
+        let has_context = match unsafe { pointers_ref.ContextRecord.as_ref() } {
+            Some(ctx) => {
+                storage.context.write(*ctx);
+                true
+            }
+            None => false,
+        };
 
-        let (code, address, access) = match record.as_deref() {
+        let owned = OwnedExceptionData {
+            record: storage.record,
+            has_record,
+            context: storage.context,
+            has_context,
+        };
+
+        let (code, address, access) = match owned.record() {
             Some(record) => {
                 let code = record.ExceptionCode as u32;
                 let access = (code == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2)
@@ -180,7 +247,7 @@ impl NativeException {
             code,
             address,
             access,
-            owned: Some(OwnedExceptionData { record, context }),
+            owned: Some(owned),
         }
     }
 
@@ -188,14 +255,8 @@ impl NativeException {
     /// Write this process to `file` with `MiniDumpWriteDump` under the process-wide `dbghelp` lock.
     pub fn write_minidump(&self, file: &fs::File) -> io::Result<()> {
         let _dbghelp = try_lock_dbghelp_for_faulting_thread(self.thread_id, DBGHELP_WAIT)?;
-        let mut record_copy = self
-            .owned
-            .as_ref()
-            .and_then(|data| data.record.as_deref().copied());
-        let mut context_copy = self
-            .owned
-            .as_ref()
-            .and_then(|data| data.context.as_deref().copied());
+        let mut record_copy = self.owned.as_ref().and_then(|data| data.record().copied());
+        let mut context_copy = self.owned.as_ref().and_then(|data| data.context().copied());
         let mut exception_pointers = EXCEPTION_POINTERS {
             ExceptionRecord: record_copy.as_mut().map_or(std::ptr::null_mut(), |record| {
                 record as *mut EXCEPTION_RECORD
@@ -240,6 +301,9 @@ impl NativeException {
 /// 预先创建转储线程并安装过滤器；只处理第一次未处理异常。
 /// Spawn the dump thread and install the filter; only the first unhandled exception is handled.
 pub fn install(handler: impl FnOnce(&NativeException) + Send + 'static) -> io::Result<()> {
+    // 崩溃发生前预分配异常副本存储，确保 `COPYING` 阶段零堆分配，不受进程堆锁损坏/死锁影响。
+    // Pre-allocate exception copy storage before any crash so `COPYING` performs zero heap allocations.
+    let storage = PreallocatedExceptionStorage::new();
     let worker = thread::Builder::new()
         .name("crash-dump".into())
         .spawn(move || {
@@ -260,10 +324,15 @@ pub fn install(handler: impl FnOnce(&NativeException) + Send + 'static) -> io::R
                 thread::park();
             }
             let pointers = REQUEST.swap(std::ptr::null_mut(), Ordering::AcqRel);
-            // SAFETY: 当前处于 `COPYING` 阶段，异常线程在 `PHASE != COPYING` 前不会离开过滤器。
-            // During `COPYING`, the faulting thread will not leave the filter until `PHASE` advances to `COPIED`.
+            // SAFETY: 当前处于 `COPYING` 阶段，异常线程在 `PHASE != COPYING`（或最坏情况下的有界宽限超时）前不会离开过滤器。
+            // During `COPYING`, the faulting thread stays in the filter until `PHASE` advances to `COPIED`
+            // (with a 500ms worst-case grace bound against catastrophic OS thread freeze).
             let exception = unsafe {
-                NativeException::from_pointers(pointers, THREAD_ID.load(Ordering::Acquire))
+                NativeException::from_pointers_into(
+                    pointers,
+                    THREAD_ID.load(Ordering::Acquire),
+                    storage,
+                )
             };
             PHASE.store(COPIED, Ordering::Release);
             handler(&exception);
@@ -300,7 +369,8 @@ unsafe extern "system" fn filter(pointers: *const EXCEPTION_POINTERS) -> i32 {
                 .compare_exchange(REQUESTED, TIMED_OUT, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
-                while PHASE.load(Ordering::Acquire) == COPYING {
+                let copy_deadline = Instant::now() + COPYING_GRACE_WAIT;
+                while PHASE.load(Ordering::Acquire) == COPYING && Instant::now() < copy_deadline {
                     thread::yield_now();
                 }
             }
@@ -340,8 +410,11 @@ mod tests {
             ContextRecord: &raw mut context,
         };
 
-        // SAFETY: pointers and its targets are valid for the duration of from_pointers.
-        let copied = unsafe { NativeException::from_pointers(&raw mut pointers, 42) };
+        // SAFETY: pointers and its targets are valid for the duration of from_pointers_into.
+        let storage = PreallocatedExceptionStorage::new();
+        let expected_record_ptr = storage.record.as_ptr() as usize;
+        let expected_context_ptr = storage.context.as_ptr() as usize;
+        let copied = unsafe { NativeException::from_pointers_into(&raw mut pointers, 42, storage) };
         // Clobber source stack structs to prove NativeException owns independent copies.
         record.ExceptionCode = 0;
         record.ExceptionInformation[1] = 0;
@@ -353,7 +426,11 @@ mod tests {
         assert_eq!(copied.address, 0x1234_5678);
         assert_eq!(copied.access, Some(("write", 0xdead_beef)));
         let owned = copied.owned.as_ref().expect("owned copy must be present");
-        let owned_record = owned.record.as_ref().expect("record copy must be present");
+        let owned_record = owned.record().expect("record copy must be present");
+        assert_eq!(
+            owned_record as *const EXCEPTION_RECORD as usize, expected_record_ptr,
+            "record must be copied into pre-allocated storage without heap allocation"
+        );
         assert!(
             owned_record.ExceptionRecord.is_null(),
             "chained stack pointer must be cleared"
@@ -362,10 +439,11 @@ mod tests {
             owned_record.ExceptionCode as u32,
             EXCEPTION_ACCESS_VIOLATION
         );
-        let owned_context = owned
-            .context
-            .as_ref()
-            .expect("context copy must be present");
+        let owned_context = owned.context().expect("context copy must be present");
+        assert_eq!(
+            owned_context as *const CONTEXT as usize, expected_context_ptr,
+            "context must be copied into pre-allocated storage without heap allocation"
+        );
         assert_eq!(owned_context.ContextFlags, 0x0010_0001);
     }
 

@@ -10,14 +10,17 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use redis::Script;
 use redis::aio::ConnectionManager;
 use tiangz_dbproxy_core::{RecordKey, SnapshotWrite, StoreError};
 use tokio::sync::Mutex;
 
-use crate::{StorageError, StorageMetrics, open_redis_connection_manager};
+use crate::{
+    CommittedIdempotencyRecord, PostgresSnapshotStore, StorageError, StorageMetrics,
+    open_redis_connection_manager,
+};
 
 #[path = "backlog_enqueue.rs"]
 mod enqueue;
@@ -148,11 +151,14 @@ local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
 local sequence = tonumber(redis.call('GET', KEYS[2]) or '0')
 local outcomes = {}
 
-local function check_conflict(entry_key, fp, request_key)
+local function check_conflict(entry_key, fp, request_key, displaced_fp)
     local existing = redis.call('GET', request_key)
     local state, saved_fp = parse_marker(existing)
     if state then
         return saved_fp ~= fp
+    end
+    if displaced_fp and displaced_fp[request_key] then
+        return displaced_fp[request_key] ~= fp
     end
     local prev = redis.call('GET', entry_key)
     if prev then
@@ -174,6 +180,21 @@ while arg_idx <= #ARGV do
     local chunk_aborted = false
     local item_conflicts = {}
     if atomic and chunk_len > 1 then
+        local displaced_fp = {}
+        for i = 0, chunk_len - 1 do
+            local base = chunk_base + i * 4
+            local entry_key = ARGV[base]
+            local prev = redis.call('GET', entry_key)
+            if prev then
+                local prev_id, prev_fp = parse_entry(prev)
+                if prev_id then
+                    local prev_rk = request_prefix .. tostring(#prev_id) .. ':' .. prev_id
+                    if not displaced_fp[prev_rk] then
+                        displaced_fp[prev_rk] = prev_fp
+                    end
+                end
+            end
+        end
         local seen_fp = {}
         for i = 0, chunk_len - 1 do
             local base = chunk_base + i * 4
@@ -184,7 +205,7 @@ while arg_idx <= #ARGV do
             local conflict = false
             if seen_fp[request_key] and seen_fp[request_key] ~= fp then
                 conflict = true
-            elseif check_conflict(entry_key, fp, request_key) then
+            elseif check_conflict(entry_key, fp, request_key, displaced_fp) then
                 conflict = true
             else
                 seen_fp[request_key] = fp
@@ -236,6 +257,7 @@ while arg_idx <= #ARGV do
                         elseif prev_id then
                             local prev_rk = request_prefix .. tostring(#prev_id) .. ':' .. prev_id
                             if prev_rk ~= request_key and redis.call('EXISTS', prev_rk) == 0 then
+                                redis.call('ZADD', KEYS[1], 'NX', score, member)
                                 redis.call('SET', prev_rk, 'C:' .. prev_fp .. ':' .. prev_seq_text, 'PX', retention_ms)
                             end
                         end
@@ -258,12 +280,13 @@ while arg_idx <= #ARGV do
                     if prev_fp ~= fp then
                         table.insert(outcomes, 0)
                     else
-                        redis.call('SET', request_key, 'C:' .. prev_fp .. ':' .. prev_seq_text, 'PX', retention_ms)
                         redis.call('ZADD', KEYS[1], 'NX', score, member)
+                        redis.call('SET', request_key, 'C:' .. prev_fp .. ':' .. prev_seq_text, 'PX', retention_ms)
                         table.insert(outcomes, 1)
                     end
                 else
                     if prev_rk and redis.call('EXISTS', prev_rk) == 0 then
+                        redis.call('ZADD', KEYS[1], 'NX', score, member)
                         redis.call('SET', prev_rk, 'C:' .. prev_fp .. ':' .. prev_seq_text, 'PX', retention_ms)
                     end
                     if now > sequence then sequence = now else sequence = sequence + 1 end
@@ -280,6 +303,28 @@ while arg_idx <= #ARGV do
     end
 end
 return outcomes
+"#
+);
+
+const SEED_IDEMPOTENCY_SCRIPT: &str = concat!(
+    parse_entry_lua!(),
+    r#"
+local seeded = 0
+for i = 1, #ARGV, 3 do
+    local request_key = ARGV[i]
+    local encoded = ARGV[i + 1]
+    local ttl_ms = tonumber(ARGV[i + 2])
+    if ttl_ms and ttl_ms > 0 then
+        local _, fp = parse_entry(encoded)
+        if fp then
+            local ok = redis.call('SET', request_key, 'C:' .. fp .. ':0', 'NX', 'PX', ttl_ms)
+            if ok then
+                seeded = seeded + 1
+            end
+        end
+    end
+end
+return seeded
 "#
 );
 
@@ -301,21 +346,22 @@ for _, member in ipairs(expired) do
     end
 end
 
-for _ = 1, ARGV[3] do
-    local item = redis.call('ZPOPMIN', KEYS[1], 1)
-    if #item == 0 then
-        return {}
-    end
-    local member = item[1]
+local scan_limit = tonumber(ARGV[3])
+local candidates = redis.call('ZRANGE', KEYS[1], 0, scan_limit - 1, 'WITHSCORES')
+for i = 1, #candidates, 2 do
+    local member = candidates[i]
     local payload = redis.call('GET', ARGV[2] .. member)
     -- 仍有有效租约的记录不重复领取：其ACK会把更新的载荷重新排队，避免两个worker并发落库、旧值后到覆盖新值。
     -- Skip records still under a live lease: its ACK re-queues the newer payload, so two workers never flush
     -- one record concurrently and let an older value land last.
-    if payload and not redis.call('ZSCORE', KEYS[2], member) then
+    if not payload or redis.call('ZSCORE', KEYS[2], member) then
+        redis.call('ZREM', KEYS[1], member)
+    else
         backfill_request_marker(payload, request_prefix, retention_ms)
         local lease = tostring(redis.call('INCR', KEYS[4]))
         redis.call('ZADD', KEYS[2], deadline, member)
         redis.call('HSET', KEYS[3], member, lease)
+        redis.call('ZREM', KEYS[1], member)
         return { member, lease, payload }
     end
 end
@@ -344,24 +390,24 @@ end
 local claimed = {}
 local claim_limit = tonumber(ARGV[4])
 local scan_limit = tonumber(ARGV[3]) + claim_limit
-for _ = 1, scan_limit do
+local candidates = redis.call('ZRANGE', KEYS[1], 0, scan_limit - 1, 'WITHSCORES')
+for i = 1, #candidates, 2 do
     if (#claimed / 3) >= claim_limit then
         break
     end
-    local item = redis.call('ZPOPMIN', KEYS[1], 1)
-    if #item == 0 then
-        break
-    end
-    local member = item[1]
+    local member = candidates[i]
     local payload = redis.call('GET', ARGV[2] .. member)
     -- 仍有有效租约的记录不重复领取：其ACK会把更新的载荷重新排队，避免两个worker并发落库、旧值后到覆盖新值。
     -- Skip records still under a live lease: its ACK re-queues the newer payload, so two workers never flush
     -- one record concurrently and let an older value land last.
-    if payload and not redis.call('ZSCORE', KEYS[2], member) then
+    if not payload or redis.call('ZSCORE', KEYS[2], member) then
+        redis.call('ZREM', KEYS[1], member)
+    else
         backfill_request_marker(payload, request_prefix, retention_ms)
         local lease = tostring(redis.call('INCR', KEYS[4]))
         redis.call('ZADD', KEYS[2], deadline, member)
         redis.call('HSET', KEYS[3], member, lease)
+        redis.call('ZREM', KEYS[1], member)
         table.insert(claimed, member)
         table.insert(claimed, lease)
         table.insert(claimed, payload)
@@ -436,19 +482,22 @@ for index = 4, #ARGV, 4 do
     if redis.call('HGET', KEYS[2], member) ~= lease then
         table.insert(results, 0)
     else
-        while max_entries > 0 and redis.call('LLEN', KEYS[7]) >= max_entries do
-            local evicted = redis.call('LPOP', KEYS[7])
-            if not evicted then
-                break
-            end
-            redis.call('HDEL', KEYS[4], evicted)
-            redis.call('HDEL', KEYS[5], evicted)
-        end
         if max_entries > 0 then
-            local qid = tostring(redis.call('INCR', KEYS[6]))
+            -- Deterministic qid tied to (member, lease) + tracking in KEYS[7] before HSET prevents
+            -- repeated retries after partial OOM from leaking untracked orphan payloads.
+            local qid = member .. ':' .. lease
+            redis.call('LREM', KEYS[7], 0, qid)
+            while redis.call('LLEN', KEYS[7]) >= max_entries do
+                local evicted = redis.call('LPOP', KEYS[7])
+                if not evicted then
+                    break
+                end
+                redis.call('HDEL', KEYS[4], evicted)
+                redis.call('HDEL', KEYS[5], evicted)
+            end
+            redis.call('RPUSH', KEYS[7], qid)
             redis.call('HSET', KEYS[4], qid, encoded)
             redis.call('HSET', KEYS[5], qid, meta)
-            redis.call('RPUSH', KEYS[7], qid)
         end
         redis.call('HDEL', KEYS[2], member)
         redis.call('ZREM', KEYS[1], member)
@@ -616,6 +665,82 @@ impl RedisSnapshotBacklog {
             request_retention_ms,
             max_quarantine_entries: MAX_BACKLOG_QUARANTINE_ENTRIES,
         })
+    }
+
+    /// Configured per-request-ID deduplication retention window.
+    pub fn request_retention(&self) -> Duration {
+        Duration::from_millis(self.request_retention_ms.max(0) as u64)
+    }
+
+    /// Seed Redis `req:<request_id>` markers with `C:<fp>:0` via `SET ... NX PX <remaining_ttl_ms>`.
+    /// Used on startup after an upgrade from v0.7.6 so late retries of already-ACKed requests return
+    /// idempotent success without overwriting newer accepted writes in Redis.
+    pub async fn seed_committed_idempotency_requests(
+        &self,
+        records: &[CommittedIdempotencyRecord],
+    ) -> Result<usize, StorageError> {
+        const CHUNK_SIZE: usize = 256;
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let max_ttl_ms = self.request_retention_ms.max(1) as u64;
+        let script = Script::new(SEED_IDEMPOTENCY_SCRIPT);
+        let mut connection = self.worker_connection.lock().await;
+        let mut seeded = 0usize;
+        for chunk in records.chunks(CHUNK_SIZE) {
+            let mut invocation = script.prepare_invoke();
+            let mut count = 0usize;
+            for item in chunk {
+                if item.remaining_ttl_ms == 0 {
+                    continue;
+                }
+                let ttl_ms = item.remaining_ttl_ms.min(max_ttl_ms) as i64;
+                let encoded = Self::encode(&item.request)?;
+                invocation
+                    .arg(Self::request_key(&item.request.request_id))
+                    .arg(encoded)
+                    .arg(ttl_ms);
+                count += 1;
+            }
+            if count == 0 {
+                continue;
+            }
+            let added: i64 = invocation.invoke_async(&mut *connection).await?;
+            seeded += usize::try_from(added).unwrap_or(0);
+        }
+        Ok(seeded)
+    }
+
+    /// Bounded startup backfill: query recent committed unconditional `dbproxy_idempotency` rows
+    /// within `request_retention` and seed `C:<fp>:0` markers into Redis using `SET ... NX PX`.
+    pub async fn backfill_committed_idempotency_from_postgres(
+        &self,
+        postgres: &PostgresSnapshotStore,
+    ) -> Result<usize, StorageError> {
+        const PAGE_SIZE: i64 = 500;
+        const MAX_BACKFILL_ROWS: usize = 50_000;
+        let retention = self.request_retention();
+        let mut cursor: Option<(SystemTime, String)> = None;
+        let mut scanned = 0usize;
+        let mut total_seeded = 0usize;
+        while scanned < MAX_BACKFILL_ROWS {
+            let limit = PAGE_SIZE.min((MAX_BACKFILL_ROWS - scanned) as i64);
+            let page = postgres
+                .load_recent_queued_idempotency_page(retention, cursor.as_ref(), limit)
+                .await?;
+            if page.scanned_rows == 0 {
+                break;
+            }
+            cursor = page.next_cursor;
+            total_seeded += self
+                .seed_committed_idempotency_requests(&page.records)
+                .await?;
+            scanned += page.scanned_rows;
+            if (page.scanned_rows as i64) < limit {
+                break;
+            }
+        }
+        Ok(total_seeded)
     }
 
     #[cfg(test)]
@@ -880,6 +1005,19 @@ impl RedisSnapshotBacklog {
         lease_ms: u64,
         max_items: usize,
     ) -> Result<Vec<SnapshotBacklogLease>, StorageError> {
+        let (leases, _) = self
+            .claim_multi_with_quarantined(lease_ms, max_items)
+            .await?;
+        Ok(leases)
+    }
+
+    /// Claim up to `max_items` and also return the quarantine outcomes for any corrupt entries
+    /// isolated during claim so workers can account for them in metrics.
+    pub async fn claim_multi_with_quarantined(
+        &self,
+        lease_ms: u64,
+        max_items: usize,
+    ) -> Result<(Vec<SnapshotBacklogLease>, Vec<SnapshotBacklogAck>), StorageError> {
         if lease_ms == 0 {
             return Err(StorageError::InvalidBacklogLease);
         }
@@ -935,6 +1073,7 @@ impl RedisSnapshotBacklog {
                 }
             }
         }
+        let mut claim_quarantined = Vec::new();
         if !corrupt.is_empty() {
             let targets = corrupt
                 .iter()
@@ -947,21 +1086,23 @@ impl RedisSnapshotBacklog {
                     reason,
                 })
                 .collect::<Vec<_>>();
-            if let Err(quarantine_error) =
-                Self::invoke_quarantine(&mut connection, self.max_quarantine_entries, &targets)
-                    .await
+            match Self::invoke_quarantine(&mut connection, self.max_quarantine_entries, &targets)
+                .await
             {
-                tracing::error!(
-                    %quarantine_error,
-                    corrupt_count = corrupt.len(),
-                    "failed to quarantine corrupt snapshot backlog entries during batch claim"
-                );
-                if leases.is_empty() {
-                    return Err(quarantine_error);
+                Ok(acks) => claim_quarantined = acks,
+                Err(quarantine_error) => {
+                    tracing::error!(
+                        %quarantine_error,
+                        corrupt_count = corrupt.len(),
+                        "failed to quarantine corrupt snapshot backlog entries during batch claim"
+                    );
+                    if leases.is_empty() {
+                        return Err(quarantine_error);
+                    }
                 }
             }
         }
-        Ok(leases)
+        Ok((leases, claim_quarantined))
     }
 
     fn decode_claimed_tuple(

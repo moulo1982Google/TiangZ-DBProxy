@@ -1234,6 +1234,7 @@ async fn cache_lifecycle_renews_serves_stale_and_negative_caches() {
         ttl_jitter: Duration::ZERO,
         negative_ttl: Duration::from_secs(1),
         stale_while_revalidate: Duration::from_secs(1),
+        ..SnapshotCacheConfig::default()
     };
     let mut store = TieredSnapshotStore::connect_with_config(
         &postgres_url,
@@ -2135,4 +2136,133 @@ async fn redis_backlog_partial_pending_marker_retry_persists_snapshot_and_never_
     backlog.ack(&lease_2).await.unwrap();
     let persisted_2 = store.load(&record_2).await.unwrap().unwrap();
     assert_eq!(persisted_2.payload, b"confirmed-v077-B");
+}
+
+#[tokio::test]
+#[ignore = "需要本机 PostgreSQL 和 Redis；使用 --ignored 显式运行"]
+async fn upgrade_window_already_acked_v076_request_backfilled_from_postgres_never_overwrites_newer_write()
+ {
+    let postgres_url =
+        std::env::var("DBPROXY_POSTGRES_URL").expect("DBPROXY_POSTGRES_URL must be set");
+    let redis_url = std::env::var("DBPROXY_REDIS_URL").expect("DBPROXY_REDIS_URL must be set");
+    let mut store = PostgresSnapshotStore::connect(&postgres_url).await.unwrap();
+    let backlog = RedisSnapshotBacklog::connect(&redis_url).await.unwrap();
+    let suffix = test_suffix();
+    let record = RecordKey::new(format!("backlog-upgrade-acked-{suffix}"), "1").unwrap();
+
+    // 1. A committed & ACKed in v0.7.6: present in PostgreSQL dbproxy_idempotency, absent from Redis.
+    let write_a = SnapshotWrite {
+        request_id: format!("req-v076-acked-a-{suffix}"),
+        record: record.clone(),
+        schema: "player.snapshot".to_string(),
+        schema_version: 1,
+        payload: b"already-acked-A".to_vec(),
+        expected_revision: None,
+        updated_at_unix_ms: 100,
+    };
+    store
+        .save_queued_batch(std::slice::from_ref(&write_a), &[0])
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+
+    // 2. Startup backfill seeds Redis req:<request_id> with C:<fp>:0 via SET ... NX PX.
+    let seeded = backlog
+        .backfill_committed_idempotency_from_postgres(&store)
+        .await
+        .unwrap();
+    assert!(seeded >= 1);
+
+    // 3. Newer write B enqueued & accepted on upgraded node, then late retry of A arrives.
+    let write_b = SnapshotWrite {
+        request_id: format!("req-v077-new-b-{suffix}"),
+        record: record.clone(),
+        schema: "player.snapshot".to_string(),
+        schema_version: 1,
+        payload: b"newer-accepted-B".to_vec(),
+        expected_revision: None,
+        updated_at_unix_ms: 200,
+    };
+    backlog.enqueue(write_b).await.unwrap();
+    backlog.enqueue(write_a).await.unwrap();
+
+    // 4. Verify B survives in Redis and persists to PostgreSQL.
+    let mut target_lease = None;
+    for lease in backlog.claim_multi(30_000, 1_024).await.unwrap() {
+        if lease.request.record == record {
+            target_lease = Some(lease);
+        } else {
+            backlog
+                .release_multi(std::slice::from_ref(&lease))
+                .await
+                .unwrap();
+        }
+    }
+    let lease = target_lease.expect("B must remain claimable after late retry of A");
+    assert_eq!(lease.request.payload, b"newer-accepted-B");
+    store
+        .save_queued_batch(
+            std::slice::from_ref(&lease.request),
+            &[lease.fence_sequence.unwrap_or(0)],
+        )
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    backlog.ack(&lease).await.unwrap();
+
+    let persisted = store.load(&record).await.unwrap().unwrap();
+    assert_eq!(persisted.payload, b"newer-accepted-B");
+    assert_eq!(persisted.updated_at_unix_ms, 200);
+}
+
+#[tokio::test]
+#[ignore = "需要本机 Redis；使用 --ignored 显式运行"]
+async fn negative_cache_refuses_evicted_value_when_revision_key_survives() {
+    let redis_url = std::env::var("DBPROXY_REDIS_URL").expect("DBPROXY_REDIS_URL must be set");
+    let cache = RedisSnapshotCache::connect(&redis_url).await.unwrap();
+    let client = redis::Client::open(redis_url).unwrap();
+    let mut redis = client.get_multiplexed_async_connection().await.unwrap();
+    let suffix = test_suffix();
+    let record = RecordKey::new(format!("neg-fence-{suffix}"), "1").unwrap();
+
+    let snapshot = SnapshotEnvelope {
+        record: record.clone(),
+        schema: "player.snapshot".to_string(),
+        schema_version: 1,
+        revision: Revision(4),
+        payload: b"v4".to_vec(),
+        updated_at_unix_ms: 40,
+    };
+    cache.put(&snapshot).await.unwrap();
+
+    // Simulate LRU eviction of value key while revision key survives.
+    let val_key = RedisSnapshotCache::cache_key(&record);
+    let rev_key = format!("{val_key}:revision");
+    let fresh_key = format!("{val_key}:fresh-until");
+    let neg_key = format!("{val_key}:negative");
+    let _: () = redis::cmd("DEL")
+        .arg(&val_key)
+        .arg(&fresh_key)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+
+    cache.put_negative(&record).await.unwrap();
+    let neg_exists: i64 = redis::cmd("EXISTS")
+        .arg(&neg_key)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    let rev_val: Option<String> = redis::cmd("GET")
+        .arg(&rev_key)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    assert_eq!(
+        neg_exists, 0,
+        "negative cache must be refused when revision key survives"
+    );
+    assert_eq!(rev_val.as_deref(), Some("00000000000000000004"));
 }

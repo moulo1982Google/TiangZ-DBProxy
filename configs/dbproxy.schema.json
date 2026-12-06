@@ -74,7 +74,8 @@
             "cacheTtlMs": { "type": "integer", "minimum": 1, "default": 300000, "description": "Fresh lifetime for a positive snapshot cache entry." },
             "cacheTtlJitterMs": { "type": "integer", "minimum": 0, "default": 30000, "description": "Deterministic per-record TTL jitter; zero disables jitter." },
             "cacheNegativeTtlMs": { "type": "integer", "minimum": 0, "default": 5000, "description": "Lifetime for a not-found marker; zero disables negative caching." },
-            "cacheStaleWhileRevalidateMs": { "type": "integer", "minimum": 0, "default": 30000, "description": "Additional stale-serving window after freshness expires; zero disables stale-while-revalidate." }
+            "cacheStaleWhileRevalidateMs": { "type": "integer", "minimum": 0, "default": 30000, "description": "Additional stale-serving window after freshness expires; zero disables stale-while-revalidate." },
+            "cacheEmbeddedRevision": { "type": "boolean", "default": false, "description": "When true, embed a revision prefix inside cached snapshot values so revision fencing survives independent eviction of the sibling :revision key. Keep false during rolling upgrades from v0.7.6; readers always decode both formats." }
           }
         },
         {

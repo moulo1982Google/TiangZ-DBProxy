@@ -338,11 +338,14 @@ macro_rules! cache_revision_lua {
         r#"
 local function effective_revision(val_key, rev_key)
     local best = nil
-    local raw = redis.call('GET', val_key)
-    if raw and #raw > 25 and string.sub(raw, 1, 4) == '\0R1:' and string.byte(raw, 25) == 58 then
-        local embedded = string.sub(raw, 5, 24)
-        if string.match(embedded, '^%d+$') then
-            best = embedded
+    local has_val = redis.call('EXISTS', val_key) == 1
+    if has_val then
+        local hdr = redis.call('GETRANGE', val_key, 0, 24)
+        if hdr and #hdr == 25 and string.sub(hdr, 1, 4) == '\0R1:' and string.byte(hdr, 25) == 58 then
+            local embedded = string.sub(hdr, 5, 24)
+            if string.match(embedded, '^%d+$') then
+                best = embedded
+            end
         end
     end
     local separate = redis.call('GET', rev_key)
@@ -354,7 +357,7 @@ local function effective_revision(val_key, rev_key)
             best = separate
         end
     end
-    return best, raw ~= false
+    return best, has_val
 end
 "#
     };
@@ -372,7 +375,7 @@ if current then
         return 0
     end
 end
-redis.call('SET', KEYS[1], '\0R1:' .. ARGV[2] .. ':' .. ARGV[1], 'PX', ARGV[4])
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[4])
 redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[4])
 redis.call('DEL', KEYS[4])
 redis.call('SET', KEYS[3], '1', 'PX', ARGV[3])
@@ -392,7 +395,7 @@ for index = 1, #ARGV, 4 do
         or string.len(current) < string.len(incoming_revision)
         or (string.len(current) == string.len(incoming_revision) and current <= incoming_revision)
     then
-        redis.call('SET', KEYS[key_index], '\0R1:' .. incoming_revision .. ':' .. ARGV[index], 'PX', ARGV[index + 3])
+        redis.call('SET', KEYS[key_index], ARGV[index], 'PX', ARGV[index + 3])
         redis.call('SET', KEYS[key_index + 1], incoming_revision, 'PX', ARGV[index + 3])
         redis.call('DEL', KEYS[key_index + 3])
         redis.call('SET', KEYS[key_index + 2], '1', 'PX', ARGV[index + 2])
@@ -415,11 +418,11 @@ if ARGV[2] ~= '' then
     redis.call('SET', KEYS[4], '1', 'PX', ARGV[1])
     return 1
 end
-if has_val then
+if has_val or current then
     redis.call('DEL', KEYS[4])
     return 0
 end
-redis.call('DEL', KEYS[2], KEYS[3])
+redis.call('DEL', KEYS[3])
 redis.call('SET', KEYS[4], '1', 'PX', ARGV[1])
 return 1
 "#
@@ -732,6 +735,11 @@ pub struct SnapshotCacheConfig {
     pub ttl_jitter: Duration,
     pub negative_ttl: Duration,
     pub stale_while_revalidate: Duration,
+    /// When `true`, cache writers embed a `\0R1:<20-digit-rev>:` prefix in snapshot values so
+    /// revision fencing survives independent LRU eviction of the sibling `:revision` key.
+    /// Defaults to `false` during the transition release so rolling deploys with v0.7.6 readers
+    /// never encounter `Codec` decode errors; readers always decode both formats.
+    pub cache_embedded_revision: bool,
 }
 
 impl Default for SnapshotCacheConfig {
@@ -741,6 +749,7 @@ impl Default for SnapshotCacheConfig {
             ttl_jitter: Duration::from_millis(DEFAULT_CACHE_TTL_JITTER_MS),
             negative_ttl: Duration::from_millis(DEFAULT_CACHE_NEGATIVE_TTL_MS),
             stale_while_revalidate: Duration::from_millis(DEFAULT_CACHE_STALE_WHILE_REVALIDATE_MS),
+            cache_embedded_revision: false,
         }
     }
 }
@@ -775,6 +784,22 @@ impl SnapshotCacheConfig {
             .saturating_add(duration_millis(self.stale_while_revalidate))
             .max(1)
     }
+}
+
+/// One committed unconditional `dbproxy_idempotency` row eligible for Redis backlog
+/// deduplication backfill across rolling upgrades from v0.7.6.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommittedIdempotencyRecord {
+    pub request: SnapshotWrite,
+    pub remaining_ttl_ms: u64,
+}
+
+/// Paginated result returned by [`PostgresSnapshotStore::load_recent_queued_idempotency_page`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CommittedIdempotencyPage {
+    pub records: Vec<CommittedIdempotencyRecord>,
+    pub next_cursor: Option<(SystemTime, String)>,
+    pub scanned_rows: usize,
 }
 
 /// Complete Redis read/cache policy for a tiered PostgreSQL + Redis store.
@@ -1802,6 +1827,124 @@ impl PostgresSnapshotStore {
         PostgresOutboxQueue::new(Arc::clone(&self.client))
     }
 
+    /// Query one bounded page of recent committed unconditional (`expected_revision IS NULL`)
+    /// `dbproxy_idempotency` rows within `retention`, ordered newest-first for startup Redis
+    /// deduplication backfill across upgrades from v0.7.6.
+    pub async fn load_recent_queued_idempotency_page(
+        &self,
+        retention: Duration,
+        after: Option<&(SystemTime, String)>,
+        limit: i64,
+    ) -> Result<CommittedIdempotencyPage, StorageError> {
+        if limit <= 0 || retention.is_zero() {
+            return Ok(CommittedIdempotencyPage::default());
+        }
+        let retention_secs = retention.as_secs_f64();
+        let after_recorded_at = after.map(|(ts, _)| *ts);
+        let after_request_id = after.map(|(_, id)| id.as_str());
+        let mut client = self
+            .read_client(
+                "load_recent_queued_idempotency_page",
+                after_request_id,
+                limit as usize,
+            )
+            .await?;
+        let _postgres_timer = self.metrics.latency.start(Stage::PostgresOperation);
+        let _kind_timer = self.metrics.latency.start(Stage::PostgresReadOperation);
+        client.ensure_connected().await?;
+        let rows = client
+            .query(
+                r#"
+SELECT
+    request_id,
+    namespace,
+    record_key,
+    schema_name,
+    schema_version,
+    payload,
+    updated_at_unix_ms,
+    recorded_at,
+    GREATEST(
+        1,
+        FLOOR(
+            EXTRACT(
+                EPOCH FROM (
+                    (recorded_at + make_interval(secs => $1::double precision)) - clock_timestamp()
+                )
+            ) * 1000.0
+        )
+    )::BIGINT AS remaining_ttl_ms
+FROM dbproxy_idempotency
+WHERE recorded_at >= statement_timestamp() - make_interval(secs => $1::double precision)
+  AND expected_revision IS NULL
+  AND revision > 0
+  AND ($2::TIMESTAMPTZ IS NULL OR (recorded_at, request_id) < ($2, $3))
+ORDER BY recorded_at DESC, request_id DESC
+LIMIT $4
+"#,
+                &[
+                    &retention_secs,
+                    &after_recorded_at,
+                    &after_request_id,
+                    &limit,
+                ],
+            )
+            .await?;
+        let scanned_rows = rows.len();
+        let mut records = Vec::with_capacity(scanned_rows);
+        let mut next_cursor = None;
+        for row in rows {
+            let request_id: String = row.get(0);
+            let namespace: String = row.get(1);
+            let key: String = row.get(2);
+            let schema: String = row.get(3);
+            let schema_version: i64 = row.get(4);
+            let payload: Vec<u8> = row.get(5);
+            let updated_at_unix_ms: Option<i64> = row.get(6);
+            let recorded_at: SystemTime = row.get(7);
+            let remaining_ttl_ms: i64 = row.get(8);
+            next_cursor = Some((recorded_at, request_id.clone()));
+
+            let Ok(record) = RecordKey::new(namespace, key) else {
+                tracing::warn!(%request_id, "skipping malformed record key during idempotency backfill");
+                continue;
+            };
+            let Ok(schema_version) = u32::try_from(schema_version) else {
+                tracing::warn!(%request_id, schema_version, "skipping out-of-range schema_version during idempotency backfill");
+                continue;
+            };
+            let Ok(updated_at_unix_ms) = u64::try_from(updated_at_unix_ms.unwrap_or(0)) else {
+                tracing::warn!(%request_id, "skipping negative timestamp during idempotency backfill");
+                continue;
+            };
+            let Ok(remaining_ttl_ms) = u64::try_from(remaining_ttl_ms) else {
+                continue;
+            };
+            let request = SnapshotWrite {
+                request_id,
+                record,
+                schema,
+                schema_version,
+                payload,
+                expected_revision: None,
+                updated_at_unix_ms,
+            };
+            if let Err(error) = request.validate_persisted() {
+                tracing::warn!(request_id = %request.request_id, %error, "skipping invalid persisted snapshot receipt during idempotency backfill");
+                continue;
+            }
+            records.push(CommittedIdempotencyRecord {
+                request,
+                remaining_ttl_ms,
+            });
+        }
+        Ok(CommittedIdempotencyPage {
+            records,
+            next_cursor,
+            scanned_rows,
+        })
+    }
+
     /// 在一次数据库查询中读取多条快照，并保持调用方的记录顺序与缺失位置。
     /// Load multiple snapshots in one query while preserving input order and missing positions.
     pub async fn load_multi(
@@ -1810,6 +1953,9 @@ impl PostgresSnapshotStore {
     ) -> Result<Vec<Option<SnapshotEnvelope>>, StorageError> {
         if records.is_empty() {
             return Ok(Vec::new());
+        }
+        for record in records {
+            record.validate()?;
         }
         let namespaces = records
             .iter()
@@ -2301,6 +2447,7 @@ impl AsyncSnapshotStore for PostgresSnapshotStore {
     type Error = StorageError;
 
     async fn load(&self, record: &RecordKey) -> Result<Option<SnapshotEnvelope>, Self::Error> {
+        record.validate()?;
         let mut client = self.read_client(self.read_operation, None, 1).await?;
         let _postgres_timer = self.metrics.latency.start(Stage::PostgresOperation);
         let _kind_timer = self.metrics.latency.start(Stage::PostgresReadOperation);
@@ -2545,9 +2692,11 @@ impl AsyncMultiRecordTransactionStore for PostgresSnapshotStore {
         operation_id: &str,
         records: &[RecordKey],
     ) -> Result<Option<MultiRecordTransactionReceipt>, Self::Error> {
-        if operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId.into());
-        }
+        tiangz_dbproxy_core::validate_persisted_text(
+            operation_id,
+            StoreError::EmptyOperationId,
+            "operation_id contains NUL",
+        )?;
         if records.is_empty() {
             return Err(StoreError::EmptyTransactionRecords.into());
         }
@@ -2856,12 +3005,7 @@ fn sorted_unique_records(records: &[RecordKey]) -> Result<Vec<RecordKey>, Storag
             .then_with(|| left.key.cmp(&right.key))
     });
     for record in &sorted {
-        if record.namespace.trim().is_empty() {
-            return Err(StoreError::InvalidKey("namespace is empty").into());
-        }
-        if record.key.trim().is_empty() {
-            return Err(StoreError::InvalidKey("key is empty").into());
-        }
+        record.validate()?;
     }
     for pair in sorted.windows(2) {
         if pair[0] == pair[1] {
@@ -2935,7 +3079,7 @@ impl CacheFallbackCircuitGuard {
 
 impl Drop for CacheFallbackCircuitGuard {
     fn drop(&mut self) {
-        if let Some(permit) = self.permit.take() {
+        if let Some(permit @ CacheFallbackCircuitPermit::HalfOpen { .. }) = self.permit.take() {
             self.circuit.failed(permit);
         }
     }
@@ -3303,6 +3447,9 @@ impl RedisSnapshotCache {
         let payload_bytes = if bytes.len() > CACHE_VALUE_REVISION_HEADER_LEN
             && bytes.starts_with(CACHE_VALUE_REVISION_TAG)
             && bytes[CACHE_VALUE_REVISION_HEADER_LEN - 1] == b':'
+            && bytes[CACHE_VALUE_REVISION_TAG.len()..CACHE_VALUE_REVISION_HEADER_LEN - 1]
+                .iter()
+                .all(u8::is_ascii_digit)
         {
             &bytes[CACHE_VALUE_REVISION_HEADER_LEN..]
         } else {
@@ -3461,13 +3608,30 @@ impl RedisSnapshotCache {
         Ok(())
     }
 
+    fn encode_cache_value(
+        &self,
+        snapshot: &SnapshotEnvelope,
+        revision: &str,
+    ) -> Result<Vec<u8>, StorageError> {
+        let bytes = bincode::serde::encode_to_vec(snapshot, bincode::config::standard())
+            .map_err(|error| StorageError::Codec(error.to_string()))?;
+        if !self.policy.cache_embedded_revision {
+            return Ok(bytes);
+        }
+        let mut tagged = Vec::with_capacity(CACHE_VALUE_REVISION_HEADER_LEN + bytes.len());
+        tagged.extend_from_slice(CACHE_VALUE_REVISION_TAG);
+        tagged.extend_from_slice(revision.as_bytes());
+        tagged.push(b':');
+        tagged.extend_from_slice(&bytes);
+        Ok(tagged)
+    }
+
     /// 写入缓存；调用方必须在权威存储成功后调用。
     /// Write the cache; callers must invoke this only after the authoritative store succeeds.
     pub async fn put(&self, snapshot: &SnapshotEnvelope) -> Result<(), StorageError> {
         let result = async {
-            let bytes = bincode::serde::encode_to_vec(snapshot, bincode::config::standard())
-                .map_err(|error| StorageError::Codec(error.to_string()))?;
             let revision = Self::revision_token(snapshot.revision);
+            let bytes = self.encode_cache_value(snapshot, &revision)?;
             let fresh_ttl = self.policy.fresh_ttl_ms(&snapshot.record);
             let hard_ttl = self.policy.hard_ttl_ms(&snapshot.record);
             let mut connection = self.connection.clone();
@@ -3500,10 +3664,10 @@ impl RedisSnapshotCache {
         }
         let mut prepared = Vec::with_capacity(snapshots.len());
         for snapshot in snapshots {
+            let revision = Self::revision_token(snapshot.revision);
             prepared.push((
-                bincode::serde::encode_to_vec(snapshot, bincode::config::standard())
-                    .map_err(|error| StorageError::Codec(error.to_string()))?,
-                Self::revision_token(snapshot.revision),
+                self.encode_cache_value(snapshot, &revision)?,
+                revision,
                 self.policy.fresh_ttl_ms(&snapshot.record),
                 self.policy.hard_ttl_ms(&snapshot.record),
             ));
@@ -5125,7 +5289,9 @@ mod tests {
             ttl_jitter: Duration::from_millis(25),
             negative_ttl: Duration::ZERO,
             stale_while_revalidate: Duration::from_millis(40),
+            ..SnapshotCacheConfig::default()
         };
+        assert!(!policy.cache_embedded_revision);
         let record = RecordKey::new("tests", "jitter").unwrap();
         let fresh = policy.fresh_ttl_ms(&record);
         assert!((100..=125).contains(&fresh));
@@ -5171,7 +5337,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_half_open_probe_guard_reopens_circuit_instead_of_deadlocking() {
+    fn dropping_closed_guard_does_not_trip_circuit_while_dropping_half_open_reopens() {
         let coordinator = CacheReadCoordinator::new_with_circuit_and_lock(
             CacheFallbackConfig::default(),
             CacheFallbackCircuitConfig {
@@ -5182,9 +5348,21 @@ mod tests {
         )
         .unwrap();
 
-        // Trigger Open state via a dropped Closed guard (e.g. cancelled fallback future).
-        let first_guard = coordinator.allow_fallback().unwrap();
-        drop(first_guard);
+        // Dropping a Closed guard (e.g. cancelled normal read future) must NOT increment failures or open the circuit.
+        let cancelled_closed = coordinator.allow_fallback().unwrap();
+        assert!(matches!(
+            cancelled_closed.permit,
+            Some(CacheFallbackCircuitPermit::Closed { .. })
+        ));
+        drop(cancelled_closed);
+        assert!(
+            coordinator.allow_fallback().is_ok(),
+            "dropping a Closed guard must not trip the circuit breaker"
+        );
+
+        // Explicitly failing a Closed guard DOES open the circuit.
+        let failing_closed = coordinator.allow_fallback().unwrap();
+        failing_closed.failed();
         assert!(matches!(
             coordinator.allow_fallback(),
             Err(StorageError::CacheFallbackCircuitOpen { .. })
@@ -5286,6 +5464,330 @@ mod tests {
             Some(Err(StorageError::Core(StoreError::InvalidField(
                 "schema is empty"
             ))))
+        ));
+    }
+
+    #[test]
+    fn cache_lua_scripts_use_getrange_exists_and_preserve_revision_key_on_negative_put() {
+        // Item 8: effective_revision must read only the 25-byte prefix via GETRANGE + EXISTS, never full GET.
+        assert!(REVISION_AWARE_CACHE_PUT_SCRIPT.contains("redis.call('EXISTS', val_key) == 1"));
+        assert!(REVISION_AWARE_CACHE_PUT_SCRIPT.contains("redis.call('GETRANGE', val_key, 0, 24)"));
+        assert!(!REVISION_AWARE_CACHE_PUT_SCRIPT.contains("redis.call('GET', val_key)"));
+        assert!(
+            REVISION_AWARE_CACHE_PUT_MULTI_SCRIPT
+                .contains("redis.call('GETRANGE', val_key, 0, 24)")
+        );
+
+        // Item 4: unfenced negative cache put must fence on `has_val or current` and never delete KEYS[2].
+        assert!(NEGATIVE_CACHE_PUT_SCRIPT.contains("if has_val or current then"));
+        assert!(
+            !NEGATIVE_CACHE_PUT_SCRIPT.contains("redis.call('DEL', KEYS[2], KEYS[3])"),
+            "unfenced negative cache put must never delete KEYS[2] (revision_key)"
+        );
+        assert!(NEGATIVE_CACHE_PUT_SCRIPT.contains("redis.call('DEL', KEYS[3])"));
+    }
+
+    #[tokio::test]
+    async fn redis_snapshot_cache_embedded_revision_toggle_and_negative_cache_fence_preserve_rev_key()
+     {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        #[derive(Default)]
+        struct MockCacheRedis {
+            strings: HashMap<String, Vec<u8>>,
+        }
+
+        impl MockCacheRedis {
+            fn effective_revision(&self, val_key: &str, rev_key: &str) -> (Option<String>, bool) {
+                let mut best: Option<String> = None;
+                let has_val = self.strings.contains_key(val_key);
+                if let Some(raw) = self.strings.get(val_key)
+                    && raw.len() >= CACHE_VALUE_REVISION_HEADER_LEN
+                    && &raw[..4] == CACHE_VALUE_REVISION_TAG
+                    && raw[24] == b':'
+                    && raw[4..24].iter().all(u8::is_ascii_digit)
+                {
+                    best = Some(std::str::from_utf8(&raw[4..24]).unwrap().to_string());
+                }
+                if let Some(sep_bytes) = self.strings.get(rev_key)
+                    && let Ok(sep) = std::str::from_utf8(sep_bytes)
+                {
+                    let replace = match &best {
+                        None => true,
+                        Some(b) => {
+                            sep.len() > b.len() || (sep.len() == b.len() && sep > b.as_str())
+                        }
+                    };
+                    if replace {
+                        best = Some(sep.to_string());
+                    }
+                }
+                (best, has_val)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}/", listener.local_addr().unwrap());
+        let state = Arc::new(StdMutex::new(MockCacheRedis::default()));
+        let shared = Arc::clone(&state);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let state = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = socket.into_split();
+                    let mut reader = BufReader::new(reader);
+                    loop {
+                        let mut line = String::new();
+                        if matches!(reader.read_line(&mut line).await, Ok(0) | Err(_)) {
+                            break;
+                        }
+                        let Some(count_str) = line.trim().strip_prefix('*') else {
+                            break;
+                        };
+                        let count: usize = count_str.parse().unwrap();
+                        let mut args = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            line.clear();
+                            reader.read_line(&mut line).await.unwrap();
+                            let size: usize =
+                                line.trim().strip_prefix('$').unwrap().parse().unwrap();
+                            let mut buf = vec![0u8; size + 2];
+                            reader.read_exact(&mut buf).await.unwrap();
+                            buf.truncate(size);
+                            args.push(buf);
+                        }
+                        let cmd = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+                        let reply = {
+                            let mut st = state.lock().unwrap();
+                            match cmd.as_str() {
+                                "EVAL" | "EVALSHA" => {
+                                    let numkeys: usize =
+                                        std::str::from_utf8(&args[2]).unwrap().parse().unwrap();
+                                    let keys: Vec<String> = args[3..3 + numkeys]
+                                        .iter()
+                                        .map(|k| String::from_utf8(k.clone()).unwrap())
+                                        .collect();
+                                    let argv = &args[3 + numkeys..];
+                                    if numkeys == 4 && argv.len() == 2 {
+                                        // NEGATIVE_CACHE_PUT_SCRIPT
+                                        let expected_rev = std::str::from_utf8(&argv[1]).unwrap();
+                                        let (current, has_val) =
+                                            st.effective_revision(&keys[0], &keys[1]);
+                                        let stored = if !expected_rev.is_empty() {
+                                            if current.as_deref() != Some(expected_rev) {
+                                                0
+                                            } else {
+                                                st.strings.remove(&keys[0]);
+                                                st.strings.remove(&keys[1]);
+                                                st.strings.remove(&keys[2]);
+                                                st.strings.insert(keys[3].clone(), b"1".to_vec());
+                                                1
+                                            }
+                                        } else if has_val || current.is_some() {
+                                            st.strings.remove(&keys[3]);
+                                            0
+                                        } else {
+                                            st.strings.remove(&keys[2]);
+                                            st.strings.insert(keys[3].clone(), b"1".to_vec());
+                                            1
+                                        };
+                                        format!(":{stored}\r\n").into_bytes()
+                                    } else if numkeys >= 4 && argv.len() == numkeys {
+                                        // REVISION_AWARE_CACHE_PUT[_MULTI]_SCRIPT
+                                        let mut stored = 0i64;
+                                        for idx in (0..argv.len()).step_by(4) {
+                                            let (current, _) =
+                                                st.effective_revision(&keys[idx], &keys[idx + 1]);
+                                            let incoming =
+                                                std::str::from_utf8(&argv[idx + 1]).unwrap();
+                                            let allow = match &current {
+                                                None => true,
+                                                Some(cur) => {
+                                                    cur.len() < incoming.len()
+                                                        || (cur.len() == incoming.len()
+                                                            && cur.as_str() <= incoming)
+                                                }
+                                            };
+                                            if allow {
+                                                st.strings
+                                                    .insert(keys[idx].clone(), argv[idx].clone());
+                                                st.strings.insert(
+                                                    keys[idx + 1].clone(),
+                                                    argv[idx + 1].clone(),
+                                                );
+                                                st.strings.remove(&keys[idx + 3]);
+                                                st.strings
+                                                    .insert(keys[idx + 2].clone(), b"1".to_vec());
+                                                stored += 1;
+                                            }
+                                        }
+                                        format!(":{stored}\r\n").into_bytes()
+                                    } else {
+                                        b":0\r\n".to_vec()
+                                    }
+                                }
+                                "MGET" => {
+                                    let mut resp = format!("*{}\r\n", args.len() - 1).into_bytes();
+                                    for key in &args[1..] {
+                                        let key = std::str::from_utf8(key).unwrap();
+                                        if let Some(val) = st.strings.get(key) {
+                                            resp.extend_from_slice(
+                                                format!("${}\r\n", val.len()).as_bytes(),
+                                            );
+                                            resp.extend_from_slice(val);
+                                            resp.extend_from_slice(b"\r\n");
+                                        } else {
+                                            resp.extend_from_slice(b"$-1\r\n");
+                                        }
+                                    }
+                                    resp
+                                }
+                                _ => b"+OK\r\n".to_vec(),
+                            }
+                        };
+                        if writer.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let record = RecordKey::new("player", "cache-mode").unwrap();
+        let snap_v1 = SnapshotEnvelope {
+            record: record.clone(),
+            schema: "player.snapshot".to_string(),
+            schema_version: 1,
+            revision: Revision(5),
+            payload: b"v5".to_vec(),
+            updated_at_unix_ms: 50,
+        };
+
+        // 1. Default mode (`cache_embedded_revision == false`) writes raw bincode (v0.7.6 compatible)
+        //    plus sibling revision_key; both default and embedded readers decode it.
+        let legacy_writer = RedisSnapshotCache::connect(&url).await.unwrap();
+        assert!(!legacy_writer.policy.cache_embedded_revision);
+        legacy_writer.put(&snap_v1).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            let raw = &st.strings[&RedisSnapshotCache::cache_key(&record)];
+            assert!(
+                !raw.starts_with(CACHE_VALUE_REVISION_TAG),
+                "default mode must write raw bincode for v0.7.6 rolling-upgrade compatibility"
+            );
+            assert_eq!(
+                st.strings[&RedisSnapshotCache::revision_key(&record)],
+                format!("{:020}", 5).into_bytes()
+            );
+        }
+        assert!(matches!(
+            legacy_writer.lookup(&record).await.unwrap(),
+            CacheLookup::Fresh(v) if v == snap_v1
+        ));
+
+        // 2. Embedded mode (`cache_embedded_revision == true`) writes `\0R1:<rev>:` prefix + sibling revision_key;
+        //    older-mode reader still decodes it cleanly.
+        let embedded_writer = RedisSnapshotCache::connect_with_metrics_and_policy(
+            &url,
+            Arc::new(StorageMetrics::default()),
+            SnapshotCacheConfig {
+                cache_embedded_revision: true,
+                ..SnapshotCacheConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let snap_v2 = SnapshotEnvelope {
+            revision: Revision(6),
+            payload: b"v6".to_vec(),
+            ..snap_v1.clone()
+        };
+        embedded_writer.put(&snap_v2).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            let raw = &st.strings[&RedisSnapshotCache::cache_key(&record)];
+            assert!(
+                raw.starts_with(b"\0R1:00000000000000000006:"),
+                "embedded mode must write \\0R1:<rev>: header"
+            );
+        }
+        assert!(matches!(
+            legacy_writer.lookup(&record).await.unwrap(),
+            CacheLookup::Fresh(v) if v == snap_v2
+        ));
+
+        // 3. Item 4: Simulate LRU eviction of KEYS[1] (value) while KEYS[2] (revision_key) survives.
+        //    Unfenced negative cache put must be REFUSED and KEYS[2] must stay intact!
+        {
+            let mut st = state.lock().unwrap();
+            st.strings.remove(&RedisSnapshotCache::cache_key(&record));
+            st.strings
+                .remove(&RedisSnapshotCache::freshness_key(&record));
+        }
+        legacy_writer.put_negative(&record).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert!(
+                !st.strings
+                    .contains_key(&RedisSnapshotCache::negative_key(&record)),
+                "unfenced negative cache must be refused when KEYS[2] survives LRU eviction of KEYS[1]"
+            );
+            assert_eq!(
+                st.strings.get(&RedisSnapshotCache::revision_key(&record)),
+                Some(&format!("{:020}", 6).into_bytes()),
+                "KEYS[2] (revision_key) must remain intact"
+            );
+        }
+        // A stale rev=5 write must still be fenced out by surviving KEYS[2] = 6!
+        legacy_writer.put(&snap_v1).await.unwrap();
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .strings
+                .contains_key(&RedisSnapshotCache::cache_key(&record)),
+            "surviving KEYS[2] must continue fencing out stale revision writes"
+        );
+    }
+
+    #[test]
+    fn direct_storage_validation_rejects_nul_in_records_and_ids() {
+        let bad_record = RecordKey {
+            namespace: "player\0ns".to_string(),
+            key: "1".to_string(),
+        };
+        assert!(matches!(
+            sorted_unique_records(std::slice::from_ref(&bad_record)),
+            Err(StorageError::Core(StoreError::InvalidKey(
+                "namespace contains NUL"
+            )))
+        ));
+        let bad_key = RecordKey {
+            namespace: "player".to_string(),
+            key: "k\0bad".to_string(),
+        };
+        assert!(matches!(
+            sorted_unique_records(&[bad_key]),
+            Err(StorageError::Core(StoreError::InvalidKey(
+                "key contains NUL"
+            )))
+        ));
+        assert!(matches!(
+            tiangz_dbproxy_core::validate_persisted_text(
+                "op\0bad",
+                StoreError::EmptyOperationId,
+                "operation_id contains NUL",
+            ),
+            Err(StoreError::InvalidField("operation_id contains NUL"))
+        ));
+        assert!(matches!(
+            tiangz_dbproxy_core::validate_persisted_text(
+                "trade\0bad",
+                StoreError::EmptyTradeId,
+                "trade_id contains NUL",
+            ),
+            Err(StoreError::InvalidField("trade_id contains NUL"))
         ));
     }
 }

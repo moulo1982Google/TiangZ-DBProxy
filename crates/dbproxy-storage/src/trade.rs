@@ -221,9 +221,11 @@ impl AsyncTradeStore for PostgresSnapshotStore {
     type Error = StorageError;
 
     async fn load_trade(&self, trade_id: &str) -> Result<Option<TradeEnvelope>, Self::Error> {
-        if trade_id.trim().is_empty() {
-            return Err(StoreError::EmptyTradeId.into());
-        }
+        tiangz_dbproxy_core::validate_persisted_text(
+            trade_id,
+            StoreError::EmptyTradeId,
+            "trade_id contains NUL",
+        )?;
         let mut client = self.read_client("load_trade", Some(trade_id), 1).await?;
         let _postgres_timer = self.metrics.latency.start(super::Stage::PostgresOperation);
         let _kind_timer = self
@@ -257,12 +259,16 @@ impl AsyncTradeStore for PostgresSnapshotStore {
         operation_id: &str,
         trade_id: &str,
     ) -> Result<Option<TradeReceipt>, Self::Error> {
-        if operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId.into());
-        }
-        if trade_id.trim().is_empty() {
-            return Err(StoreError::EmptyTradeId.into());
-        }
+        tiangz_dbproxy_core::validate_persisted_text(
+            operation_id,
+            StoreError::EmptyOperationId,
+            "operation_id contains NUL",
+        )?;
+        tiangz_dbproxy_core::validate_persisted_text(
+            trade_id,
+            StoreError::EmptyTradeId,
+            "trade_id contains NUL",
+        )?;
         let mut client = self
             .read_client("load_trade_receipt", Some(operation_id), 1)
             .await?;

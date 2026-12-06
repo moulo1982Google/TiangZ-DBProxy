@@ -412,16 +412,23 @@ impl StorageBackend {
         for shard in &mut shards {
             shard.defer_cache_acknowledgements(cache_acknowledgements.clone());
         }
+        let backlog =
+            RedisSnapshotBacklog::connect_with_metrics(redis_url, config.enqueue, metrics.clone())
+                .await?;
+        let seeded_requests = backlog
+            .backfill_committed_idempotency_from_postgres(&maintenance)
+            .await?;
+        if seeded_requests > 0 {
+            tracing::info!(
+                seeded_requests,
+                "backfilled recent committed idempotency markers into Redis backlog"
+            );
+        }
         Ok(Self {
             shards,
             read_pool,
             authoritative_read_namespaces: Vec::new(),
-            backlog: RedisSnapshotBacklog::connect_with_metrics(
-                redis_url,
-                config.enqueue,
-                metrics.clone(),
-            )
-            .await?,
+            backlog,
             cache_repairs,
             receipt_cleanup,
             cache_acknowledgements,
@@ -608,20 +615,31 @@ impl StorageBackend {
         lease_ms: u64,
         max_items: usize,
     ) -> Result<Vec<SnapshotBacklogAck>, BackendError> {
-        let (committed, _) = self
+        let report = self
             .process_backlog_batch_outcomes(lease_ms, max_items)
             .await?;
-        Ok(committed)
+        if let Some(error) = report.error {
+            return Err(error);
+        }
+        Ok(report.committed)
     }
 
     async fn process_backlog_batch_outcomes(
         &self,
         lease_ms: u64,
         max_items: usize,
-    ) -> Result<(Vec<SnapshotBacklogAck>, Vec<SnapshotBacklogAck>), BackendError> {
-        let leases = self.backlog.claim_multi(lease_ms, max_items).await?;
+    ) -> Result<BacklogBatchReport, BackendError> {
+        let (leases, claim_quarantined) = self
+            .backlog
+            .claim_multi_with_quarantined(lease_ms, max_items)
+            .await?;
+        let mut quarantined_items = count_quarantined_acks(&claim_quarantined);
         if leases.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(BacklogBatchReport {
+                committed: Vec::new(),
+                quarantined_items,
+                error: None,
+            });
         }
         let outcomes = match self.save_backlog_leases(&leases).await {
             Ok(outcomes) => outcomes,
@@ -629,16 +647,24 @@ impl StorageBackend {
                 if let Err(release_error) = self.backlog.release_multi(&leases).await {
                     tracing::error!(%release_error, "failed to release snapshot backlog batch after storage failure");
                 }
-                return Err(error);
+                return Ok(BacklogBatchReport {
+                    committed: Vec::new(),
+                    quarantined_items,
+                    error: Some(error),
+                });
             }
         };
         if outcomes.len() != leases.len() {
             if let Err(release_error) = self.backlog.release_multi(&leases).await {
                 tracing::error!(%release_error, "failed to release malformed snapshot backlog batch");
             }
-            return Err(BackendError::Worker(
-                "snapshot backlog batch returned an invalid result count".to_string(),
-            ));
+            return Ok(BacklogBatchReport {
+                committed: Vec::new(),
+                quarantined_items,
+                error: Some(BackendError::Worker(
+                    "snapshot backlog batch returned an invalid result count".to_string(),
+                )),
+            });
         }
 
         let mut committed = Vec::new();
@@ -667,7 +693,16 @@ impl StorageBackend {
                 }
             }
         }
-        let acknowledgements = self.backlog.ack_multi(&committed).await?;
+        let acknowledgements = match self.backlog.ack_multi(&committed).await {
+            Ok(acks) => acks,
+            Err(error) => {
+                return Ok(BacklogBatchReport {
+                    committed: Vec::new(),
+                    quarantined_items,
+                    error: Some(error.into()),
+                });
+            }
+        };
         let quarantine_outcome = if quarantined.is_empty() {
             Ok(Vec::new())
         } else {
@@ -682,21 +717,28 @@ impl StorageBackend {
         {
             tracing::error!(%release_error, record_count = failed.len(), "failed to release snapshot backlog batch entries");
         }
-        let quarantine_acks = match quarantine_outcome {
-            Ok(acks) => acks,
+        match quarantine_outcome {
+            Ok(acks) => {
+                quarantined_items += count_quarantined_acks(&acks);
+            }
             Err(quarantine_error) => {
                 tracing::error!(
                     %quarantine_error,
                     record_count = quarantined.len(),
                     "failed to quarantine unpersistable snapshot backlog entries"
                 );
-                return Err(quarantine_error.into());
+                return Ok(BacklogBatchReport {
+                    committed: acknowledgements,
+                    quarantined_items,
+                    error: Some(quarantine_error.into()),
+                });
             }
-        };
-        if let Some(error) = first_transient_error {
-            return Err(error);
         }
-        Ok((acknowledgements, quarantine_acks))
+        Ok(BacklogBatchReport {
+            committed: acknowledgements,
+            quarantined_items,
+            error: first_transient_error,
+        })
     }
 
     pub async fn process_cache_repair_once(
@@ -1008,6 +1050,40 @@ pub async fn run_backlog_worker(
     run_backlog_worker_observed(backend, lease_ms, idle_delay, failure_delay, shutdown, None).await;
 }
 
+struct BacklogBatchReport {
+    committed: Vec<SnapshotBacklogAck>,
+    quarantined_items: u64,
+    error: Option<BackendError>,
+}
+
+fn count_quarantined_acks(acks: &[SnapshotBacklogAck]) -> u64 {
+    acks.iter()
+        .filter(|ack| !matches!(ack, SnapshotBacklogAck::LeaseLost))
+        .count() as u64
+}
+
+fn record_backlog_batch_metrics(
+    metrics: &DbProxyMetrics,
+    committed: usize,
+    quarantined_items: u64,
+    failed: bool,
+    elapsed: Duration,
+) {
+    if quarantined_items > 0 {
+        metrics.backlog_quarantined_items(quarantined_items);
+    }
+    let outcome = if failed {
+        BacklogMetricResult::Failure
+    } else if committed > 0 {
+        BacklogMetricResult::Committed
+    } else if quarantined_items > 0 {
+        BacklogMetricResult::Quarantined
+    } else {
+        BacklogMetricResult::Empty
+    };
+    metrics.backlog_finished(outcome, elapsed);
+}
+
 /// 运行带Prometheus观测的积压消费者；指标不得影响Lease或ACK语义。
 /// Run an observed backlog consumer without changing lease or ACK semantics.
 pub async fn run_backlog_worker_observed(
@@ -1027,34 +1103,35 @@ pub async fn run_backlog_worker_observed(
             .process_backlog_batch_outcomes(lease_ms, BACKLOG_FLUSH_BATCH_SIZE)
             .await
         {
-            Ok((acknowledgements, quarantined))
-                if !acknowledgements.is_empty() || !quarantined.is_empty() =>
-            {
+            Ok(report) => {
+                let failed = report.error.is_some();
                 if let Some(metrics) = &metrics {
-                    if !quarantined.is_empty() {
-                        metrics.backlog_quarantined_items(quarantined.len() as u64);
+                    record_backlog_batch_metrics(
+                        metrics,
+                        report.committed.len(),
+                        report.quarantined_items,
+                        failed,
+                        started_at.elapsed(),
+                    );
+                }
+                if let Some(error) = report.error {
+                    tracing::error!(%error, "snapshot backlog flush failed");
+                    tokio::select! {
+                        _ = sleep(failure_delay) => {}
+                        _ = shutdown.changed() => return,
                     }
-                    let outcome = if !acknowledgements.is_empty() {
-                        BacklogMetricResult::Committed
-                    } else {
-                        BacklogMetricResult::Quarantined
-                    };
-                    metrics.backlog_finished(outcome, started_at.elapsed());
-                }
-                continue;
-            }
-            Ok(_) => {
-                if let Some(metrics) = &metrics {
-                    metrics.backlog_finished(BacklogMetricResult::Empty, started_at.elapsed());
-                }
-                tokio::select! {
-                    _ = sleep(idle_delay) => {}
-                    _ = shutdown.changed() => return,
+                } else if !report.committed.is_empty() || report.quarantined_items > 0 {
+                    continue;
+                } else {
+                    tokio::select! {
+                        _ = sleep(idle_delay) => {}
+                        _ = shutdown.changed() => return,
+                    }
                 }
             }
             Err(error) => {
                 if let Some(metrics) = &metrics {
-                    metrics.backlog_finished(BacklogMetricResult::Failure, started_at.elapsed());
+                    record_backlog_batch_metrics(metrics, 0, 0, true, started_at.elapsed());
                 }
                 tracing::error!(%error, "snapshot backlog flush failed");
                 tokio::select! {
@@ -1510,8 +1587,6 @@ pub(crate) fn classify_accept_error(error: &io::Error) -> AcceptErrorAction {
                 | libc::ECONNRESET
                 | libc::ECONNREFUSED
                 | libc::EINTR
-                | libc::EAGAIN
-                | libc::EWOULDBLOCK
                 | libc::ETIMEDOUT
                 | libc::EPROTO
                 | libc::ENOPROTOOPT
@@ -1821,10 +1896,12 @@ impl<T> AbortOnDrop<T> {
     }
 
     async fn finish(mut self) -> Result<T, tokio::task::JoinError> {
-        self.0
-            .take()
-            .expect("responder handle already finished")
-            .await
+        // Keep the JoinHandle inside `self.0` while awaiting so cancelling `finish().await`
+        // (e.g. when shutdown grace expires) still triggers `Drop` -> `handle.abort()`.
+        let handle = self.0.as_mut().expect("responder handle already finished");
+        let result = handle.await;
+        self.0 = None;
+        result
     }
 }
 
@@ -1860,9 +1937,16 @@ async fn serve_requests(
     let permits = Arc::new(Semaphore::new(limit));
     let (responses, outgoing) = mpsc::channel(limit);
     let (writer_closed_tx, mut writer_closed_rx) = watch::channel(false);
+    let write_timeout = config.shutdown_grace.max(Duration::from_secs(30));
     let responder = AbortOnDrop::new(tokio::spawn(
-        write_responses(writer, outgoing, config.max_frame_bytes, writer_closed_tx)
-            .in_current_span(),
+        write_responses(
+            writer,
+            outgoing,
+            config.max_frame_bytes,
+            write_timeout,
+            writer_closed_tx,
+        )
+        .in_current_span(),
     ));
     let mut requests = JoinSet::new();
     let mut ordering = RequestOrdering::default();
@@ -2052,10 +2136,31 @@ struct ResponseTrace {
     queued_at: Instant,
 }
 
+fn is_read_only_response_body(body: &wire::response_envelope::Body) -> bool {
+    use wire::response_envelope::Body;
+    match body {
+        Body::LoadSnapshot(_)
+        | Body::LoadMultiSnapshot(_)
+        | Body::LoadTransaction(_)
+        | Body::LoadMultiTransaction(_)
+        | Body::LoadTrade(_)
+        | Body::LoadTradeTransaction(_) => true,
+        Body::SaveSnapshot(_)
+        | Body::SaveMultiSnapshot(_)
+        | Body::EnqueueSnapshot(_)
+        | Body::EnqueueMultiSnapshot(_)
+        | Body::ApplyTransaction(_)
+        | Body::ApplyMultiTransaction(_)
+        | Body::CommitRecords(_)
+        | Body::ApplyTradeTransaction(_) => false,
+    }
+}
+
 async fn write_responses(
     mut writer: OwnedWriteHalf,
     mut outgoing: mpsc::Receiver<OutgoingResponse>,
     maximum: usize,
+    write_timeout: Duration,
     writer_closed: watch::Sender<bool>,
 ) -> Result<(), ProtocolError> {
     let _closed_signal = WriterExitSignal(writer_closed);
@@ -2067,24 +2172,41 @@ async fn write_responses(
         let actual_len = encoded_frame_len(&response);
         let frame_to_send = if actual_len > maximum {
             if let Some(wire::server_frame::Body::Response(envelope)) = &response.body {
-                tracing::warn!(
-                    rpc_id = envelope.rpc_id,
-                    actual_len,
-                    maximum,
-                    "DBProxy response exceeded max_frame_bytes; returning error response without closing connection"
-                );
-                wire::ServerFrame {
-                    body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
-                        rpc_id: envelope.rpc_id,
-                        error: Some(wire_error(
-                            wire::ErrorCode::InvalidRequest,
-                            &format!(
-                                "DBProxy response exceeds max_frame_bytes ({actual_len} > {maximum})"
-                            ),
-                            None,
-                        )),
-                        body: None,
-                    })),
+                if envelope
+                    .body
+                    .as_ref()
+                    .is_some_and(is_read_only_response_body)
+                {
+                    tracing::warn!(
+                        rpc_id = envelope.rpc_id,
+                        actual_len,
+                        maximum,
+                        "DBProxy read response exceeded max_frame_bytes; returning error response without closing connection"
+                    );
+                    wire::ServerFrame {
+                        body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                            rpc_id: envelope.rpc_id,
+                            error: Some(wire_error(
+                                wire::ErrorCode::InvalidRequest,
+                                &format!(
+                                    "DBProxy response exceeds max_frame_bytes ({actual_len} > {maximum})"
+                                ),
+                                None,
+                            )),
+                            body: None,
+                        })),
+                    }
+                } else {
+                    // Committed write responses must NOT be downgraded to InvalidRequest (which tells the SDK
+                    // the write definitely did not commit); let write_message fail and close the connection
+                    // so the caller sees unknown outcome and retries idempotently.
+                    tracing::warn!(
+                        rpc_id = envelope.rpc_id,
+                        actual_len,
+                        maximum,
+                        "DBProxy committed/non-read response exceeded max_frame_bytes; closing connection"
+                    );
+                    response
                 }
             } else {
                 response
@@ -2092,7 +2214,23 @@ async fn write_responses(
         } else {
             response
         };
-        write_message(&mut writer, &frame_to_send, maximum).await?;
+        match tokio::time::timeout(
+            write_timeout,
+            write_message(&mut writer, &frame_to_send, maximum),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "DBProxy response write timed out after {}ms",
+                        write_timeout.as_millis()
+                    ),
+                )));
+            }
+        }
         #[cfg(feature = "acceptance-trace")]
         if let Some(t) = trace {
             let finished_at = Instant::now();
@@ -4072,5 +4210,164 @@ mod tests {
                 min_revisions: Vec::new(),
             });
         assert!(!request_exceeds_ordering_limits(Some(&normal_loads)));
+    }
+
+    #[tokio::test]
+    async fn oversized_write_response_closes_connection_instead_of_returning_invalid_request() {
+        struct OversizedApplyTxBackend(MemoryBackend);
+
+        #[async_trait::async_trait]
+        impl DbProxyBackend for OversizedApplyTxBackend {
+            async fn load(
+                &self,
+                record: &RecordKey,
+            ) -> Result<Option<SnapshotEnvelope>, BackendError> {
+                self.0.load(record).await
+            }
+            async fn save(
+                &self,
+                request: SnapshotWrite,
+            ) -> Result<SnapshotWriteOutcome, BackendError> {
+                self.0.save(request).await
+            }
+            async fn enqueue_snapshot(&self, request: SnapshotWrite) -> Result<(), BackendError> {
+                self.0.enqueue_snapshot(request).await
+            }
+            async fn apply_transaction(
+                &self,
+                mut request: TransactionalWrite,
+            ) -> Result<TransactionalWriteOutcome, BackendError> {
+                // Commit into MemoryBackend, then return an oversized result exceeding max_frame_bytes (512).
+                request.result = vec![b'R'; 600];
+                self.0.apply_transaction(request).await
+            }
+            async fn load_transaction(
+                &self,
+                operation_id: &str,
+                record: &RecordKey,
+            ) -> Result<Option<TransactionReceipt>, BackendError> {
+                self.0.load_transaction(operation_id, record).await
+            }
+        }
+
+        let token = "0123456789abcdef";
+        let mut config = ServerConfig::new("127.0.0.1:0".parse().unwrap(), token);
+        config.max_frame_bytes = 512;
+        config.max_payload_bytes = 512;
+        let config = Arc::new(config);
+        let backend = Arc::new(OversizedApplyTxBackend(MemoryBackend::new(1).unwrap()));
+        let (mut client, server_pair) = connected_pair().await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let listener = ScriptedAcceptListener {
+            steps: tokio::sync::Mutex::new(std::collections::VecDeque::from([
+                AcceptStep::Pair(server_pair),
+                AcceptStep::WaitForever,
+            ])),
+        };
+        let serve_task = tokio::spawn(serve_with_listener(
+            listener,
+            Arc::clone(&config),
+            backend.clone(),
+            Arc::new(Vec::new()),
+            shutdown_rx,
+            Duration::from_millis(10),
+        ));
+
+        complete_hello(&mut client, token).await;
+        write_message(
+            &mut client,
+            &wire::ClientFrame {
+                body: Some(wire::client_frame::Body::Request(wire::RequestEnvelope {
+                    rpc_id: 1,
+                    body: Some(wire::request_envelope::Body::ApplyTransaction(
+                        wire::ApplyTransactionRequest {
+                            operation_id: "op-oversized-resp".to_string(),
+                            record: Some(wire::RecordKey {
+                                namespace: "player".to_string(),
+                                key: "tx-1".to_string(),
+                            }),
+                            schema: "player".to_string(),
+                            schema_version: 1,
+                            payload: b"ok".to_vec(),
+                            expected_revision: 0,
+                            updated_at_unix_ms: 1,
+                            result: b"small-req".to_vec(),
+                        },
+                    )),
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+
+        // Connection MUST close (EOF / error) instead of returning ErrorCode::InvalidRequest!
+        let reply =
+            read_message::<_, wire::ServerFrame>(&mut client, DEFAULT_MAX_FRAME_BYTES).await;
+        assert!(
+            matches!(reply, Ok(None) | Err(_)),
+            "oversized committed write response must close connection instead of returning InvalidRequest, got {reply:?}"
+        );
+        // Verify the write really committed in the backend.
+        let committed = backend
+            .load(&RecordKey::new("player", "tx-1").unwrap())
+            .await
+            .unwrap()
+            .expect("transaction must have committed");
+        assert_eq!(committed.payload, b"ok");
+
+        let _ = shutdown_tx.send(true);
+        drop(client);
+        serve_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_finish_aborts_task_when_cancelled() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _guard = DropSignal(Some(aborted_tx));
+            std::future::pending::<()>().await;
+        });
+        let guard = AbortOnDrop::new(handle);
+
+        // Cancel `finish().await` via timeout; `Drop` must still abort the inner JoinHandle!
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), guard.finish())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(1), aborted_rx)
+            .await
+            .expect("cancelling AbortOnDrop::finish() must abort the spawned task")
+            .unwrap();
+    }
+
+    #[test]
+    fn backlog_batch_metrics_account_for_claim_time_and_mixed_batch_quarantines() {
+        let metrics = DbProxyMetrics::default();
+
+        // Case 1: claim-time corrupt entries quarantined with zero valid leases left to commit.
+        record_backlog_batch_metrics(&metrics, 0, 2, false, Duration::from_millis(5));
+        let rendered = metrics.prometheus("postgres_redis");
+        assert!(rendered.contains("dbproxy_backlog_quarantined_items_total 2"));
+        assert!(rendered.contains("dbproxy_backlog_polls_total{result=\"quarantined\"} 1"));
+
+        // Case 2: mixed batch with both quarantined items AND a transient failure.
+        record_backlog_batch_metrics(&metrics, 1, 3, true, Duration::from_millis(8));
+        let rendered = metrics.prometheus("postgres_redis");
+        assert!(
+            rendered.contains("dbproxy_backlog_quarantined_items_total 5"),
+            "quarantined items in a mixed failing batch must still be counted: {rendered}"
+        );
+        assert!(rendered.contains("dbproxy_backlog_polls_total{result=\"failure\"} 1"));
     }
 }

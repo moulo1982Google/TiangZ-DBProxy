@@ -85,10 +85,10 @@ async fn hybrid_handles_dense_blocked_and_empty_queues() {
             ("after", include_str!("../src/outbox_claim.sql")),
         ] {
             tx.batch_execute("SAVEPOINT probe").await.unwrap();
-            // 正式 SQL 多一个批量上限参数 $4；旧版对照保持 3 个参数。
-            // The production query takes the batch maximum as $4; the old baseline keeps 3 parameters.
+            // 正式 SQL 多一个批量上限参数 $4 且 $3 为 TEXT[]；旧版对照保持 3 个参数和标量 $3。
+            // The production query takes $3 as TEXT[] and the batch maximum as $4; the old baseline keeps 3 parameters.
             let batch_params: &[&(dyn ToSql + Sync)] =
-                &[&"query-worker", &30000_i64, &None::<String>, &1_i64];
+                &[&"query-worker", &30000_i64, &None::<&[String]>, &1_i64];
             let single_params: &[&(dyn ToSql + Sync)] =
                 &[&"query-worker", &30000_i64, &None::<String>];
             let params = if label == "after" {

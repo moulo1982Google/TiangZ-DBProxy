@@ -196,6 +196,8 @@ pub enum StorageSection {
             default = "default_cache_stale_while_revalidate_ms"
         )]
         cache_stale_while_revalidate_ms: u64,
+        #[serde(rename = "cacheEmbeddedRevision", default)]
+        cache_embedded_revision: bool,
     },
     Memory {
         #[serde(default = "default_storage_shards")]
@@ -431,6 +433,7 @@ pub enum ResolvedStorage {
         cache_ttl_jitter_ms: u64,
         cache_negative_ttl_ms: u64,
         cache_stale_while_revalidate_ms: u64,
+        cache_embedded_revision: bool,
     },
     Memory {
         shards: usize,
@@ -713,6 +716,7 @@ impl DbProxyConfig {
                 cache_ttl_jitter_ms,
                 cache_negative_ttl_ms,
                 cache_stale_while_revalidate_ms,
+                cache_embedded_revision,
             } => {
                 let retention_hours_max =
                     tiangz_dbproxy_storage::MAX_RECEIPT_RETENTION.as_secs() / 3600;
@@ -827,6 +831,7 @@ impl DbProxyConfig {
                     cache_ttl_jitter_ms,
                     cache_negative_ttl_ms,
                     cache_stale_while_revalidate_ms,
+                    cache_embedded_revision,
                 }
             }
             StorageSection::Memory { shards } => {
@@ -1343,6 +1348,7 @@ mod tests {
                 cache_ttl_jitter_ms,
                 cache_negative_ttl_ms,
                 cache_stale_while_revalidate_ms,
+                cache_embedded_revision,
                 ..
             } => {
                 assert_eq!(cache_redis_url, redis_url);
@@ -1385,6 +1391,7 @@ mod tests {
                     *cache_stale_while_revalidate_ms,
                     DEFAULT_CACHE_STALE_WHILE_REVALIDATE_MS
                 );
+                assert!(!*cache_embedded_revision);
             }
             ResolvedStorage::Memory { .. } => panic!("expected postgresRedis storage"),
         }
@@ -1768,7 +1775,8 @@ mod tests {
             "cacheTtlMs": 1000,
             "cacheTtlJitterMs": 0,
             "cacheNegativeTtlMs": 0,
-            "cacheStaleWhileRevalidateMs": 0
+            "cacheStaleWhileRevalidateMs": 0,
+            "cacheEmbeddedRevision": true
           }
         }"#,
         );
@@ -1779,11 +1787,13 @@ mod tests {
                 cache_ttl_jitter_ms,
                 cache_negative_ttl_ms,
                 cache_stale_while_revalidate_ms,
+                cache_embedded_revision,
                 ..
             } => {
                 assert_eq!(cache_ttl_jitter_ms, 0);
                 assert_eq!(cache_negative_ttl_ms, 0);
                 assert_eq!(cache_stale_while_revalidate_ms, 0);
+                assert!(cache_embedded_revision);
             }
             ResolvedStorage::Memory { .. } => panic!("expected postgresRedis storage"),
         }

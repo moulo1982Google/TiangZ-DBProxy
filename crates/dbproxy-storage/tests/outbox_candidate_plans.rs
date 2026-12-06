@@ -80,10 +80,10 @@ async fn compare_outbox_candidates_without_changing_schema() {
             ),
         ] {
             tx.batch_execute("SAVEPOINT probe").await.unwrap();
-            // 正式 SQL 多一个批量上限参数 $4；其他候选保持原来的 3 个参数。
-            // The production query takes the batch maximum as $4; the rejected candidates keep 3 parameters.
+            // 正式 SQL 多一个批量上限参数 $4 且 $3 为 TEXT[]；其他候选保持原来的 3 个参数和标量 $3。
+            // The production query takes $3 as TEXT[] and the batch maximum as $4; the rejected candidates keep 3 parameters.
             let batch_params: &[&(dyn ToSql + Sync)] =
-                &[&"query-worker", &30000_i64, &None::<String>, &1_i64];
+                &[&"query-worker", &30000_i64, &None::<&[String]>, &1_i64];
             let single_params: &[&(dyn ToSql + Sync)] =
                 &[&"query-worker", &30000_i64, &None::<String>];
             let params = if label == "hybrid" {

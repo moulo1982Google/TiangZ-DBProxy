@@ -669,7 +669,9 @@ mod stateful_backlog_resp_tests {
         drop_first_waitaof: bool,
         dropped_once: bool,
         fail_next_entry_set_oom: bool,
+        fail_next_claim_lease_oom: bool,
         fail_next_quarantine_hset_oom: bool,
+        fail_next_quarantine_meta_oom: bool,
         waitaof_checks: Vec<(usize, u64, u64)>,
     }
 
@@ -739,14 +741,13 @@ mod stateful_backlog_resp_tests {
     }
 
     impl MockRedisState {
-        fn zpopmin(&mut self, key: &str) -> Option<(String, i64)> {
-            let map = self.zsets.get_mut(key)?;
-            let (&score, member) = map
-                .iter()
-                .map(|(m, s)| (s, m.clone()))
-                .min_by(|(sa, ma), (sb, mb)| sa.cmp(sb).then_with(|| ma.cmp(mb)))?;
-            map.remove(&member);
-            Some((member, score))
+        fn zrange_members(&self, key: &str, limit: usize) -> Vec<String> {
+            let Some(map) = self.zsets.get(key) else {
+                return Vec::new();
+            };
+            let mut items: Vec<(i64, String)> = map.iter().map(|(m, &s)| (s, m.clone())).collect();
+            items.sort_by(|(sa, ma), (sb, mb)| sa.cmp(sb).then_with(|| ma.cmp(mb)));
+            items.into_iter().take(limit).map(|(_, m)| m).collect()
         }
 
         fn backfill_marker(&mut self, raw: &[u8], req_prefix: &str) {
@@ -846,6 +847,15 @@ mod stateful_backlog_resp_tests {
                                             let mut chunk_aborted = false;
                                             let mut item_conflicts = vec![false; chunk_len];
                                             if atomic && chunk_len > 1 {
+                                                let mut displaced_fp: HashMap<String, String> = HashMap::new();
+                                                for i in 0..chunk_len {
+                                                    let base = chunk_base + i * 4;
+                                                    let entry_key = String::from_utf8(argv[base].clone()).unwrap();
+                                                    if let Some((prev_id, prev_fp, _)) = st.strings.get(&entry_key).and_then(|v| parse_entry_mock(v)) {
+                                                        let prev_rk = format!("{req_prefix}{}:{prev_id}", prev_id.len());
+                                                        displaced_fp.entry(prev_rk).or_insert(prev_fp);
+                                                    }
+                                                }
                                                 let mut seen_fp: HashMap<String, String> = HashMap::new();
                                                 for (i, slot) in item_conflicts.iter_mut().enumerate() {
                                                     let base = chunk_base + i * 4;
@@ -857,6 +867,8 @@ mod stateful_backlog_resp_tests {
                                                         prev_seen != &fp
                                                     } else if let Some((_, saved_fp, _)) = st.strings.get(&req_key).and_then(|v| parse_marker_mock(v)) {
                                                         saved_fp != fp
+                                                    } else if let Some(disp_fp) = displaced_fp.get(&req_key) {
+                                                        disp_fp != &fp
                                                     } else if let Some((prev_id, prev_fp, _)) = st.strings.get(&entry_key).and_then(|v| parse_entry_mock(v)) {
                                                         let prev_rk = format!("{req_prefix}{}:{prev_id}", prev_id.len());
                                                         if prev_rk == req_key {
@@ -934,15 +946,21 @@ mod stateful_backlog_resp_tests {
                                                                     "{req_prefix}{}:{prev_id}",
                                                                     prev_id.len()
                                                                 );
-                                                                if prev_rk != req_key {
-                                                                    st.strings
-                                                                        .entry(prev_rk)
-                                                                        .or_insert_with(|| {
-                                                                            format!(
-                                                                                "C:{prev_fp}:{prev_seq_t}"
-                                                                            )
-                                                                            .into_bytes()
-                                                                        });
+                                                                if prev_rk != req_key
+                                                                    && !st.strings.contains_key(&prev_rk)
+                                                                {
+                                                                    st.zsets
+                                                                        .entry(keys[0].clone())
+                                                                        .or_default()
+                                                                        .entry(member.clone())
+                                                                        .or_insert(score);
+                                                                    st.strings.insert(
+                                                                        prev_rk,
+                                                                        format!(
+                                                                            "C:{prev_fp}:{prev_seq_t}"
+                                                                        )
+                                                                        .into_bytes(),
+                                                                    );
                                                                 }
                                                             }
                                                         }
@@ -988,6 +1006,11 @@ mod stateful_backlog_resp_tests {
                                                         if prev_fp != fp {
                                                             outcomes.push(0i64);
                                                         } else {
+                                                            st.zsets
+                                                                .entry(keys[0].clone())
+                                                                .or_default()
+                                                                .entry(member)
+                                                                .or_insert(score);
                                                             st.strings.insert(
                                                                 req_key,
                                                                 format!(
@@ -995,11 +1018,6 @@ mod stateful_backlog_resp_tests {
                                                                 )
                                                                 .into_bytes(),
                                                             );
-                                                            st.zsets
-                                                                .entry(keys[0].clone())
-                                                                .or_default()
-                                                                .entry(member)
-                                                                .or_insert(score);
                                                             st.write_offset += 1;
                                                             client_woff = st.write_offset;
                                                             outcomes.push(1i64);
@@ -1007,13 +1025,18 @@ mod stateful_backlog_resp_tests {
                                                     } else {
                                                         if let (Some(prk), Some((_, pfp, pseq))) =
                                                             (prev_rk, prev_parsed)
+                                                            && !st.strings.contains_key(&prk)
                                                         {
-                                                            st.strings
-                                                                .entry(prk)
-                                                                .or_insert_with(|| {
-                                                                    format!("C:{pfp}:{pseq}")
-                                                                        .into_bytes()
-                                                                });
+                                                            st.zsets
+                                                                .entry(keys[0].clone())
+                                                                .or_default()
+                                                                .entry(member.clone())
+                                                                .or_insert(score);
+                                                            st.strings.insert(
+                                                                prk,
+                                                                format!("C:{pfp}:{pseq}")
+                                                                    .into_bytes(),
+                                                            );
                                                         }
                                                         if now > seq {
                                                             seq = now;
@@ -1073,40 +1096,78 @@ mod stateful_backlog_resp_tests {
                                             }
                                             resp
                                         }
+                                    } else if numkeys == 0 && argv.len() >= 3 && argv.len() % 3 == 0 {
+                                        // SEED_IDEMPOTENCY_SCRIPT
+                                        let mut seeded = 0i64;
+                                        for i in (0..argv.len()).step_by(3) {
+                                            let req_key =
+                                                String::from_utf8(argv[i].clone()).unwrap();
+                                            let encoded = &argv[i + 1];
+                                            let ttl_ms: i64 = std::str::from_utf8(&argv[i + 2])
+                                                .unwrap()
+                                                .parse()
+                                                .unwrap_or(0);
+                                            if ttl_ms > 0
+                                                && let Some((_, fp, _)) = parse_entry_mock(encoded)
+                                                && !st.strings.contains_key(&req_key)
+                                            {
+                                                st.strings.insert(
+                                                    req_key,
+                                                    format!("C:{fp}:0").into_bytes(),
+                                                );
+                                                seeded += 1;
+                                            }
+                                        }
+                                        format!(":{seeded}\r\n").into_bytes()
                                     } else if numkeys == 4 && keys[3].ends_with("lease-sequence") {
-                                        // CLAIM_MULTI_SCRIPT / CLAIM_SCRIPT
+                                        // CLAIM_MULTI_SCRIPT / CLAIM_SCRIPT (ZRANGE + markers/lease BEFORE ZREM pending)
                                         let entry_prefix =
                                             std::str::from_utf8(&argv[1]).unwrap().to_string();
-                                        let (claim_limit, req_prefix) = if argv.len() >= 6 {
+                                        let reclaim_limit: usize =
+                                            std::str::from_utf8(&argv[2]).unwrap().parse().unwrap();
+                                        let (claim_limit, scan_limit, req_prefix) = if argv.len() >= 6 {
+                                            let cl: usize = std::str::from_utf8(&argv[3])
+                                                .unwrap()
+                                                .parse()
+                                                .unwrap();
                                             (
-                                                std::str::from_utf8(&argv[3])
-                                                    .unwrap()
-                                                    .parse()
-                                                    .unwrap(),
+                                                cl,
+                                                reclaim_limit + cl,
                                                 std::str::from_utf8(&argv[4]).unwrap().to_string(),
                                             )
                                         } else {
                                             (
                                                 1usize,
+                                                reclaim_limit,
                                                 std::str::from_utf8(&argv[3]).unwrap().to_string(),
                                             )
                                         };
+                                        let candidates = st.zrange_members(&keys[0], scan_limit);
                                         let mut tuples: Vec<Vec<u8>> = Vec::new();
-                                        while tuples.len() / 3 < claim_limit {
-                                            let Some((member, _)) = st.zpopmin(&keys[0]) else {
+                                        let mut oom_abort = false;
+                                        for member in candidates {
+                                            if tuples.len() / 3 >= claim_limit {
                                                 break;
-                                            };
+                                            }
                                             let in_proc = st
                                                 .zsets
                                                 .get(&keys[1])
                                                 .is_some_and(|z| z.contains_key(&member));
-                                            if let Some(payload) = st
+                                            let payload = st
                                                 .strings
                                                 .get(&format!("{entry_prefix}{member}"))
-                                                .cloned()
-                                                && !in_proc
-                                            {
+                                                .cloned();
+                                            if payload.is_none() || in_proc {
+                                                if let Some(z) = st.zsets.get_mut(&keys[0]) {
+                                                    z.remove(&member);
+                                                }
+                                            } else if let Some(payload) = payload {
                                                 st.backfill_marker(&payload, &req_prefix);
+                                                if st.fail_next_claim_lease_oom {
+                                                    st.fail_next_claim_lease_oom = false;
+                                                    oom_abort = true;
+                                                    break;
+                                                }
                                                 let next_lease = st
                                                     .strings
                                                     .get(&keys[3])
@@ -1129,21 +1190,29 @@ mod stateful_backlog_resp_tests {
                                                         member.clone(),
                                                         next_lease.to_string().into_bytes(),
                                                     );
+                                                if let Some(z) = st.zsets.get_mut(&keys[0]) {
+                                                    z.remove(&member);
+                                                }
                                                 tuples.push(member.into_bytes());
                                                 tuples.push(next_lease.to_string().into_bytes());
                                                 tuples.push(payload);
                                             }
                                         }
-                                        let mut resp =
-                                            format!("*{}\r\n", tuples.len()).into_bytes();
-                                        for item in tuples {
-                                            resp.extend_from_slice(
-                                                format!("${}\r\n", item.len()).as_bytes(),
-                                            );
-                                            resp.extend_from_slice(&item);
-                                            resp.extend_from_slice(b"\r\n");
+                                        if oom_abort {
+                                            b"-OOM command not allowed when used memory > 'maxmemory'.\r\n"
+                                                .to_vec()
+                                        } else {
+                                            let mut resp =
+                                                format!("*{}\r\n", tuples.len()).into_bytes();
+                                            for item in tuples {
+                                                resp.extend_from_slice(
+                                                    format!("${}\r\n", item.len()).as_bytes(),
+                                                );
+                                                resp.extend_from_slice(&item);
+                                                resp.extend_from_slice(b"\r\n");
+                                            }
+                                            resp
                                         }
-                                        resp
                                     } else if numkeys == 7
                                         && keys[5].ends_with("quarantine-sequence")
                                     {
@@ -1159,6 +1228,8 @@ mod stateful_backlog_resp_tests {
                                         let mut idx = 3;
                                         while idx < argv.len() {
                                             let lease = &argv[idx];
+                                            let lease_str =
+                                                String::from_utf8(lease.clone()).unwrap();
                                             let member =
                                                 String::from_utf8(argv[idx + 1].clone()).unwrap();
                                             let encoded = &argv[idx + 2];
@@ -1171,60 +1242,58 @@ mod stateful_backlog_resp_tests {
                                             if !matches_lease {
                                                 out.push(0i64);
                                             } else {
-                                                // Bounded eviction & HSET happen BEFORE HDEL/ZREM!
-                                                while max_entries > 0
-                                                    && st
+                                                if max_entries > 0 {
+                                                    let qid = format!("{member}:{lease_str}");
+                                                    if let Some(list) = st.lists.get_mut(&keys[6]) {
+                                                        list.retain(|item| item != qid.as_bytes());
+                                                    }
+                                                    while st
                                                         .lists
                                                         .get(&keys[6])
                                                         .map_or(0, VecDeque::len)
                                                         >= max_entries
-                                                {
-                                                    if let Some(evicted) = st
-                                                        .lists
-                                                        .get_mut(&keys[6])
-                                                        .and_then(VecDeque::pop_front)
                                                     {
-                                                        let qid_str =
-                                                            String::from_utf8(evicted).unwrap();
-                                                        if let Some(h) = st.hashes.get_mut(&keys[3])
+                                                        if let Some(evicted) = st
+                                                            .lists
+                                                            .get_mut(&keys[6])
+                                                            .and_then(VecDeque::pop_front)
                                                         {
-                                                            h.remove(&qid_str);
-                                                        }
-                                                        if let Some(h) = st.hashes.get_mut(&keys[4])
-                                                        {
-                                                            h.remove(&qid_str);
+                                                            let qid_str =
+                                                                String::from_utf8(evicted).unwrap();
+                                                            if let Some(h) =
+                                                                st.hashes.get_mut(&keys[3])
+                                                            {
+                                                                h.remove(&qid_str);
+                                                            }
+                                                            if let Some(h) =
+                                                                st.hashes.get_mut(&keys[4])
+                                                            {
+                                                                h.remove(&qid_str);
+                                                            }
                                                         }
                                                     }
-                                                }
-                                                if st.fail_next_quarantine_hset_oom {
-                                                    st.fail_next_quarantine_hset_oom = false;
-                                                    oom_abort = true;
-                                                    break;
-                                                }
-                                                if max_entries > 0 {
-                                                    let qid = st
-                                                        .strings
-                                                        .get(&keys[5])
-                                                        .and_then(|b| std::str::from_utf8(b).ok())
-                                                        .and_then(|s| s.parse::<u64>().ok())
-                                                        .unwrap_or(0)
-                                                        + 1;
-                                                    st.strings.insert(
-                                                        keys[5].clone(),
-                                                        qid.to_string().into_bytes(),
-                                                    );
-                                                    st.hashes
-                                                        .entry(keys[3].clone())
-                                                        .or_default()
-                                                        .insert(qid.to_string(), encoded.clone());
-                                                    st.hashes
-                                                        .entry(keys[4].clone())
-                                                        .or_default()
-                                                        .insert(qid.to_string(), meta.clone());
+                                                    if st.fail_next_quarantine_hset_oom {
+                                                        st.fail_next_quarantine_hset_oom = false;
+                                                        oom_abort = true;
+                                                        break;
+                                                    }
                                                     st.lists
                                                         .entry(keys[6].clone())
                                                         .or_default()
-                                                        .push_back(qid.to_string().into_bytes());
+                                                        .push_back(qid.clone().into_bytes());
+                                                    st.hashes
+                                                        .entry(keys[3].clone())
+                                                        .or_default()
+                                                        .insert(qid.clone(), encoded.clone());
+                                                    if st.fail_next_quarantine_meta_oom {
+                                                        st.fail_next_quarantine_meta_oom = false;
+                                                        oom_abort = true;
+                                                        break;
+                                                    }
+                                                    st.hashes
+                                                        .entry(keys[4].clone())
+                                                        .or_default()
+                                                        .insert(qid, meta.clone());
                                                 }
                                                 if let Some(h) = st.hashes.get_mut(&keys[1]) {
                                                     h.remove(&member);
@@ -1664,5 +1733,204 @@ mod stateful_backlog_resp_tests {
             2,
             "FIFO cap must bound quarantine hash size"
         );
+    }
+
+    #[tokio::test]
+    async fn upgrade_backfill_seeds_committed_v076_requests_so_late_retry_preserves_newer_write() {
+        let (url, state) = start_stateful_redis(false).await;
+        let backlog = RedisSnapshotBacklog::connect(&url).await.unwrap();
+
+        // A was committed & ACKed in v0.7.6 (so Redis has NO entry and NO req: key for A).
+        let write_a = snap("v076-acked-A", "hero-upgrade", b"old-acked-A", 10);
+        let seeded = backlog
+            .seed_committed_idempotency_requests(&[crate::CommittedIdempotencyRecord {
+                request: write_a.clone(),
+                remaining_ttl_ms: 60_000,
+            }])
+            .await
+            .unwrap();
+        assert_eq!(seeded, 1);
+
+        // Marker must carry seq 0 via C:<fp>:0 so it never outranks newer writes.
+        {
+            let st = state.lock().unwrap();
+            let rk = RedisSnapshotBacklog::request_key(&write_a.request_id);
+            let marker = std::str::from_utf8(&st.strings[&rk]).unwrap();
+            assert!(marker.starts_with("C:") && marker.ends_with(":0"));
+        }
+
+        // B is enqueued & accepted on the upgraded server.
+        let write_b = snap("v077-new-B", "hero-upgrade", b"newer-B", 20);
+        backlog.enqueue(write_b).await.unwrap();
+
+        // Late retry of A returns idempotent Ok without overwriting B in Redis!
+        backlog.enqueue(write_a.clone()).await.unwrap();
+
+        // Tampered retry of A is rejected with IdempotencyConflict.
+        let tampered_a = snap("v076-acked-A", "hero-upgrade", b"tampered-A", 10);
+        assert!(matches!(
+            backlog.enqueue(tampered_a).await,
+            Err(StorageError::Core(StoreError::IdempotencyConflict { ref request_id }))
+                if request_id == "v076-acked-A"
+        ));
+
+        // Claiming yields B (not A!).
+        let lease = backlog
+            .claim(30_000)
+            .await
+            .unwrap()
+            .expect("B must survive");
+        assert_eq!(lease.request.request_id, "v077-new-B");
+        assert_eq!(lease.request.payload, b"newer-B");
+    }
+
+    #[tokio::test]
+    async fn claim_oom_before_zrem_never_orphans_pending_entry_and_lua_ordering_is_enforced() {
+        // Verify Lua scripts themselves enforce Item 6 invariants.
+        assert!(!crate::backlog::CLAIM_SCRIPT.contains("ZPOPMIN"));
+        assert!(!crate::backlog::CLAIM_MULTI_SCRIPT.contains("ZPOPMIN"));
+        assert!(crate::backlog::CLAIM_SCRIPT.contains("ZRANGE', KEYS[1], 0"));
+        assert!(crate::backlog::CLAIM_MULTI_SCRIPT.contains("ZRANGE', KEYS[1], 0"));
+        let zrem_pos = crate::backlog::CLAIM_SCRIPT
+            .rfind("ZREM', KEYS[1], member")
+            .expect("CLAIM_SCRIPT must ZREM pending");
+        let hset_pos = crate::backlog::CLAIM_SCRIPT
+            .rfind("HSET', KEYS[3], member, lease")
+            .expect("CLAIM_SCRIPT must HSET lease");
+        assert!(
+            hset_pos < zrem_pos,
+            "CLAIM_SCRIPT must persist lease before removing from pending"
+        );
+
+        let (url, state) = start_stateful_redis(false).await;
+        let backlog = RedisSnapshotBacklog::connect(&url).await.unwrap();
+
+        let item = snap("claim-oom-1", "hero-claim-oom", b"safe-payload", 10);
+        backlog.enqueue(item).await.unwrap();
+
+        // Inject -OOM after backfill/before lease creation during claim: entry MUST remain in pending!
+        state.lock().unwrap().fail_next_claim_lease_oom = true;
+        assert!(backlog.claim(30_000).await.is_err());
+        assert_eq!(
+            backlog.stats().await.unwrap().pending,
+            1,
+            "OOM during claim must not orphan entry out of pending"
+        );
+
+        // Retry claim succeeds cleanly without losing the entry.
+        let claimed = backlog
+            .claim(30_000)
+            .await
+            .unwrap()
+            .expect("entry must still be claimable after mid-claim OOM");
+        assert_eq!(claimed.request.request_id, "claim-oom-1");
+        assert_eq!(claimed.request.payload, b"safe-payload");
+    }
+
+    #[tokio::test]
+    async fn atomic_enqueue_multi_detects_conflict_against_displaced_legacy_entry_across_slots() {
+        let (url, state) = start_stateful_redis(false).await;
+        let backlog = RedisSnapshotBacklog::connect(&url).await.unwrap();
+
+        // K1 holds an untagged v0.7.6 legacy entry A (no request_key in Redis yet).
+        let legacy_a = snap("legacy-A", "K1", b"orig-A-on-K1", 10);
+        let member_k1 = RedisSnapshotBacklog::member(&legacy_a.record);
+        let raw_a = bincode::serde::encode_to_vec(&legacy_a, bincode::config::standard()).unwrap();
+        {
+            let mut st = state.lock().unwrap();
+            st.strings
+                .insert(format!("dbproxy:snapshot-backlog:entry:{member_k1}"), raw_a);
+            st.zsets
+                .entry("dbproxy:snapshot-backlog:pending".to_string())
+                .or_default()
+                .insert(member_k1.clone(), 1_000);
+        }
+
+        // Atomic batch [B@K1, A@K2]: A@K2 conflicts with legacy A displaced from K1.
+        // Entire batch MUST abort without overwriting K1 or writing K2!
+        let err = backlog
+            .enqueue_multi(&[
+                snap("batch-B", "K1", b"new-B-on-K1", 20),
+                snap("legacy-A", "K2", b"reused-A-on-K2", 20),
+            ])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::Core(StoreError::IdempotencyConflict { ref request_id })
+                if request_id == "legacy-A"
+        ));
+
+        // Verify K1 still holds original legacy A and K2 was never queued.
+        let leases = backlog.claim_multi(30_000, 10).await.unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].request.record.key, "K1");
+        assert_eq!(leases[0].request.request_id, "legacy-A");
+        assert_eq!(leases[0].request.payload, b"orig-A-on-K1");
+    }
+
+    #[tokio::test]
+    async fn quarantine_partial_meta_oom_retry_reuses_deterministic_qid_without_orphan_payloads() {
+        let (url, state) = start_stateful_redis(false).await;
+        let backlog = RedisSnapshotBacklog::connect(&url)
+            .await
+            .unwrap()
+            .with_max_quarantine_entries(4);
+
+        backlog
+            .enqueue(snap("poison-retry", "hero-poison", b"bad", 1))
+            .await
+            .unwrap();
+        let lease = backlog.claim(30_000).await.unwrap().unwrap();
+
+        // Fail with -OOM right after HSET payloads, before HSET meta.
+        state.lock().unwrap().fail_next_quarantine_meta_oom = true;
+        assert!(
+            backlog
+                .quarantine_multi(&[(&lease, "err-1")])
+                .await
+                .is_err()
+        );
+
+        // Retry with the same lease succeeds and overwrites the same deterministic qid (no orphan!).
+        let acks = backlog
+            .quarantine_multi(&[(&lease, "err-1")])
+            .await
+            .unwrap();
+        assert_eq!(acks, vec![SnapshotBacklogAck::Removed]);
+
+        let st = state.lock().unwrap();
+        let payload_len = st.hashes["dbproxy:snapshot-backlog:quarantine:payloads"].len();
+        let meta_len = st.hashes["dbproxy:snapshot-backlog:quarantine:meta"].len();
+        let order_len = st.lists["dbproxy:snapshot-backlog:quarantine:order"].len();
+        assert_eq!(payload_len, 1);
+        assert_eq!(meta_len, 1);
+        assert_eq!(order_len, 1);
+    }
+
+    #[tokio::test]
+    async fn claim_multi_with_quarantined_reports_claim_time_quarantined_corrupt_entries() {
+        let (url, state) = start_stateful_redis(false).await;
+        let backlog = RedisSnapshotBacklog::connect(&url).await.unwrap();
+
+        {
+            let mut st = state.lock().unwrap();
+            st.strings.insert(
+                "dbproxy:snapshot-backlog:entry:6:player:9:corrupt-1".to_string(),
+                b"\0Q1:bad-seq:corrupt".to_vec(),
+            );
+            st.zsets
+                .entry("dbproxy:snapshot-backlog:pending".to_string())
+                .or_default()
+                .insert("6:player:9:corrupt-1".to_string(), 1);
+        }
+
+        let (leases, claim_quarantined) = backlog
+            .claim_multi_with_quarantined(30_000, 10)
+            .await
+            .unwrap();
+        assert!(leases.is_empty());
+        assert_eq!(claim_quarantined, vec![SnapshotBacklogAck::Removed]);
+        assert_eq!(backlog.stats().await.unwrap().quarantined, 1);
     }
 }

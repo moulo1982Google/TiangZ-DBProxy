@@ -49,6 +49,5 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
       - name: 审计 npm 依赖
         run: npm audit --audit-level=high
