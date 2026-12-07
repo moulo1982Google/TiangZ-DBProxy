@@ -116,7 +116,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          # Node 24.22.3's `--experimental-test-coverage` throws `ERR_SOURCE_MAP_CORRUPT` on tsc source maps; 24.21.0 works cleanly.
+          node-version: "24.21.0"
           cache: npm
       - run: npm ci
       - run: npm run build:typescript
