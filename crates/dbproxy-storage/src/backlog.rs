@@ -1702,4 +1702,52 @@ mod entry_format_tests {
             );
         }
     }
+
+    #[test]
+    fn bincode_request_id_end_handles_varints_and_malformed_prefixes() {
+        assert_eq!(bincode_request_id_end(&[]), None);
+        assert_eq!(bincode_request_id_end(&[1]), None);
+        assert_eq!(bincode_request_id_end(&[0, 1]), None);
+        assert_eq!(bincode_request_id_end(&[2, b'a', b'b', 0]), Some(3));
+        // 251 (u16 LE) truncated & valid & id_len == 0 & overflow
+        assert_eq!(bincode_request_id_end(&[251, 1, 0]), None);
+        assert_eq!(bincode_request_id_end(&[251, 0, 0, 1]), None);
+        let mut u16_encoded = vec![251, 4, 1]; // 260 LE
+        u16_encoded.extend_from_slice(&[b'x'; 260]);
+        assert_eq!(bincode_request_id_end(&u16_encoded), Some(263));
+        // 252 (u32 LE) truncated & valid
+        assert_eq!(bincode_request_id_end(&[252, 1, 0, 0, 0]), None);
+        let mut u32_encoded = vec![252, 2, 0, 0, 0];
+        u32_encoded.extend_from_slice(b"ab");
+        assert_eq!(bincode_request_id_end(&u32_encoded), Some(7));
+        // 253 unsupported varint
+        assert_eq!(bincode_request_id_end(&[253, 1, 0, 0, 0, 0, 0, 0, 0]), None);
+
+        let mut long_id_write = write();
+        long_id_write.request_id = "k".repeat(260);
+        let fp = snapshot_write_fingerprint(&long_id_write).unwrap();
+        assert_eq!(fp.len(), 40);
+    }
+
+    #[test]
+    fn decode_claimed_tuple_reports_corrupt_bincode_and_member_mismatch() {
+        let err = RedisSnapshotBacklog::decode_claimed_tuple(
+            "m-corrupt".into(),
+            "1".into(),
+            b"not-valid-bincode".to_vec(),
+        )
+        .unwrap_err();
+        assert!(err.request_id.is_none());
+
+        let w = write();
+        let encoded = RedisSnapshotBacklog::encode(&w).unwrap();
+        let mismatch = RedisSnapshotBacklog::decode_claimed_tuple(
+            "wrong:member:name".into(),
+            "2".into(),
+            encoded,
+        )
+        .unwrap_err();
+        assert_eq!(mismatch.request_id.as_deref(), Some("request-1"));
+        assert!(matches!(mismatch.error, StorageError::BacklogProtocol(_)));
+    }
 }

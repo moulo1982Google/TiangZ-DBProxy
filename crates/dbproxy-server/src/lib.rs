@@ -4370,4 +4370,280 @@ mod tests {
         );
         assert!(rendered.contains("dbproxy_backlog_polls_total{result=\"failure\"} 1"));
     }
+
+    #[test]
+    fn classify_accept_error_covers_os_and_kind_branches() {
+        #[cfg(unix)]
+        {
+            for code in [libc::ENOMEM, libc::ENFILE, libc::EMFILE, libc::ENOBUFS] {
+                assert!(matches!(
+                    classify_accept_error(&io::Error::from_raw_os_error(code)),
+                    AcceptErrorAction::Backoff
+                ));
+            }
+            for code in [
+                libc::ECONNABORTED,
+                libc::ECONNRESET,
+                libc::ECONNREFUSED,
+                libc::EINTR,
+                libc::ETIMEDOUT,
+                libc::EPROTO,
+                libc::ENOPROTOOPT,
+                libc::EHOSTDOWN,
+                libc::EHOSTUNREACH,
+                libc::EOPNOTSUPP,
+                libc::ENETDOWN,
+                libc::ENETUNREACH,
+            ] {
+                assert!(matches!(
+                    classify_accept_error(&io::Error::from_raw_os_error(code)),
+                    AcceptErrorAction::RetryImmediately
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            assert!(matches!(
+                classify_accept_error(&io::Error::from_raw_os_error(libc::ENONET)),
+                AcceptErrorAction::RetryImmediately
+            ));
+            assert!(matches!(
+                classify_accept_error(&io::Error::from_raw_os_error(libc::EBADF)),
+                AcceptErrorAction::Permanent
+            ));
+        }
+
+        #[cfg(windows)]
+        {
+            for code in [10024, 10055] {
+                assert!(matches!(
+                    classify_accept_error(&io::Error::from_raw_os_error(code)),
+                    AcceptErrorAction::Backoff
+                ));
+            }
+            for code in [
+                10004, 10035, 10050, 10051, 10052, 10053, 10054, 10060, 10061, 10064, 10065, 11002,
+            ] {
+                assert!(matches!(
+                    classify_accept_error(&io::Error::from_raw_os_error(code)),
+                    AcceptErrorAction::RetryImmediately
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn is_read_only_response_body_and_ordering_limits_cover_all_variants() {
+        let record = wire::RecordKey {
+            namespace: "player".to_string(),
+            key: "1".to_string(),
+        };
+        let write = wire::SaveSnapshotRequest {
+            request_id: "r".to_string(),
+            record: Some(record.clone()),
+            schema: "s".to_string(),
+            schema_version: 1,
+            payload: Vec::new(),
+            expected_revision: None,
+            updated_at_unix_ms: 1,
+        };
+        let tx_write = wire::TransactionalRecordWrite {
+            record: Some(record.clone()),
+            schema: "s".to_string(),
+            schema_version: 1,
+            expected_revision: 0,
+            payload: Vec::new(),
+            updated_at_unix_ms: 1,
+        };
+
+        let read_responses = [
+            wire::response_envelope::Body::LoadSnapshot(wire::LoadSnapshotResponse {
+                snapshot: None,
+            }),
+            wire::response_envelope::Body::LoadMultiSnapshot(wire::LoadMultiSnapshotResponse {
+                entries: Vec::new(),
+            }),
+            wire::response_envelope::Body::LoadTransaction(wire::LoadTransactionResponse {
+                receipt: None,
+            }),
+            wire::response_envelope::Body::LoadMultiTransaction(
+                wire::LoadMultiTransactionResponse { receipt: None },
+            ),
+            wire::response_envelope::Body::LoadTrade(wire::LoadTradeResponse { trade: None }),
+            wire::response_envelope::Body::LoadTradeTransaction(
+                wire::LoadTradeTransactionResponse { receipt: None },
+            ),
+        ];
+        for body in &read_responses {
+            assert!(is_read_only_response_body(body));
+        }
+        let write_responses = [
+            wire::response_envelope::Body::SaveSnapshot(wire::SaveSnapshotResponse {
+                disposition: 1,
+                revision: 1,
+            }),
+            wire::response_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotResponse {
+                entries: Vec::new(),
+            }),
+            wire::response_envelope::Body::EnqueueSnapshot(wire::EnqueueSnapshotResponse {
+                accepted: true,
+            }),
+            wire::response_envelope::Body::EnqueueMultiSnapshot(
+                wire::EnqueueMultiSnapshotResponse {
+                    entries: Vec::new(),
+                },
+            ),
+            wire::response_envelope::Body::ApplyTransaction(wire::ApplyTransactionResponse {
+                disposition: 1,
+                new_revision: 1,
+                result: Vec::new(),
+            }),
+            wire::response_envelope::Body::ApplyMultiTransaction(
+                wire::ApplyMultiTransactionResponse {
+                    disposition: 1,
+                    records: Vec::new(),
+                    result: Vec::new(),
+                },
+            ),
+            wire::response_envelope::Body::CommitRecords(wire::ApplyMultiTransactionResponse {
+                disposition: 1,
+                records: Vec::new(),
+                result: Vec::new(),
+            }),
+            wire::response_envelope::Body::ApplyTradeTransaction(
+                wire::ApplyTradeTransactionResponse {
+                    disposition: 1,
+                    receipt: None,
+                },
+            ),
+        ];
+        for body in &write_responses {
+            assert!(!is_read_only_response_body(body));
+        }
+
+        assert!(request_exceeds_ordering_limits(None));
+        assert!(request_exceeds_ordering_limits(Some(
+            &wire::request_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotRequest {
+                writes: vec![write.clone(); MAX_BATCH_SNAPSHOT_WRITES + 1],
+            })
+        )));
+        assert!(request_exceeds_ordering_limits(Some(
+            &wire::request_envelope::Body::EnqueueMultiSnapshot(
+                wire::EnqueueMultiSnapshotRequest {
+                    writes: vec![write; MAX_BATCH_SNAPSHOT_WRITES + 1],
+                }
+            )
+        )));
+        assert!(request_exceeds_ordering_limits(Some(
+            &wire::request_envelope::Body::ApplyMultiTransaction(
+                wire::ApplyMultiTransactionRequest {
+                    operation_id: "op".to_string(),
+                    writes: vec![tx_write.clone(); MAX_TRANSACTION_RECORDS + 1],
+                    result: Vec::new(),
+                }
+            )
+        )));
+        assert!(request_exceeds_ordering_limits(Some(
+            &wire::request_envelope::Body::CommitRecords(wire::CommitRecordsRequest {
+                operation_id: "op".to_string(),
+                writes: vec![tx_write],
+                result: Vec::new(),
+                appends: Vec::new(),
+                outbox_events: vec![wire::OutboxEvent::default(); MAX_OUTBOX_EVENTS + 1],
+            })
+        )));
+        assert!(!request_exceeds_ordering_limits(Some(
+            &wire::request_envelope::Body::LoadSnapshot(wire::LoadSnapshotRequest {
+                record: Some(record),
+                allow_stale: false,
+                min_revision: None,
+            })
+        )));
+    }
+
+    #[test]
+    fn backend_error_permanent_classification_covers_core_and_storage_variants() {
+        let rec = RecordKey::new("player", "1").unwrap();
+        for permanent in [
+            BackendError::Core(StoreError::InvalidKey("bad")),
+            BackendError::Core(StoreError::InvalidField("bad")),
+            BackendError::Core(StoreError::EmptyRequestId),
+            BackendError::Core(StoreError::QueuedSnapshotRequiresUnconditionalWrite {
+                record: rec.clone(),
+            }),
+            BackendError::Core(StoreError::IdempotencyConflict {
+                request_id: "r".into(),
+            }),
+            BackendError::Core(StoreError::RevisionExhausted {
+                record: rec.clone(),
+            }),
+            BackendError::Storage(StorageError::TimestampTooLarge {
+                record: rec.clone(),
+            }),
+            BackendError::Storage(StorageError::RevisionTooLarge {
+                record: rec.clone(),
+            }),
+            BackendError::Storage(StorageError::SchemaVersionTooLarge { record: rec }),
+        ] {
+            assert!(
+                permanent.is_permanent_backlog_item_error(),
+                "expected permanent: {permanent:?}"
+            );
+        }
+        assert!(
+            !BackendError::Core(StoreError::FlushQueueFull { capacity: 1 })
+                .is_permanent_backlog_item_error()
+        );
+        assert!(
+            !BackendError::Storage(StorageError::InvalidBacklogLease)
+                .is_permanent_backlog_item_error()
+        );
+        assert!(!BackendError::Worker("boom".into()).is_permanent_backlog_item_error());
+    }
+
+    #[cfg(not(feature = "acceptance-trace"))]
+    #[tokio::test]
+    async fn write_responses_returns_timeout_when_peer_stalls_socket() {
+        let (_client_keep_unread, (server_stream, _addr)) = connected_pair().await;
+        let (_read_half, write_half) = server_stream.into_split();
+        let (tx, rx) = mpsc::channel(64);
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let huge = wire::ServerFrame {
+            body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                rpc_id: 1,
+                error: None,
+                body: Some(wire::response_envelope::Body::LoadSnapshot(
+                    wire::LoadSnapshotResponse {
+                        snapshot: Some(wire::SnapshotEnvelope {
+                            record: Some(wire::RecordKey {
+                                namespace: "player".into(),
+                                key: "stall".into(),
+                            }),
+                            schema: "s".into(),
+                            schema_version: 1,
+                            revision: 1,
+                            payload: vec![b'z'; 1_000_000],
+                            updated_at_unix_ms: 1,
+                        }),
+                    },
+                )),
+            })),
+        };
+        for _ in 0..64 {
+            tx.send(huge.clone()).await.unwrap();
+        }
+        drop(tx);
+        let err = write_responses(
+            write_half,
+            rx,
+            2_000_000,
+            Duration::from_millis(50),
+            closed_tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::Io(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut
+        ));
+        assert!(*closed_rx.borrow());
+    }
 }

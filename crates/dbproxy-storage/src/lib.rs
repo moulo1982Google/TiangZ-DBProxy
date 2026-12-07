@@ -5911,4 +5911,93 @@ mod tests {
         }
         assert_eq!(param_count, 7);
     }
+
+    #[test]
+    fn storage_error_permanent_and_data_exception_classification() {
+        let rec = RecordKey::new("player", "1").unwrap();
+        assert!(!StorageError::InvalidBacklogLease.is_data_exception());
+        for err in [
+            StorageError::Core(StoreError::InvalidKey("k")),
+            StorageError::Core(StoreError::InvalidField("f")),
+            StorageError::Core(StoreError::EmptyRequestId),
+            StorageError::Core(StoreError::QueuedSnapshotRequiresUnconditionalWrite {
+                record: rec.clone(),
+            }),
+            StorageError::Core(StoreError::IdempotencyConflict {
+                request_id: "r".into(),
+            }),
+            StorageError::Core(StoreError::RevisionExhausted {
+                record: rec.clone(),
+            }),
+            StorageError::TimestampTooLarge {
+                record: rec.clone(),
+            },
+            StorageError::RevisionTooLarge {
+                record: rec.clone(),
+            },
+            StorageError::SchemaVersionTooLarge { record: rec },
+        ] {
+            assert!(err.is_permanent_backlog_item_error());
+        }
+        assert!(!StorageError::InvalidBacklogLease.is_permanent_backlog_item_error());
+    }
+
+    #[test]
+    fn cache_decode_lookup_handles_malformed_embedded_headers_and_lookup_shapes() {
+        // Wrong MGET length
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[None, None]),
+            Err(StorageError::CacheProtocol(_))
+        ));
+        // Missing value + negative marker vs total miss
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[None, None, Some(b"1".to_vec())]).unwrap(),
+            CacheLookup::Negative
+        ));
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[None, None, None]).unwrap(),
+            CacheLookup::Miss
+        ));
+
+        let snap = SnapshotEnvelope {
+            record: RecordKey::new("player", "cache-edge").unwrap(),
+            schema: "s".into(),
+            schema_version: 1,
+            revision: Revision(7),
+            payload: vec![1, 2, 3],
+            updated_at_unix_ms: 42,
+        };
+        let bincode = bincode::serde::encode_to_vec(&snap, bincode::config::standard()).unwrap();
+
+        // Embedded \0R1: header (fresh vs stale)
+        let mut embedded = Vec::from(*b"\0R1:00000000000000000007:");
+        embedded.extend_from_slice(&bincode);
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[Some(embedded.clone()), Some(b"1".to_vec()), None]).unwrap(),
+            CacheLookup::Fresh(ref decoded) if decoded == &snap
+        ));
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[Some(embedded), None, None]).unwrap(),
+            CacheLookup::Stale(ref decoded) if decoded == &snap
+        ));
+
+        // Legacy raw bincode
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[Some(bincode.clone()), Some(b"1".to_vec()), None]).unwrap(),
+            CacheLookup::Fresh(ref decoded) if decoded == &snap
+        ));
+
+        // Malformed headers fall through to bincode decode -> StorageError::Codec
+        for bad in [
+            b"\0R1:short".to_vec(),
+            [b"\0R1:00000000000000000007;".as_slice(), bincode.as_slice()].concat(),
+            [b"\0R1:0000000000000000000x:".as_slice(), bincode.as_slice()].concat(),
+            b"\0R1:00000000000000000007:not-bincode".to_vec(),
+        ] {
+            assert!(matches!(
+                RedisSnapshotCache::decode_lookup(&[Some(bad), Some(b"1".to_vec()), None]),
+                Err(StorageError::Codec(_))
+            ));
+        }
+    }
 }

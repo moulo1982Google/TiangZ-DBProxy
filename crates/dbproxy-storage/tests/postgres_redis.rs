@@ -2469,3 +2469,137 @@ async fn idempotency_backfill_sql_handles_empty_table_byte_budget_pages_and_over
         .await;
     let () = test_result;
 }
+
+#[tokio::test]
+#[ignore = "需要本机 PostgreSQL 和 Redis；使用 --ignored 显式运行"]
+async fn claim_and_claim_multi_quarantine_corrupt_redis_entries_and_skip_invalid_batch_saves() {
+    let postgres_url =
+        std::env::var("DBPROXY_POSTGRES_URL").expect("DBPROXY_POSTGRES_URL must be set");
+    let redis_url = std::env::var("DBPROXY_REDIS_URL").expect("DBPROXY_REDIS_URL must be set");
+    let suffix = test_suffix();
+    let schema_name = format!("corrupt_quarantine_{}", suffix.replace('-', "_"));
+
+    let (admin_sql, admin_conn) = tokio_postgres::connect(&postgres_url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = admin_conn.await;
+    });
+    admin_sql
+        .execute(&format!("CREATE SCHEMA {schema_name}"), &[])
+        .await
+        .unwrap();
+    let isolated_pg_url =
+        if postgres_url.starts_with("postgres://") || postgres_url.starts_with("postgresql://") {
+            let sep = if postgres_url.contains('?') { '&' } else { '?' };
+            format!("{postgres_url}{sep}options=-c%20search_path%3D{schema_name}")
+        } else {
+            format!("{postgres_url} options='-c search_path={schema_name}'")
+        };
+
+    async {
+        let mut store = PostgresSnapshotStore::connect(&isolated_pg_url)
+            .await
+            .unwrap();
+        let backlog = RedisSnapshotBacklog::connect(&redis_url).await.unwrap();
+        let mut raw_redis = redis::Client::open(redis_url.as_str())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+
+        // 1. Corrupt bincode entry claimed & quarantined by single `claim`.
+        let corrupt_rec = RecordKey::new(format!("corrupt-single-{suffix}"), "1").unwrap();
+        let corrupt_member = RedisSnapshotBacklog::member(&corrupt_rec);
+        let corrupt_entry_key = format!("dbproxy:snapshot-backlog:entry:{corrupt_member}");
+        let _: () = redis::cmd("SET")
+            .arg(&corrupt_entry_key)
+            .arg(b"corrupt-bytes".as_slice())
+            .query_async(&mut raw_redis)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg("dbproxy:snapshot-backlog:pending")
+            .arg(1_i64)
+            .arg(&corrupt_member)
+            .query_async(&mut raw_redis)
+            .await
+            .unwrap();
+
+        // Single claim must quarantine the corrupt entry and return None when nothing else is pending.
+        let claimed = backlog.claim(10_000).await.unwrap();
+        assert!(claimed.is_none());
+
+        // 2. Mix 1 valid write + 1 member-mismatched corrupt entry for `claim_multi_with_quarantined`.
+        let valid_rec = RecordKey::new(format!("valid-sib-{suffix}"), "1").unwrap();
+        let mismatch_rec = RecordKey::new(format!("mismatch-sib-{suffix}"), "2").unwrap();
+        let valid_write = SnapshotWrite {
+            request_id: format!("req-valid-{suffix}"),
+            record: valid_rec.clone(),
+            schema: "player.snapshot".to_string(),
+            schema_version: 1,
+            payload: b"healthy-sibling".to_vec(),
+            expected_revision: None,
+            updated_at_unix_ms: 100,
+        };
+        backlog.enqueue(valid_write.clone()).await.unwrap();
+
+        // Store `valid_write`'s encoded bytes under `mismatch_rec`'s member slot.
+        let valid_encoded: Vec<u8> = redis::cmd("GET")
+            .arg(format!(
+                "dbproxy:snapshot-backlog:entry:{}",
+                RedisSnapshotBacklog::member(&valid_rec)
+            ))
+            .query_async(&mut raw_redis)
+            .await
+            .unwrap();
+        let mismatch_member = RedisSnapshotBacklog::member(&mismatch_rec);
+        let _: () = redis::cmd("SET")
+            .arg(format!("dbproxy:snapshot-backlog:entry:{mismatch_member}"))
+            .arg(valid_encoded)
+            .query_async(&mut raw_redis)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg("dbproxy:snapshot-backlog:pending")
+            .arg(2_i64)
+            .arg(&mismatch_member)
+            .query_async(&mut raw_redis)
+            .await
+            .unwrap();
+
+        let (leases, quarantined) = backlog
+            .claim_multi_with_quarantined(10_000, 16)
+            .await
+            .unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].request.record, valid_rec);
+        assert_eq!(quarantined.len(), 1);
+
+        // 3. Exercise `save_queued_batch` mixing invalid entry (`prepared[i] = None`) and valid entry.
+        let invalid_write = SnapshotWrite {
+            request_id: format!("req-bad-ts-{suffix}"),
+            record: RecordKey::new(format!("bad-ts-{suffix}"), "9").unwrap(),
+            schema: "player.snapshot".to_string(),
+            schema_version: 1,
+            payload: b"bad".to_vec(),
+            expected_revision: None,
+            updated_at_unix_ms: (i64::MAX as u64) + 1,
+        };
+        let batch_outcomes = store
+            .save_queued_batch(
+                &[invalid_write, leases[0].request.clone()],
+                &[0, leases[0].fence_sequence.unwrap_or(1)],
+            )
+            .await
+            .unwrap();
+        assert!(batch_outcomes[0].is_err());
+        assert!(batch_outcomes[1].is_ok());
+        backlog.ack(&leases[0]).await.unwrap();
+    }
+    .await;
+
+    let _ = admin_sql
+        .execute(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"), &[])
+        .await;
+}

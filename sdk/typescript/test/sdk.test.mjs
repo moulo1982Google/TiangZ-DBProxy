@@ -873,3 +873,158 @@ test("Save and SaveMulti validate disposition, non-zero revision, and expectedRe
   const batchSaved = await okClient.SaveMulti([unconditional]);
   assert.deepEqual(batchSaved, [{ ok: true, result: { disposition: "applied", revision: 9n } }]);
 });
+
+test("SDK validates remaining RPC branches, empty lookups, and supplementary UTF-16 surrogates", async () => {
+  const validRecord = { namespace: "player", key: "1001" };
+  const badClient = new DbProxyClient({
+    applyTransaction: async () => ({
+      disposition: "invalid",
+      newRevision: 1n,
+      result: new Uint8Array(),
+    }),
+    loadTransaction: async () => undefined,
+    applyMultiTransaction: async () => ({
+      disposition: "invalid",
+      records: [{ record: validRecord, newRevision: 1n }],
+      result: new Uint8Array(),
+    }),
+    loadMultiTransaction: async () => undefined,
+    loadTrade: async () => undefined,
+    applyTradeTransaction: async () => ({
+      disposition: "invalid",
+      receipt: {
+        operationId: "trade-op",
+        tradeId: "trade-1",
+        newTradeVersion: 1n,
+        state: "escrowed",
+        records: [{ record: validRecord, newRevision: 1n }],
+        ledgerPostingIds: [],
+        outboxEventIds: [],
+        result: new Uint8Array(),
+      },
+    }),
+    loadTradeTransaction: async () => undefined,
+    saveMulti: async () => [{ ok: true, result: { disposition: "bogus", revision: 1n } }],
+  });
+
+  await assert.rejects(
+    () => badClient.ApplyTransaction({
+      operationId: "tx-1",
+      record: validRecord,
+      schema: "s",
+      schemaVersion: 1,
+      expectedRevision: 0n,
+      payload: new Uint8Array([1]),
+      result: new Uint8Array(),
+      updatedAtUnixMs: 1n,
+    }),
+    /disposition/,
+  );
+  assert.equal(await badClient.LoadTransaction("tx-1", validRecord), undefined);
+  await assert.rejects(
+    () => badClient.ApplyMultiTransaction({
+      operationId: "mtx-1",
+      writes: [{
+        record: validRecord,
+        schema: "s",
+        schemaVersion: 1,
+        expectedRevision: 0n,
+        payload: new Uint8Array([1]),
+        updatedAtUnixMs: 1n,
+      }],
+      result: new Uint8Array(),
+    }),
+    /disposition/,
+  );
+  assert.equal(await badClient.LoadMultiTransaction("mtx-1", [validRecord]), undefined);
+  assert.equal(await badClient.LoadTrade("trade-1"), undefined);
+  await assert.rejects(
+    () => badClient.ApplyTradeTransaction({
+      operationId: "trade-op",
+      transition: {
+        tradeId: "trade-1",
+        expectedVersion: 0n,
+        nextState: "escrowed",
+        payload: new Uint8Array(),
+        updatedAtUnixMs: 1n,
+      },
+      writes: [{
+        record: validRecord,
+        schema: "s",
+        schemaVersion: 1,
+        expectedRevision: 0n,
+        payload: new Uint8Array(),
+        updatedAtUnixMs: 1n,
+      }],
+      ledgerPostings: [],
+      outboxEvents: [],
+      result: new Uint8Array(),
+    }),
+    /disposition/,
+  );
+  assert.equal(await badClient.LoadTradeTransaction("trade-op", "trade-1"), undefined);
+  await assert.rejects(
+    () => badClient.SaveMulti([{
+      requestId: "r-1",
+      record: validRecord,
+      schema: "s",
+      schemaVersion: 1,
+      payload: new Uint8Array(),
+      updatedAtUnixMs: 1n,
+    }]),
+    /disposition/,
+  );
+
+  // Valid LoadMultiTransaction, LoadTrade, and LoadTradeTransaction lookups + identity mismatch + 4-byte emoji UTF-8 sizing.
+  const emojiKey = "player-\ud83d\ude00";
+  const goodClient = new DbProxyClient({
+    load: async () => undefined,
+    loadMultiTransaction: async () => ({
+      operationId: "mtx-ok",
+      records: [{ record: { namespace: "player", key: emojiKey }, newRevision: 3n }],
+      result: new Uint8Array([1, 2]),
+    }),
+    loadTrade: async () => ({
+      tradeId: "trade-ok",
+      version: 2n,
+      state: "escrowed",
+      payload: new Uint8Array([3, 4]),
+      updatedAtUnixMs: 1n,
+    }),
+    loadTradeTransaction: async () => ({
+      operationId: "ttx-ok",
+      tradeId: "trade-ok",
+      newTradeVersion: 2n,
+      state: "escrowed",
+      records: [{ record: validRecord, newRevision: 2n }],
+      ledgerPostingIds: [],
+      outboxEventIds: [],
+      result: new Uint8Array([5]),
+    }),
+  });
+  const loadedMulti = await goodClient.LoadMultiTransaction("mtx-ok", [{ namespace: "player", key: emojiKey }]);
+  assert.equal(loadedMulti?.records[0].record.key, emojiKey);
+  assert.deepEqual([...loadedMulti.result], [1, 2]);
+  const loadedTrade = await goodClient.LoadTrade("trade-ok");
+  assert.equal(loadedTrade?.tradeId, "trade-ok");
+  const loadedTradeTx = await goodClient.LoadTradeTransaction("ttx-ok", "trade-ok");
+  assert.equal(loadedTradeTx?.operationId, "ttx-ok");
+  await goodClient.Load({ namespace: "player", key: emojiKey });
+
+  const wrongTradeTxClient = new DbProxyClient({
+    loadTradeTransaction: async () => ({
+      operationId: "ttx-other",
+      tradeId: "trade-ok",
+      newTradeVersion: 2n,
+      state: "escrowed",
+      records: [{ record: validRecord, newRevision: 2n }],
+      ledgerPostingIds: [],
+      outboxEventIds: [],
+      result: new Uint8Array(),
+    }),
+  });
+  await assert.rejects(
+    () => wrongTradeTxClient.LoadTradeTransaction("ttx-ok", "trade-ok"),
+    /identity/,
+  );
+});

@@ -1333,3 +1333,607 @@ async fn sent_read_only_request_preserves_explicit_fallback_rejection() {
         b_task.abort();
     }
 }
+
+#[test]
+fn is_mutating_request_classifies_all_14_rpc_variants() {
+    let record = wire::RecordKey {
+        namespace: "ns".to_string(),
+        key: "k".to_string(),
+    };
+    let write = wire::SaveSnapshotRequest {
+        request_id: "r".to_string(),
+        record: Some(record.clone()),
+        schema: "s".to_string(),
+        schema_version: 1,
+        payload: Vec::new(),
+        expected_revision: None,
+        updated_at_unix_ms: 1,
+    };
+    let read_bodies = [
+        wire::request_envelope::Body::LoadSnapshot(wire::LoadSnapshotRequest {
+            record: Some(record.clone()),
+            allow_stale: false,
+            min_revision: None,
+        }),
+        wire::request_envelope::Body::LoadMultiSnapshot(wire::LoadMultiSnapshotRequest {
+            records: vec![record.clone()],
+            allow_stale: false,
+            min_revisions: Vec::new(),
+        }),
+        wire::request_envelope::Body::LoadTransaction(wire::LoadTransactionRequest {
+            operation_id: "op".to_string(),
+            record: Some(record.clone()),
+        }),
+        wire::request_envelope::Body::LoadMultiTransaction(wire::LoadMultiTransactionRequest {
+            operation_id: "op".to_string(),
+            records: vec![record.clone()],
+        }),
+        wire::request_envelope::Body::LoadTrade(wire::LoadTradeRequest {
+            trade_id: "t".to_string(),
+        }),
+        wire::request_envelope::Body::LoadTradeTransaction(wire::LoadTradeTransactionRequest {
+            operation_id: "op".to_string(),
+            trade_id: "t".to_string(),
+        }),
+    ];
+    for body in &read_bodies {
+        assert!(!is_mutating_request(body), "expected read-only: {body:?}");
+    }
+    let write_bodies = [
+        wire::request_envelope::Body::SaveSnapshot(write.clone()),
+        wire::request_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotRequest {
+            writes: vec![write.clone()],
+        }),
+        wire::request_envelope::Body::EnqueueSnapshot(wire::EnqueueSnapshotRequest {
+            write: Some(write.clone()),
+        }),
+        wire::request_envelope::Body::EnqueueMultiSnapshot(wire::EnqueueMultiSnapshotRequest {
+            writes: vec![write],
+        }),
+        wire::request_envelope::Body::ApplyTransaction(wire::ApplyTransactionRequest {
+            operation_id: "op".to_string(),
+            record: Some(record.clone()),
+            schema: "s".to_string(),
+            schema_version: 1,
+            expected_revision: 0,
+            payload: Vec::new(),
+            result: Vec::new(),
+            updated_at_unix_ms: 1,
+        }),
+        wire::request_envelope::Body::ApplyMultiTransaction(wire::ApplyMultiTransactionRequest {
+            operation_id: "op".to_string(),
+            writes: Vec::new(),
+            result: Vec::new(),
+        }),
+        wire::request_envelope::Body::ApplyTradeTransaction(wire::ApplyTradeTransactionRequest {
+            operation_id: "op".to_string(),
+            transition: None,
+            writes: Vec::new(),
+            ledger_postings: Vec::new(),
+            outbox_events: Vec::new(),
+            result: Vec::new(),
+        }),
+        wire::request_envelope::Body::CommitRecords(wire::CommitRecordsRequest {
+            operation_id: "op".to_string(),
+            writes: Vec::new(),
+            result: Vec::new(),
+            appends: Vec::new(),
+            outbox_events: Vec::new(),
+        }),
+    ];
+    for body in &write_bodies {
+        assert!(is_mutating_request(body), "expected mutating: {body:?}");
+    }
+}
+
+#[tokio::test]
+async fn client_rejects_mismatched_or_wrong_type_responses_across_all_rpc_methods() {
+    use std::collections::VecDeque;
+    use tiangz_dbproxy_core::{
+        CommitEffects, MultiRecordTransactionalWrite, TradeState, TradeTransaction,
+        TradeTransition, TransactionalRecordWrite, TransactionalWrite,
+    };
+
+    let scripted: Arc<std::sync::Mutex<VecDeque<Option<wire::response_envelope::Body>>>> =
+        Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    let scripted_srv = Arc::clone(&scripted);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _hello = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        write_message(
+            &mut stream,
+            &wire::ServerFrame {
+                body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                    supports_outbox_relay: true,
+                    accepted: true,
+                    error: None,
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        while let Ok(Some(frame)) =
+            read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES).await
+        {
+            let Some(wire::client_frame::Body::Request(req)) = frame.body else {
+                panic!("expected request");
+            };
+            let body = scripted_srv.lock().unwrap().pop_front().flatten();
+            write_message(
+                &mut stream,
+                &wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                        rpc_id: req.rpc_id,
+                        error: None,
+                        body,
+                    })),
+                },
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+        }
+    });
+
+    let observer = Arc::new(CandidateObserver::default());
+    let client = DbProxyClient::connect(candidate_config(vec![endpoint], observer))
+        .await
+        .unwrap();
+
+    let rec_a = RecordKey::new("ns", "a").unwrap();
+    let rec_b = RecordKey::new("ns", "b").unwrap();
+    let wrong_rec = RecordKey::new("ns", "wrong").unwrap();
+    let wire_a = wire::RecordKey::from(&rec_a);
+    let wire_wrong = wire::RecordKey::from(&wrong_rec);
+    let wrong_body = || {
+        Some(wire::response_envelope::Body::EnqueueSnapshot(
+            wire::EnqueueSnapshotResponse { accepted: true },
+        ))
+    };
+    let make_write = |rec: &RecordKey, expected_revision: Option<Revision>| SnapshotWrite {
+        request_id: format!("req-{}", rec.key),
+        record: rec.clone(),
+        schema: "s".to_string(),
+        schema_version: 1,
+        payload: vec![1],
+        expected_revision,
+        updated_at_unix_ms: 1,
+    };
+
+    // load: wrong type
+    scripted.lock().unwrap().push_back(wrong_body());
+    assert!(matches!(
+        client.load(&rec_a).await,
+        Err(ClientError::UnexpectedResponse(_))
+    ));
+
+    // load_multi: wrong type, wrong count, mismatched record
+    scripted.lock().unwrap().extend([
+        wrong_body(),
+        Some(wire::response_envelope::Body::LoadMultiSnapshot(
+            wire::LoadMultiSnapshotResponse { entries: vec![] },
+        )),
+        Some(wire::response_envelope::Body::LoadMultiSnapshot(
+            wire::LoadMultiSnapshotResponse {
+                entries: vec![wire::LoadMultiSnapshotEntry {
+                    snapshot: Some(wire::SnapshotEnvelope {
+                        record: Some(wire_wrong.clone()),
+                        schema: "s".into(),
+                        schema_version: 1,
+                        revision: 1,
+                        payload: vec![],
+                        updated_at_unix_ms: 1,
+                    }),
+                }],
+            },
+        )),
+    ]);
+    for _ in 0..3 {
+        assert!(matches!(
+            client.load_multi(std::slice::from_ref(&rec_a)).await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+
+    // save: wrong type, invalid disposition, zero revision, expected_revision mismatch
+    scripted.lock().unwrap().extend([
+        Some(wire::response_envelope::Body::LoadSnapshot(
+            wire::LoadSnapshotResponse { snapshot: None },
+        )),
+        Some(wire::response_envelope::Body::SaveSnapshot(
+            wire::SaveSnapshotResponse {
+                disposition: wire::WriteDisposition::Unspecified as i32,
+                revision: 1,
+            },
+        )),
+        Some(wire::response_envelope::Body::SaveSnapshot(
+            wire::SaveSnapshotResponse {
+                disposition: wire::WriteDisposition::Applied as i32,
+                revision: 0,
+            },
+        )),
+        Some(wire::response_envelope::Body::SaveSnapshot(
+            wire::SaveSnapshotResponse {
+                disposition: wire::WriteDisposition::Applied as i32,
+                revision: 2,
+            },
+        )),
+    ]);
+    for _ in 0..4 {
+        assert!(matches!(
+            client.save(make_write(&rec_a, Some(Revision::ZERO))).await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+
+    // save_multi: wrong type, wrong count, invalid entry shape (both None)
+    scripted.lock().unwrap().extend([
+        wrong_body(),
+        Some(wire::response_envelope::Body::SaveMultiSnapshot(
+            wire::SaveMultiSnapshotResponse { entries: vec![] },
+        )),
+        Some(wire::response_envelope::Body::SaveMultiSnapshot(
+            wire::SaveMultiSnapshotResponse {
+                entries: vec![wire::SaveMultiSnapshotEntry {
+                    result: None,
+                    error: None,
+                }],
+            },
+        )),
+    ]);
+    for _ in 0..3 {
+        assert!(matches!(
+            client
+                .save_multi(std::slice::from_ref(&make_write(
+                    &rec_a,
+                    Some(Revision::ZERO)
+                )))
+                .await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+
+    // enqueue_snapshot: wrong type, accepted=false; enqueue_multi_snapshot: wrong type, wrong count, invalid shape
+    scripted.lock().unwrap().extend([
+        Some(wire::response_envelope::Body::LoadSnapshot(
+            wire::LoadSnapshotResponse { snapshot: None },
+        )),
+        Some(wire::response_envelope::Body::EnqueueSnapshot(
+            wire::EnqueueSnapshotResponse { accepted: false },
+        )),
+        Some(wire::response_envelope::Body::LoadSnapshot(
+            wire::LoadSnapshotResponse { snapshot: None },
+        )),
+        Some(wire::response_envelope::Body::EnqueueMultiSnapshot(
+            wire::EnqueueMultiSnapshotResponse { entries: vec![] },
+        )),
+        Some(wire::response_envelope::Body::EnqueueMultiSnapshot(
+            wire::EnqueueMultiSnapshotResponse {
+                entries: vec![wire::EnqueueMultiSnapshotEntry {
+                    accepted: false,
+                    error: None,
+                }],
+            },
+        )),
+    ]);
+    for _ in 0..2 {
+        assert!(matches!(
+            client.enqueue_snapshot(make_write(&rec_a, None)).await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+    for _ in 0..3 {
+        assert!(matches!(
+            client
+                .enqueue_multi_snapshot(std::slice::from_ref(&make_write(&rec_a, None)))
+                .await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+
+    // apply_transaction: wrong type, mismatched new_revision, invalid disposition
+    scripted.lock().unwrap().extend([
+        wrong_body(),
+        Some(wire::response_envelope::Body::ApplyTransaction(
+            wire::ApplyTransactionResponse {
+                disposition: wire::WriteDisposition::Applied as i32,
+                new_revision: 9,
+                result: vec![],
+            },
+        )),
+        Some(wire::response_envelope::Body::ApplyTransaction(
+            wire::ApplyTransactionResponse {
+                disposition: wire::WriteDisposition::Unspecified as i32,
+                new_revision: 1,
+                result: vec![],
+            },
+        )),
+    ]);
+    for _ in 0..3 {
+        let tx = TransactionalWrite {
+            operation_id: "tx-op".to_string(),
+            record: rec_a.clone(),
+            schema: "s".to_string(),
+            schema_version: 1,
+            expected_revision: Revision::ZERO,
+            payload: vec![1],
+            result: vec![],
+            updated_at_unix_ms: 1,
+        };
+        assert!(matches!(
+            client.apply_transaction(tx).await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+
+    // load_transaction: wrong type, missing record, identity mismatch (operation_id / new_revision=0)
+    scripted.lock().unwrap().extend([
+        wrong_body(),
+        Some(wire::response_envelope::Body::LoadTransaction(
+            wire::LoadTransactionResponse {
+                receipt: Some(wire::TransactionReceipt {
+                    operation_id: "tx-op".into(),
+                    record: None,
+                    new_revision: 1,
+                    result: vec![],
+                }),
+            },
+        )),
+        Some(wire::response_envelope::Body::LoadTransaction(
+            wire::LoadTransactionResponse {
+                receipt: Some(wire::TransactionReceipt {
+                    operation_id: "wrong-op".into(),
+                    record: Some(wire_a.clone()),
+                    new_revision: 1,
+                    result: vec![],
+                }),
+            },
+        )),
+        Some(wire::response_envelope::Body::LoadTransaction(
+            wire::LoadTransactionResponse {
+                receipt: Some(wire::TransactionReceipt {
+                    operation_id: "tx-op".into(),
+                    record: Some(wire_a.clone()),
+                    new_revision: 0,
+                    result: vec![],
+                }),
+            },
+        )),
+    ]);
+    for _ in 0..4 {
+        assert!(matches!(
+            client.load_transaction("tx-op", &rec_a).await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+
+    // apply_multi_transaction & commit_records: wrong type, missing record, mismatched record set, invalid disposition
+    let multi_req = || MultiRecordTransactionalWrite {
+        operation_id: "multi-op".to_string(),
+        writes: vec![TransactionalRecordWrite {
+            record: rec_a.clone(),
+            schema: "s".to_string(),
+            schema_version: 1,
+            expected_revision: Revision::ZERO,
+            payload: vec![1],
+            updated_at_unix_ms: 1,
+        }],
+        result: vec![],
+    };
+    scripted.lock().unwrap().extend([
+        wrong_body(),
+        Some(wire::response_envelope::Body::ApplyMultiTransaction(
+            wire::ApplyMultiTransactionResponse {
+                disposition: wire::WriteDisposition::Applied as i32,
+                records: vec![wire::MultiTransactionRecordReceipt {
+                    record: None,
+                    new_revision: 1,
+                }],
+                result: vec![],
+            },
+        )),
+        Some(wire::response_envelope::Body::ApplyMultiTransaction(
+            wire::ApplyMultiTransactionResponse {
+                disposition: wire::WriteDisposition::Applied as i32,
+                records: vec![wire::MultiTransactionRecordReceipt {
+                    record: Some(wire_wrong.clone()),
+                    new_revision: 1,
+                }],
+                result: vec![],
+            },
+        )),
+        Some(wire::response_envelope::Body::ApplyMultiTransaction(
+            wire::ApplyMultiTransactionResponse {
+                disposition: wire::WriteDisposition::Unspecified as i32,
+                records: vec![wire::MultiTransactionRecordReceipt {
+                    record: Some(wire_a.clone()),
+                    new_revision: 1,
+                }],
+                result: vec![],
+            },
+        )),
+        wrong_body(),
+        Some(wire::response_envelope::Body::CommitRecords(
+            wire::ApplyMultiTransactionResponse {
+                disposition: 999,
+                records: vec![wire::MultiTransactionRecordReceipt {
+                    record: Some(wire_a.clone()),
+                    new_revision: 1,
+                }],
+                result: vec![],
+            },
+        )),
+    ]);
+    for _ in 0..4 {
+        assert!(matches!(
+            client.apply_multi_transaction(multi_req()).await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            client
+                .commit_records(multi_req(), CommitEffects::default())
+                .await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+
+    // load_multi_transaction: wrong type, mismatched op_id, missing record, mismatched record set / new_revision=0
+    scripted.lock().unwrap().extend([
+        wrong_body(),
+        Some(wire::response_envelope::Body::LoadMultiTransaction(
+            wire::LoadMultiTransactionResponse {
+                receipt: Some(wire::MultiTransactionReceipt {
+                    operation_id: "other-op".into(),
+                    records: vec![wire::MultiTransactionRecordReceipt {
+                        record: Some(wire_a.clone()),
+                        new_revision: 1,
+                    }],
+                    result: vec![],
+                }),
+            },
+        )),
+        Some(wire::response_envelope::Body::LoadMultiTransaction(
+            wire::LoadMultiTransactionResponse {
+                receipt: Some(wire::MultiTransactionReceipt {
+                    operation_id: "multi-op".into(),
+                    records: vec![wire::MultiTransactionRecordReceipt {
+                        record: None,
+                        new_revision: 1,
+                    }],
+                    result: vec![],
+                }),
+            },
+        )),
+        Some(wire::response_envelope::Body::LoadMultiTransaction(
+            wire::LoadMultiTransactionResponse {
+                receipt: Some(wire::MultiTransactionReceipt {
+                    operation_id: "multi-op".into(),
+                    records: vec![wire::MultiTransactionRecordReceipt {
+                        record: Some(wire_a.clone()),
+                        new_revision: 0,
+                    }],
+                    result: vec![],
+                }),
+            },
+        )),
+    ]);
+    for _ in 0..4 {
+        assert!(matches!(
+            client
+                .load_multi_transaction("multi-op", std::slice::from_ref(&rec_a))
+                .await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+
+    // load_trade & apply_trade_transaction & load_trade_transaction
+    let trade_tx = || TradeTransaction {
+        operation_id: "trade-op".to_string(),
+        transition: TradeTransition {
+            trade_id: "trade-1".to_string(),
+            expected_version: Revision::ZERO,
+            expected_state: None,
+            next_state: TradeState::Escrowed,
+            payload: Vec::new(),
+            updated_at_unix_ms: 1,
+        },
+        writes: vec![TransactionalRecordWrite {
+            record: rec_b.clone(),
+            schema: "s".to_string(),
+            schema_version: 1,
+            expected_revision: Revision::ZERO,
+            payload: Vec::new(),
+            updated_at_unix_ms: 1,
+        }],
+        ledger_postings: Vec::new(),
+        outbox_events: Vec::new(),
+        result: Vec::new(),
+    };
+    scripted.lock().unwrap().extend([
+        wrong_body(),
+        Some(wire::response_envelope::Body::LoadTrade(
+            wire::LoadTradeResponse {
+                trade: Some(wire::TradeEnvelope {
+                    trade_id: "wrong-trade".into(),
+                    version: 1,
+                    state: wire::TradeState::Escrowed as i32,
+                    payload: vec![],
+                    updated_at_unix_ms: 1,
+                }),
+            },
+        )),
+        wrong_body(),
+        Some(wire::response_envelope::Body::ApplyTradeTransaction(
+            wire::ApplyTradeTransactionResponse {
+                disposition: wire::WriteDisposition::Applied as i32,
+                receipt: None,
+            },
+        )),
+        Some(wire::response_envelope::Body::ApplyTradeTransaction(
+            wire::ApplyTradeTransactionResponse {
+                disposition: wire::WriteDisposition::Unspecified as i32,
+                receipt: Some(wire::TradeReceipt {
+                    operation_id: "trade-op".into(),
+                    trade_id: "trade-1".into(),
+                    new_trade_version: 1,
+                    state: wire::TradeState::Escrowed as i32,
+                    records: vec![wire::MultiTransactionRecordReceipt {
+                        record: Some(wire::RecordKey::from(&rec_b)),
+                        new_revision: 1,
+                    }],
+                    ledger_posting_ids: vec![],
+                    outbox_event_ids: vec![],
+                    result: vec![],
+                }),
+            },
+        )),
+        wrong_body(),
+        Some(wire::response_envelope::Body::LoadTradeTransaction(
+            wire::LoadTradeTransactionResponse {
+                receipt: Some(wire::TradeReceipt {
+                    operation_id: "wrong-op".into(),
+                    trade_id: "trade-1".into(),
+                    new_trade_version: 1,
+                    state: wire::TradeState::Escrowed as i32,
+                    records: vec![wire::MultiTransactionRecordReceipt {
+                        record: Some(wire::RecordKey::from(&rec_b)),
+                        new_revision: 1,
+                    }],
+                    ledger_posting_ids: vec![],
+                    outbox_event_ids: vec![],
+                    result: vec![],
+                }),
+            },
+        )),
+    ]);
+    for _ in 0..2 {
+        assert!(matches!(
+            client.load_trade("trade-1").await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+    for _ in 0..3 {
+        assert!(matches!(
+            client.apply_trade_transaction(trade_tx()).await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            client.load_trade_transaction("trade-op", "trade-1").await,
+            Err(ClientError::UnexpectedResponse(_))
+        ));
+    }
+
+    server.abort();
+}

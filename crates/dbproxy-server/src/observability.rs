@@ -2109,6 +2109,46 @@ mod tests {
             .expect("observability server must stop within grace even with stalled client");
         drop(stalled);
     }
+
+    #[tokio::test]
+    async fn http_server_drops_connections_beyond_concurrency_limit() {
+        let metrics = Arc::new(DbProxyMetrics::default());
+        metrics.mark_ready();
+        let (shutdown, receiver) = watch::channel(false);
+        let server = ObservabilityServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&metrics),
+            "memory",
+            receiver,
+        )
+        .await
+        .unwrap();
+
+        let mut held = Vec::with_capacity(super::MAX_OBSERVABILITY_CONNECTIONS);
+        for _ in 0..super::MAX_OBSERVABILITY_CONNECTIONS {
+            held.push(TcpStream::connect(server.local_addr()).await.unwrap());
+        }
+        // Yield briefly so the accept loop acquires all 64 semaphore permits.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let mut rejected = TcpStream::connect(server.local_addr()).await.unwrap();
+        let _ = rejected
+            .write_all(b"GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut buf = Vec::new();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rejected.read_to_end(&mut buf),
+        )
+        .await
+        .expect("excess observability connection must be closed promptly");
+        assert!(matches!(res, Ok(0) | Err(_)));
+        assert!(buf.is_empty());
+
+        drop(held);
+        shutdown.send(true).unwrap();
+        server.stop().await;
+    }
 }
 #[cfg(test)]
 #[test]
