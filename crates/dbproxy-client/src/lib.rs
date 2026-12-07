@@ -1003,13 +1003,17 @@ impl DbProxyClient {
     where
         F: FnOnce(wire::ResponseEnvelope) -> Result<T, ClientError>,
     {
+        let mutating = is_mutating_request(&body);
         match self.call_attempt(body.clone(), &mut budget).await {
             Ok(response) => parse(response),
             Err(first_error) if is_reconnectable(&first_error) => {
-                // 仅按首次尝试是否已开始写帧判定“原写入结果未知”，不能被二次尝试在备用节点上的写帧状态污染。
-                // Gate unknown-outcome preservation strictly on whether the FIRST attempt started writing,
-                // so a definite rejection after writing on the fallback endpoint is never masked by `first_error`.
+                // 仅在“可能修改状态的写类请求且首次尝试已开始写帧”时，才需保留“原写入结果未知”语义；
+                // 只读请求或首次未发帧时，应如实透传备用节点的明确拒绝或响应错误。
+                // Only state-mutating requests that started writing on the first attempt have an
+                // unknown commit outcome; read-only requests and unsent first attempts must surface
+                // the fallback endpoint's explicit rejection verbatim.
                 let first_may_have_sent = budget.may_have_sent();
+                let first_write_may_have_sent = mutating && first_may_have_sent;
                 budget.check()?;
                 let reconnect_result = tokio::time::timeout_at(
                     budget.deadline,
@@ -1019,11 +1023,11 @@ impl DbProxyClient {
                 .map_err(|_| budget.timeout_error())?;
                 if let Err(reconnect_error) = reconnect_result {
                     budget.check()?;
-                    // 若首次尝试已开始写帧，禁止用任何候选节点的重连失败掩盖“原写入结果未知”语义。
-                    // Never mask an already-sent write's unknown outcome with any fallback candidate reconnect failure.
+                    // 若首次写类尝试已开始写帧，禁止用任何候选节点的重连失败掩盖“原写入结果未知”语义。
+                    // Never mask an already-sent mutating write's unknown outcome with a fallback reconnect failure.
                     return match reconnect_error {
                         ReconnectError::BudgetExhausted => Err(budget.timeout_error()),
-                        ReconnectError::Failed(_) if first_may_have_sent => Err(first_error),
+                        ReconnectError::Failed(_) if first_write_may_have_sent => Err(first_error),
                         ReconnectError::Failed(error) => Err(error),
                     };
                 }
@@ -1045,7 +1049,7 @@ impl DbProxyClient {
                                 | wire::ErrorCode::InvalidRequest,
                             ..
                         }),
-                    ) if first_may_have_sent => Err(first_error),
+                    ) if first_write_may_have_sent => Err(first_error),
                     Err(error) => Err(error),
                 }
             }
@@ -2179,6 +2183,25 @@ fn is_candidate_handshake_rejection(error: &ClientError) -> bool {
             ..
         }) | ClientError::UnexpectedResponse(_)
     )
+}
+
+fn is_mutating_request(body: &wire::request_envelope::Body) -> bool {
+    match body {
+        wire::request_envelope::Body::LoadSnapshot(_)
+        | wire::request_envelope::Body::LoadMultiSnapshot(_)
+        | wire::request_envelope::Body::LoadTransaction(_)
+        | wire::request_envelope::Body::LoadMultiTransaction(_)
+        | wire::request_envelope::Body::LoadTrade(_)
+        | wire::request_envelope::Body::LoadTradeTransaction(_) => false,
+        wire::request_envelope::Body::SaveSnapshot(_)
+        | wire::request_envelope::Body::SaveMultiSnapshot(_)
+        | wire::request_envelope::Body::EnqueueSnapshot(_)
+        | wire::request_envelope::Body::EnqueueMultiSnapshot(_)
+        | wire::request_envelope::Body::ApplyTransaction(_)
+        | wire::request_envelope::Body::ApplyMultiTransaction(_)
+        | wire::request_envelope::Body::ApplyTradeTransaction(_)
+        | wire::request_envelope::Body::CommitRecords(_) => true,
+    }
 }
 
 fn request_operation(body: &wire::request_envelope::Body) -> &'static str {

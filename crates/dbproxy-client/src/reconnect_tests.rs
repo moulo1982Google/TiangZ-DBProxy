@@ -1200,3 +1200,136 @@ async fn unsent_first_attempt_preserves_explicit_fallback_rejection() {
         b_task.abort();
     }
 }
+
+#[tokio::test]
+async fn sent_read_only_request_preserves_explicit_fallback_rejection() {
+    #[derive(Clone, Copy, Debug)]
+    enum FallbackRejection {
+        Remote(wire::ErrorCode),
+        MismatchedBody,
+    }
+
+    for rejection in [
+        FallbackRejection::Remote(wire::ErrorCode::InvalidRequest),
+        FallbackRejection::Remote(wire::ErrorCode::Unauthorized),
+        FallbackRejection::Remote(wire::ErrorCode::ProtocolMismatch),
+        FallbackRejection::MismatchedBody,
+    ] {
+        let a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_endpoint = a_listener.local_addr().unwrap().to_string();
+        let a_task = tokio::spawn(async move {
+            let (mut stream, _) = a_listener.accept().await.unwrap();
+            let _hello = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_message(
+                &mut stream,
+                &wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                        protocol_version: PROTOCOL_VERSION,
+                        protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                        supports_outbox_relay: true,
+                        accepted: true,
+                        error: None,
+                    })),
+                },
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            // Receive the read-only LoadSnapshot frame (`first_may_have_sent == true`) then drop TCP.
+            let _req = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(stream);
+        });
+
+        let b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_endpoint = b_listener.local_addr().unwrap().to_string();
+        let b_task = tokio::spawn(async move {
+            let (mut stream, _) = b_listener.accept().await.unwrap();
+            let _hello = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_message(
+                &mut stream,
+                &wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                        protocol_version: PROTOCOL_VERSION,
+                        protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
+                        supports_outbox_relay: true,
+                        accepted: true,
+                        error: None,
+                    })),
+                },
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            let frame = read_message::<_, wire::ClientFrame>(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            let Some(wire::client_frame::Body::Request(request)) = frame.body else {
+                panic!("expected LoadSnapshot request on fallback");
+            };
+            let reply = match rejection {
+                FallbackRejection::Remote(code) => wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                        rpc_id: request.rpc_id,
+                        error: Some(wire::RpcError {
+                            code: code as i32,
+                            message: "explicit read rejection on fallback".into(),
+                            ..Default::default()
+                        }),
+                        body: None,
+                    })),
+                },
+                FallbackRejection::MismatchedBody => wire::ServerFrame {
+                    body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                        rpc_id: request.rpc_id,
+                        error: None,
+                        body: Some(wire::response_envelope::Body::SaveSnapshot(
+                            wire::SaveSnapshotResponse {
+                                disposition: wire::WriteDisposition::Applied as i32,
+                                revision: 1,
+                            },
+                        )),
+                    })),
+                },
+            };
+            write_message(&mut stream, &reply, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .unwrap();
+        });
+
+        let observer = Arc::new(CandidateObserver::default());
+        let client =
+            DbProxyClient::connect(candidate_config(vec![a_endpoint, b_endpoint], observer))
+                .await
+                .unwrap();
+
+        let error = client
+            .load(&RecordKey::new("test", "read-fallback").unwrap())
+            .await
+            .unwrap_err();
+        match rejection {
+            FallbackRejection::Remote(expected_code) => assert!(
+                matches!(
+                    error,
+                    ClientError::Remote(RemoteError { code, .. }) if code == expected_code
+                ),
+                "read-only request after primary drop must surface fallback {expected_code:?}, not primary ConnectionClosed: {error:?}"
+            ),
+            FallbackRejection::MismatchedBody => assert!(
+                matches!(error, ClientError::UnexpectedResponse(_)),
+                "read-only request after primary drop must surface fallback UnexpectedResponse: {error:?}"
+            ),
+        }
+        a_task.abort();
+        b_task.abort();
+    }
+}
