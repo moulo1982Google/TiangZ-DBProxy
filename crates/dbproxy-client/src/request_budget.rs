@@ -41,6 +41,10 @@ impl RequestBudget {
         self.may_have_sent = true;
     }
 
+    pub(super) fn may_have_sent(&self) -> bool {
+        self.may_have_sent
+    }
+
     /// 仅整个逻辑操作从未写入时，才报告确定未发送。 / Reports definitely unsent only if no attempt of the logical operation started writing.
     pub(super) fn timeout_error(&self) -> ClientError {
         if self.may_have_sent {

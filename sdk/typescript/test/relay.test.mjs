@@ -19,9 +19,10 @@ test("generic envelope matches the shared Rust fixture without TextEncoder", asy
     assert.equal(event.topic, "dbproxy.relay.v1.game.1");
     assert.throws(() => CreateOutboxEvent({ ...input, producer: "invalid/source" }), /producer/);
     assert.throws(() => CreateOutboxEvent({ ...input, schemaVersion: 0 }), /positive/);
+    const persistedEvent = CreateOutboxEvent({ ...input, occurredAtUnixMs: (1n << 63n) - 1n });
     const write = { operationId: "commit-event", writes: [{ record: { namespace: "document", key: "1" },
       schema: "document", schemaVersion: 1, expectedRevision: 0n, payload: new Uint8Array(), updatedAtUnixMs: 1n }],
-      result: new Uint8Array(), appends: [], outboxEvents: [event] };
+      result: new Uint8Array(), appends: [], outboxEvents: [persistedEvent] };
     assert.throws(() => new DbProxyClient({ commitRecords() { assert.fail("unverified host must not publish"); } }).CommitRecords(write), /has not verified/);
     const result = await new DbProxyClient({ supportsOutboxRelay: true,
       commitRecords: async request => ({ disposition: "applied", records: [{record: request.writes[0].record,newRevision: 1n}], result: request.result })

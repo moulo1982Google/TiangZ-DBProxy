@@ -1234,6 +1234,7 @@ async fn cache_lifecycle_renews_serves_stale_and_negative_caches() {
         ttl_jitter: Duration::ZERO,
         negative_ttl: Duration::from_secs(1),
         stale_while_revalidate: Duration::from_secs(1),
+        ..SnapshotCacheConfig::default()
     };
     let mut store = TieredSnapshotStore::connect_with_config(
         &postgres_url,
@@ -1927,4 +1928,678 @@ async fn trade_state_ledger_and_outbox_commit_atomically() {
         .await
         .unwrap();
     assert!(stream_len >= 2);
+}
+
+#[tokio::test]
+#[ignore = "需要本机 PostgreSQL 和 Redis；使用 --ignored 显式运行"]
+async fn redis_backlog_late_retry_after_newer_snapshot_persists_newer_value_in_postgres() {
+    let postgres_url =
+        std::env::var("DBPROXY_POSTGRES_URL").expect("DBPROXY_POSTGRES_URL must be set");
+    let redis_url = std::env::var("DBPROXY_REDIS_URL").expect("DBPROXY_REDIS_URL must be set");
+    let mut store = PostgresSnapshotStore::connect(&postgres_url).await.unwrap();
+    let backlog = RedisSnapshotBacklog::connect(&redis_url).await.unwrap();
+    let suffix = test_suffix();
+    let record = RecordKey::new(format!("backlog-h1-{suffix}"), "player-1").unwrap();
+
+    let write_a = SnapshotWrite {
+        request_id: format!("req-a-{suffix}"),
+        record: record.clone(),
+        schema: "player.snapshot".to_string(),
+        schema_version: 1,
+        payload: b"snapshot-A".to_vec(),
+        expected_revision: None,
+        updated_at_unix_ms: 100,
+    };
+    let write_b = SnapshotWrite {
+        request_id: format!("req-b-{suffix}"),
+        record: record.clone(),
+        schema: "player.snapshot".to_string(),
+        schema_version: 1,
+        payload: b"snapshot-B".to_vec(),
+        expected_revision: None,
+        updated_at_unix_ms: 200,
+    };
+
+    // Simulate A enqueued (caller missed response), B confirmed, then A retried with original ID.
+    backlog.enqueue(write_a.clone()).await.unwrap();
+    backlog.enqueue(write_b.clone()).await.unwrap();
+    backlog.enqueue(write_a.clone()).await.unwrap();
+
+    let mut target_lease = None;
+    for lease in backlog.claim_multi(30_000, 1_024).await.unwrap() {
+        if lease.request.record == record {
+            target_lease = Some(lease);
+        } else {
+            backlog
+                .release_multi(std::slice::from_ref(&lease))
+                .await
+                .unwrap();
+        }
+    }
+    let lease = target_lease.expect("record must be claimable");
+    let outcomes = store
+        .save_queued_batch(
+            std::slice::from_ref(&lease.request),
+            &[lease.fence_sequence.unwrap_or(0)],
+        )
+        .await
+        .unwrap();
+    assert!(outcomes[0].is_ok());
+    backlog.ack(&lease).await.unwrap();
+
+    let persisted = store
+        .load(&record)
+        .await
+        .unwrap()
+        .expect("persisted snapshot");
+    assert_eq!(persisted.payload, b"snapshot-B");
+    assert_eq!(persisted.updated_at_unix_ms, 200);
+}
+
+#[tokio::test]
+#[ignore = "需要本机 PostgreSQL 和 Redis；使用 --ignored 显式运行"]
+async fn redis_backlog_partial_pending_marker_retry_persists_snapshot_and_never_clobbers_newer_write()
+ {
+    let postgres_url =
+        std::env::var("DBPROXY_POSTGRES_URL").expect("DBPROXY_POSTGRES_URL must be set");
+    let redis_url = std::env::var("DBPROXY_REDIS_URL").expect("DBPROXY_REDIS_URL must be set");
+    let mut store = PostgresSnapshotStore::connect(&postgres_url).await.unwrap();
+    let backlog = RedisSnapshotBacklog::connect(&redis_url).await.unwrap();
+    let client = redis::Client::open(redis_url).unwrap();
+    let mut redis = client.get_multiplexed_async_connection().await.unwrap();
+    let suffix = test_suffix();
+
+    // 1. Seed a real P: marker in Redis (as if ENQUEUE_BATCH_SCRIPT aborted on -OOM before SET entry_key)
+    //    and verify retrying through real Redis Lua materializes the entry and persists to PostgreSQL.
+    let record_1 = RecordKey::new(format!("backlog-p-only-{suffix}"), "1").unwrap();
+    let req_1_id = format!("req-p-only-{suffix}");
+    let write_1 = SnapshotWrite {
+        request_id: req_1_id.clone(),
+        record: record_1.clone(),
+        schema: "player.snapshot".to_string(),
+        schema_version: 1,
+        payload: b"recovered-after-p".to_vec(),
+        expected_revision: None,
+        updated_at_unix_ms: 111,
+    };
+    let encoded_1 = bincode::serde::encode_to_vec(&write_1, bincode::config::standard()).unwrap();
+    let body_1 = &encoded_1[1 + req_1_id.len()..];
+    let fp_1: String = redis::Script::new("return redis.sha1hex(ARGV[1])")
+        .arg(body_1)
+        .invoke_async(&mut redis)
+        .await
+        .unwrap();
+    let req_1_key = format!(
+        "dbproxy:snapshot-backlog:request:{}:{req_1_id}",
+        req_1_id.len()
+    );
+    let _: () = redis::cmd("SET")
+        .arg(&req_1_key)
+        .arg(format!("P:{fp_1}:100"))
+        .arg("PX")
+        .arg(3_600_000_i64)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+
+    backlog.enqueue(write_1).await.unwrap();
+    let mut found_1 = None;
+    for lease in backlog.claim_multi(30_000, 1_024).await.unwrap() {
+        if lease.request.record == record_1 {
+            found_1 = Some(lease);
+        } else {
+            backlog
+                .release_multi(std::slice::from_ref(&lease))
+                .await
+                .unwrap();
+        }
+    }
+    let lease_1 = found_1.expect("retry after P: must enqueue entry in real Redis");
+    store
+        .save_queued_batch(
+            std::slice::from_ref(&lease_1.request),
+            &[lease_1.fence_sequence.unwrap_or(0)],
+        )
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    backlog.ack(&lease_1).await.unwrap();
+    assert_eq!(
+        store.load(&record_1).await.unwrap().unwrap().payload,
+        b"recovered-after-p"
+    );
+
+    // 2. Cross-version v0.7.6 entry (no request_key) -> v0.7.7 B -> retry v0.7.6 A -> PG persists B!
+    let record_2 = RecordKey::new(format!("backlog-v076-{suffix}"), "1").unwrap();
+    let write_a = SnapshotWrite {
+        request_id: format!("req-v076-a-{suffix}"),
+        record: record_2.clone(),
+        schema: "player.snapshot".to_string(),
+        schema_version: 1,
+        payload: b"legacy-v076-A".to_vec(),
+        expected_revision: None,
+        updated_at_unix_ms: 100,
+    };
+    let write_b = SnapshotWrite {
+        request_id: format!("req-v077-b-{suffix}"),
+        record: record_2.clone(),
+        schema: "player.snapshot".to_string(),
+        schema_version: 1,
+        payload: b"confirmed-v077-B".to_vec(),
+        expected_revision: None,
+        updated_at_unix_ms: 200,
+    };
+    let member_2 = RedisSnapshotBacklog::member(&record_2);
+    let mut raw_v076_a = b"\0Q1:500:".to_vec();
+    raw_v076_a.extend_from_slice(
+        &bincode::serde::encode_to_vec(&write_a, bincode::config::standard()).unwrap(),
+    );
+    let _: () = redis::cmd("SET")
+        .arg(format!("dbproxy:snapshot-backlog:entry:{member_2}"))
+        .arg(raw_v076_a)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    let _: () = redis::cmd("ZADD")
+        .arg("dbproxy:snapshot-backlog:pending")
+        .arg(1_000_i64)
+        .arg(&member_2)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+
+    backlog.enqueue(write_b).await.unwrap();
+    backlog.enqueue(write_a).await.unwrap();
+
+    let mut found_2 = None;
+    for lease in backlog.claim_multi(30_000, 1_024).await.unwrap() {
+        if lease.request.record == record_2 {
+            found_2 = Some(lease);
+        } else {
+            backlog
+                .release_multi(std::slice::from_ref(&lease))
+                .await
+                .unwrap();
+        }
+    }
+    let lease_2 = found_2.expect("record_2 must be claimable");
+    store
+        .save_queued_batch(
+            std::slice::from_ref(&lease_2.request),
+            &[lease_2.fence_sequence.unwrap_or(0)],
+        )
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    backlog.ack(&lease_2).await.unwrap();
+    let persisted_2 = store.load(&record_2).await.unwrap().unwrap();
+    assert_eq!(persisted_2.payload, b"confirmed-v077-B");
+}
+
+#[tokio::test]
+#[ignore = "需要本机 PostgreSQL 和 Redis；使用 --ignored 显式运行"]
+async fn upgrade_window_already_acked_v076_request_backfilled_from_postgres_never_overwrites_newer_write()
+ {
+    let postgres_url =
+        std::env::var("DBPROXY_POSTGRES_URL").expect("DBPROXY_POSTGRES_URL must be set");
+    let redis_url = std::env::var("DBPROXY_REDIS_URL").expect("DBPROXY_REDIS_URL must be set");
+    let mut store = PostgresSnapshotStore::connect(&postgres_url).await.unwrap();
+    let backlog = RedisSnapshotBacklog::connect(&redis_url).await.unwrap();
+    let suffix = test_suffix();
+    let record = RecordKey::new(format!("backlog-upgrade-acked-{suffix}"), "1").unwrap();
+
+    // 1. A committed & ACKed in v0.7.6: present in PostgreSQL dbproxy_idempotency, absent from Redis.
+    let write_a = SnapshotWrite {
+        request_id: format!("req-v076-acked-a-{suffix}"),
+        record: record.clone(),
+        schema: "player.snapshot".to_string(),
+        schema_version: 1,
+        payload: b"already-acked-A".to_vec(),
+        expected_revision: None,
+        updated_at_unix_ms: 100,
+    };
+    store
+        .save_queued_batch(std::slice::from_ref(&write_a), &[0])
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+
+    // 2. Startup backfill seeds Redis req:<request_id> with C:<fp>:0 via SET ... NX PX.
+    let seeded = backlog
+        .backfill_committed_idempotency_from_postgres(&store)
+        .await
+        .unwrap();
+    assert!(seeded >= 1);
+
+    // 3. Newer write B enqueued & accepted on upgraded node, then late retry of A arrives.
+    let write_b = SnapshotWrite {
+        request_id: format!("req-v077-new-b-{suffix}"),
+        record: record.clone(),
+        schema: "player.snapshot".to_string(),
+        schema_version: 1,
+        payload: b"newer-accepted-B".to_vec(),
+        expected_revision: None,
+        updated_at_unix_ms: 200,
+    };
+    backlog.enqueue(write_b).await.unwrap();
+    backlog.enqueue(write_a).await.unwrap();
+
+    // 4. Verify B survives in Redis and persists to PostgreSQL.
+    let mut target_lease = None;
+    for lease in backlog.claim_multi(30_000, 1_024).await.unwrap() {
+        if lease.request.record == record {
+            target_lease = Some(lease);
+        } else {
+            backlog
+                .release_multi(std::slice::from_ref(&lease))
+                .await
+                .unwrap();
+        }
+    }
+    let lease = target_lease.expect("B must remain claimable after late retry of A");
+    assert_eq!(lease.request.payload, b"newer-accepted-B");
+    store
+        .save_queued_batch(
+            std::slice::from_ref(&lease.request),
+            &[lease.fence_sequence.unwrap_or(0)],
+        )
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    backlog.ack(&lease).await.unwrap();
+
+    let persisted = store.load(&record).await.unwrap().unwrap();
+    assert_eq!(persisted.payload, b"newer-accepted-B");
+    assert_eq!(persisted.updated_at_unix_ms, 200);
+}
+
+#[tokio::test]
+#[ignore = "需要本机 Redis；使用 --ignored 显式运行"]
+async fn negative_cache_refuses_evicted_value_when_revision_key_survives() {
+    let redis_url = std::env::var("DBPROXY_REDIS_URL").expect("DBPROXY_REDIS_URL must be set");
+    let cache = RedisSnapshotCache::connect(&redis_url).await.unwrap();
+    let client = redis::Client::open(redis_url).unwrap();
+    let mut redis = client.get_multiplexed_async_connection().await.unwrap();
+    let suffix = test_suffix();
+    let record = RecordKey::new(format!("neg-fence-{suffix}"), "1").unwrap();
+
+    let snapshot = SnapshotEnvelope {
+        record: record.clone(),
+        schema: "player.snapshot".to_string(),
+        schema_version: 1,
+        revision: Revision(4),
+        payload: b"v4".to_vec(),
+        updated_at_unix_ms: 40,
+    };
+    cache.put(&snapshot).await.unwrap();
+
+    // Simulate LRU eviction of value key while revision key survives.
+    let val_key = RedisSnapshotCache::cache_key(&record);
+    let rev_key = format!("{val_key}:revision");
+    let fresh_key = format!("{val_key}:fresh-until");
+    let neg_key = format!("{val_key}:negative");
+    let _: () = redis::cmd("DEL")
+        .arg(&val_key)
+        .arg(&fresh_key)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+
+    cache.put_negative(&record).await.unwrap();
+    let neg_exists: i64 = redis::cmd("EXISTS")
+        .arg(&neg_key)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    let rev_val: Option<String> = redis::cmd("GET")
+        .arg(&rev_key)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    assert_eq!(
+        neg_exists, 0,
+        "negative cache must be refused when revision key survives"
+    );
+    assert_eq!(rev_val.as_deref(), Some("00000000000000000004"));
+}
+
+#[tokio::test]
+#[ignore = "需要本机 PostgreSQL 和 Redis；使用 --ignored 显式运行"]
+async fn idempotency_backfill_sql_handles_empty_table_byte_budget_pages_and_oversized_single_row() {
+    let postgres_url =
+        std::env::var("DBPROXY_POSTGRES_URL").expect("DBPROXY_POSTGRES_URL must be set");
+    let redis_url = std::env::var("DBPROXY_REDIS_URL").expect("DBPROXY_REDIS_URL must be set");
+    let suffix = test_suffix();
+    let schema_name = format!("idempotency_backfill_{}", suffix.replace('-', "_"));
+
+    let (admin_sql, admin_conn) = tokio_postgres::connect(&postgres_url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = admin_conn.await;
+    });
+    admin_sql
+        .execute(&format!("CREATE SCHEMA {schema_name}"), &[])
+        .await
+        .unwrap();
+
+    let isolated_pg_url =
+        if postgres_url.starts_with("postgres://") || postgres_url.starts_with("postgresql://") {
+            let sep = if postgres_url.contains('?') { '&' } else { '?' };
+            format!("{postgres_url}{sep}options=-c%20search_path%3D{schema_name}")
+        } else {
+            format!("{postgres_url} options='-c search_path={schema_name}'")
+        };
+
+    let test_result = async {
+        let mut store = PostgresSnapshotStore::connect(&isolated_pg_url)
+            .await
+            .unwrap();
+        let backlog = RedisSnapshotBacklog::connect(&redis_url).await.unwrap();
+        let max_page_bytes = 2_048_i64;
+        let retention = Duration::from_secs(3_600);
+
+        // 1. Empty dbproxy_idempotency table startup (0 rows): verifies PostgreSQL PREPARE parameter types ($1..$5).
+        let empty_page = store
+            .load_recent_queued_idempotency_page_with_budget(retention, None, 256, max_page_bytes)
+            .await
+            .unwrap();
+        assert!(empty_page.records.is_empty());
+        assert_eq!(empty_page.scanned_rows, 0);
+        assert!(!empty_page.has_more);
+        assert!(empty_page.next_cursor.is_none());
+        assert_eq!(
+            backlog
+                .backfill_committed_idempotency_from_postgres(&store)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // 2. Multi-page pagination forced by byte budget (each 700-byte payload costs 700 + 256 = 956 bytes;
+        //    2 rows = 1,912 <= 2,048, 3rd row = 2,868 > 2,048 -> [2, 2, 1] across 3 pages).
+        let mut expected_ids = HashSet::new();
+        for idx in 0..5 {
+            let write = SnapshotWrite {
+                request_id: format!("req-budget-page-{idx}-{suffix}"),
+                record: RecordKey::new(format!("budget-page-{suffix}"), idx.to_string()).unwrap(),
+                schema: "player.snapshot".to_string(),
+                schema_version: 1,
+                payload: vec![b'p' + (idx as u8); 700],
+                expected_revision: None,
+                updated_at_unix_ms: 100 + idx as u64,
+            };
+            expected_ids.insert(write.request_id.clone());
+            store
+                .save_queued_batch(std::slice::from_ref(&write), &[0])
+                .await
+                .unwrap()[0]
+                .as_ref()
+                .unwrap();
+        }
+
+        let mut cursor = None;
+        let mut page_sizes = Vec::new();
+        let mut collected_ids = Vec::new();
+        loop {
+            let page = store
+                .load_recent_queued_idempotency_page_with_budget(
+                    retention,
+                    cursor.as_ref(),
+                    256,
+                    max_page_bytes,
+                )
+                .await
+                .unwrap();
+            assert!(page.scanned_rows > 0);
+            page_sizes.push(page.scanned_rows);
+            for rec in &page.records {
+                collected_ids.push(rec.request_id.clone());
+            }
+            cursor = page.next_cursor;
+            if !page.has_more {
+                break;
+            }
+            assert!(
+                cursor.is_some(),
+                "non-final page must provide a keyset cursor"
+            );
+        }
+        assert_eq!(page_sizes, vec![2, 2, 1]);
+        assert_eq!(collected_ids.len(), 5);
+        assert_eq!(
+            collected_ids.into_iter().collect::<HashSet<_>>(),
+            expected_ids
+        );
+
+        // 3. Single row whose payload exceeds max_page_bytes (4,096 + 256 > 2,048) -> rn = 1 forward-progress path.
+        let oversized_record = RecordKey::new(format!("budget-oversized-{suffix}"), "1").unwrap();
+        let oversized_write = SnapshotWrite {
+            request_id: format!("req-budget-oversized-{suffix}"),
+            record: oversized_record.clone(),
+            schema: "player.snapshot".to_string(),
+            schema_version: 1,
+            payload: vec![b'X'; 4_096],
+            expected_revision: None,
+            updated_at_unix_ms: 500,
+        };
+        store
+            .save_queued_batch(std::slice::from_ref(&oversized_write), &[0])
+            .await
+            .unwrap()[0]
+            .as_ref()
+            .unwrap();
+
+        let first_page = store
+            .load_recent_queued_idempotency_page_with_budget(retention, None, 256, max_page_bytes)
+            .await
+            .unwrap();
+        assert_eq!(
+            first_page.scanned_rows, 1,
+            "oversized newest row must still make forward progress via rn = 1"
+        );
+        assert_eq!(first_page.records[0].request_id, oversized_write.request_id);
+        assert!(
+            first_page.has_more,
+            "remaining rows behind oversized rn = 1 row must set has_more = true"
+        );
+
+        let mut total_after_oversized = first_page.scanned_rows;
+        let mut cursor = first_page.next_cursor;
+        while let Some(cur) = cursor.as_ref() {
+            let page = store
+                .load_recent_queued_idempotency_page_with_budget(
+                    retention,
+                    Some(cur),
+                    256,
+                    max_page_bytes,
+                )
+                .await
+                .unwrap();
+            total_after_oversized += page.scanned_rows;
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        assert_eq!(total_after_oversized, 6);
+
+        let seeded = backlog
+            .backfill_committed_idempotency_from_postgres(&store)
+            .await
+            .unwrap();
+        assert_eq!(seeded, 6);
+
+        let newer_b = SnapshotWrite {
+            request_id: format!("req-budget-newer-b-{suffix}"),
+            record: oversized_record.clone(),
+            schema: "player.snapshot".to_string(),
+            schema_version: 1,
+            payload: b"newer-after-oversized".to_vec(),
+            expected_revision: None,
+            updated_at_unix_ms: 600,
+        };
+        backlog.enqueue(newer_b).await.unwrap();
+        backlog.enqueue(oversized_write).await.unwrap();
+
+        let mut target_lease = None;
+        for lease in backlog.claim_multi(30_000, 1_024).await.unwrap() {
+            if lease.request.record == oversized_record {
+                target_lease = Some(lease);
+            } else {
+                backlog
+                    .release_multi(std::slice::from_ref(&lease))
+                    .await
+                    .unwrap();
+            }
+        }
+        let lease =
+            target_lease.expect("newer B must remain claimable after backfilled oversized retry");
+        assert_eq!(lease.request.payload, b"newer-after-oversized");
+        backlog.ack(&lease).await.unwrap();
+    }
+    .await;
+
+    let _ = admin_sql
+        .execute(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"), &[])
+        .await;
+    let () = test_result;
+}
+
+#[tokio::test]
+#[ignore = "需要本机 PostgreSQL 和 Redis；使用 --ignored 显式运行"]
+async fn claim_and_claim_multi_quarantine_corrupt_redis_entries_and_skip_invalid_batch_saves() {
+    let postgres_url =
+        std::env::var("DBPROXY_POSTGRES_URL").expect("DBPROXY_POSTGRES_URL must be set");
+    let redis_url = std::env::var("DBPROXY_REDIS_URL").expect("DBPROXY_REDIS_URL must be set");
+    let suffix = test_suffix();
+    let schema_name = format!("corrupt_quarantine_{}", suffix.replace('-', "_"));
+
+    let (admin_sql, admin_conn) = tokio_postgres::connect(&postgres_url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = admin_conn.await;
+    });
+    admin_sql
+        .execute(&format!("CREATE SCHEMA {schema_name}"), &[])
+        .await
+        .unwrap();
+    let isolated_pg_url =
+        if postgres_url.starts_with("postgres://") || postgres_url.starts_with("postgresql://") {
+            let sep = if postgres_url.contains('?') { '&' } else { '?' };
+            format!("{postgres_url}{sep}options=-c%20search_path%3D{schema_name}")
+        } else {
+            format!("{postgres_url} options='-c search_path={schema_name}'")
+        };
+
+    async {
+        let mut store = PostgresSnapshotStore::connect(&isolated_pg_url)
+            .await
+            .unwrap();
+        let backlog = RedisSnapshotBacklog::connect(&redis_url).await.unwrap();
+        let mut raw_redis = redis::Client::open(redis_url.as_str())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+
+        // 1. Corrupt bincode entry claimed & quarantined by single `claim`.
+        let corrupt_rec = RecordKey::new(format!("corrupt-single-{suffix}"), "1").unwrap();
+        let corrupt_member = RedisSnapshotBacklog::member(&corrupt_rec);
+        let corrupt_entry_key = format!("dbproxy:snapshot-backlog:entry:{corrupt_member}");
+        let _: () = redis::cmd("SET")
+            .arg(&corrupt_entry_key)
+            .arg(b"corrupt-bytes".as_slice())
+            .query_async(&mut raw_redis)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg("dbproxy:snapshot-backlog:pending")
+            .arg(1_i64)
+            .arg(&corrupt_member)
+            .query_async(&mut raw_redis)
+            .await
+            .unwrap();
+
+        // Single claim must quarantine the corrupt entry and return None when nothing else is pending.
+        let claimed = backlog.claim(10_000).await.unwrap();
+        assert!(claimed.is_none());
+
+        // 2. Mix 1 valid write + 1 member-mismatched corrupt entry for `claim_multi_with_quarantined`.
+        let valid_rec = RecordKey::new(format!("valid-sib-{suffix}"), "1").unwrap();
+        let mismatch_rec = RecordKey::new(format!("mismatch-sib-{suffix}"), "2").unwrap();
+        let valid_write = SnapshotWrite {
+            request_id: format!("req-valid-{suffix}"),
+            record: valid_rec.clone(),
+            schema: "player.snapshot".to_string(),
+            schema_version: 1,
+            payload: b"healthy-sibling".to_vec(),
+            expected_revision: None,
+            updated_at_unix_ms: 100,
+        };
+        backlog.enqueue(valid_write.clone()).await.unwrap();
+
+        // Store `valid_write`'s encoded bytes under `mismatch_rec`'s member slot.
+        let valid_encoded: Vec<u8> = redis::cmd("GET")
+            .arg(format!(
+                "dbproxy:snapshot-backlog:entry:{}",
+                RedisSnapshotBacklog::member(&valid_rec)
+            ))
+            .query_async(&mut raw_redis)
+            .await
+            .unwrap();
+        let mismatch_member = RedisSnapshotBacklog::member(&mismatch_rec);
+        let _: () = redis::cmd("SET")
+            .arg(format!("dbproxy:snapshot-backlog:entry:{mismatch_member}"))
+            .arg(valid_encoded)
+            .query_async(&mut raw_redis)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("ZADD")
+            .arg("dbproxy:snapshot-backlog:pending")
+            .arg(2_i64)
+            .arg(&mismatch_member)
+            .query_async(&mut raw_redis)
+            .await
+            .unwrap();
+
+        let (leases, quarantined) = backlog
+            .claim_multi_with_quarantined(10_000, 16)
+            .await
+            .unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].request.record, valid_rec);
+        assert_eq!(quarantined.len(), 1);
+
+        // 3. Exercise `save_queued_batch` mixing invalid entry (`prepared[i] = None`) and valid entry.
+        let invalid_write = SnapshotWrite {
+            request_id: format!("req-bad-ts-{suffix}"),
+            record: RecordKey::new(format!("bad-ts-{suffix}"), "9").unwrap(),
+            schema: "player.snapshot".to_string(),
+            schema_version: 1,
+            payload: b"bad".to_vec(),
+            expected_revision: None,
+            updated_at_unix_ms: (i64::MAX as u64) + 1,
+        };
+        let batch_outcomes = store
+            .save_queued_batch(
+                &[invalid_write, leases[0].request.clone()],
+                &[0, leases[0].fence_sequence.unwrap_or(1)],
+            )
+            .await
+            .unwrap();
+        assert!(batch_outcomes[0].is_err());
+        assert!(batch_outcomes[1].is_ok());
+        backlog.ack(&leases[0]).await.unwrap();
+    }
+    .await;
+
+    let _ = admin_sql
+        .execute(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"), &[])
+        .await;
 }

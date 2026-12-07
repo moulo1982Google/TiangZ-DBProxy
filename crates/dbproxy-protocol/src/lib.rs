@@ -81,9 +81,8 @@ impl From<&tiangz_dbproxy_core::AppendRecord> for wire::AppendRecord {
 impl TryFrom<wire::AppendRecord> for tiangz_dbproxy_core::AppendRecord {
     type Error = ProtocolError;
     fn try_from(value: wire::AppendRecord) -> Result<Self, Self::Error> {
-        if value.schema.trim().is_empty() || value.schema.len() > MAX_SCHEMA_BYTES {
-            return Err(ProtocolError::InvalidField("append.schema"));
-        }
+        validate_text(&value.schema, "append.schema", MAX_SCHEMA_BYTES)?;
+        validate_persisted_u64(value.occurred_at_unix_ms, "append.occurred_at_unix_ms")?;
         Ok(Self {
             record: value
                 .record
@@ -100,6 +99,10 @@ impl TryFrom<wire::AppendRecord> for tiangz_dbproxy_core::AppendRecord {
 /// 默认单帧上限；业务快照超过该值应拆分领域记录，而不是无限放大网络缓冲。
 /// Default frame limit; larger snapshots should be split by domain instead of growing buffers.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound for configurable `maxFrameBytes` to prevent misconfigured multi-gigabyte allocations.
+pub const MAX_CONFIGURED_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Unauthenticated `ClientHello` handshake frame cap; a valid hello is under 1 KiB.
+pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 4 * 1024;
 /// Default application-level limit for one binary payload or transaction result.
 /// This is deliberately lower than the frame limit so storage/WAL/cache amplification is bounded.
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
@@ -159,8 +162,13 @@ where
     Ok(Some(M::decode(payload.as_slice())?))
 }
 
-/// 写入一个有界长度前缀帧；编码后再校验，禁止在调用侧绕过上限。
-/// Write one bounded length-prefixed frame; the encoded payload is always checked here.
+/// 返回消息编码后的字节长度，不分配缓冲区。 / Return the encoded protobuf length without allocating.
+pub fn encoded_frame_len<M: Message>(message: &M) -> usize {
+    message.encoded_len()
+}
+
+/// 写入一个有界长度前缀帧；编码前先检查长度，禁止在调用侧绕过上限或分配超大缓冲。
+/// Write one bounded length-prefixed frame; checks encoded length before allocating.
 pub async fn write_message<W, M>(
     writer: &mut W,
     message: &M,
@@ -170,6 +178,13 @@ where
     W: AsyncWrite + Unpin,
     M: Message,
 {
+    let expected_len = message.encoded_len();
+    if !(1..=maximum).contains(&expected_len) {
+        return Err(ProtocolError::InvalidFrameLength {
+            length: expected_len,
+            maximum,
+        });
+    }
     let payload = message.encode_to_vec();
     if !(1..=maximum).contains(&payload.len()) {
         return Err(ProtocolError::InvalidFrameLength {
@@ -262,6 +277,10 @@ impl TryFrom<wire::SaveSnapshotRequest> for SnapshotWrite {
             MAX_IDEMPOTENCY_KEY_BYTES,
         )?;
         validate_text(&value.schema, "save_snapshot.schema", MAX_SCHEMA_BYTES)?;
+        if let Some(expected_revision) = value.expected_revision {
+            validate_persisted_u64(expected_revision, "save_snapshot.expected_revision")?;
+        }
+        validate_persisted_u64(value.updated_at_unix_ms, "save_snapshot.updated_at_unix_ms")?;
         Ok(Self {
             request_id: value.request_id,
             record: value
@@ -302,6 +321,14 @@ impl TryFrom<wire::ApplyTransactionRequest> for TransactionalWrite {
             MAX_IDEMPOTENCY_KEY_BYTES,
         )?;
         validate_text(&value.schema, "apply_transaction.schema", MAX_SCHEMA_BYTES)?;
+        validate_persisted_u64(
+            value.expected_revision,
+            "apply_transaction.expected_revision",
+        )?;
+        validate_persisted_u64(
+            value.updated_at_unix_ms,
+            "apply_transaction.updated_at_unix_ms",
+        )?;
         Ok(Self {
             operation_id: value.operation_id,
             record: value
@@ -339,6 +366,14 @@ impl TryFrom<wire::TransactionalRecordWrite> for TransactionalRecordWrite {
             &value.schema,
             "transactional_record.schema",
             MAX_SCHEMA_BYTES,
+        )?;
+        validate_persisted_u64(
+            value.expected_revision,
+            "transactional_record.expected_revision",
+        )?;
+        validate_persisted_u64(
+            value.updated_at_unix_ms,
+            "transactional_record.updated_at_unix_ms",
         )?;
         Ok(Self {
             record: value
@@ -428,6 +463,11 @@ impl TryFrom<wire::TradeTransition> for CoreTradeTransition {
             "trade_transition.trade_id",
             MAX_TRADE_ID_BYTES,
         )?;
+        validate_persisted_u64(value.expected_version, "trade_transition.expected_version")?;
+        validate_persisted_u64(
+            value.updated_at_unix_ms,
+            "trade_transition.updated_at_unix_ms",
+        )?;
         Ok(Self {
             trade_id: value.trade_id,
             expected_version: Revision(value.expected_version),
@@ -502,6 +542,10 @@ impl TryFrom<wire::OutboxEvent> for CoreOutboxEvent {
             &value.partition_key,
             "outbox_event.partition_key",
             MAX_OUTBOX_PARTITION_KEY_BYTES,
+        )?;
+        validate_persisted_u64(
+            value.occurred_at_unix_ms,
+            "outbox_event.occurred_at_unix_ms",
         )?;
         if !value
             .topic
@@ -711,10 +755,17 @@ impl TryFrom<wire::TradeReceipt> for CoreTradeReceipt {
 }
 
 fn validate_text(value: &str, field: &'static str, maximum: usize) -> Result<(), ProtocolError> {
-    if value.trim().is_empty() || value.len() > maximum {
+    if value.trim().is_empty() || value.len() > maximum || value.contains('\0') {
         return Err(ProtocolError::InvalidField(field));
     }
     Ok(())
+}
+
+fn validate_persisted_u64(value: u64, field: &'static str) -> Result<u64, ProtocolError> {
+    if i64::try_from(value).is_err() {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -802,6 +853,34 @@ mod tests {
         assert!(matches!(
             CoreTradeReceipt::try_from(receipt),
             Err(ProtocolError::InvalidField("trade_receipt.identifiers"))
+        ));
+    }
+
+    #[test]
+    fn wire_conversion_rejects_nul_text_and_overflow_timestamps() {
+        assert!(matches!(
+            CoreRecordKey::try_from(wire::RecordKey {
+                namespace: "player".to_string(),
+                key: "1001\0bad".to_string(),
+            }),
+            Err(ProtocolError::InvalidField("record.key"))
+        ));
+        assert!(matches!(
+            SnapshotWrite::try_from(wire::SaveSnapshotRequest {
+                request_id: "req-1".to_string(),
+                record: Some(wire::RecordKey {
+                    namespace: "player".to_string(),
+                    key: "1001".to_string(),
+                }),
+                schema: "player.snapshot".to_string(),
+                schema_version: 1,
+                payload: vec![0, 1, 2],
+                expected_revision: None,
+                updated_at_unix_ms: (i64::MAX as u64) + 1,
+            }),
+            Err(ProtocolError::InvalidField(
+                "save_snapshot.updated_at_unix_ms"
+            ))
         ));
     }
 }

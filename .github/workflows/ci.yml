@@ -85,9 +85,9 @@ jobs:
       - name: 检查格式
         run: cargo fmt --all -- --check
       - name: 运行测试
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: 运行 Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: 校验可观测性配置
         run: |
           cp deploy/local/.env.example deploy/local/.env

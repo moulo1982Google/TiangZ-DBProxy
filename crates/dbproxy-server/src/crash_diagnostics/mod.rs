@@ -577,7 +577,11 @@ fn write_panic_report(
 ) -> io::Result<PathBuf> {
     let time = UtcTimestamp::now();
     let pid = std::process::id();
-    // 到这里才符号化。 / Symbolised only here.
+    // 到这里才符号化；Windows 下经进程级 dbghelp 串行锁避免与 MiniDumpWriteDump 并发。
+    // Symbolised only here; serialized via the process-wide dbghelp lock on Windows to avoid racing MiniDumpWriteDump.
+    #[cfg(windows)]
+    let backtrace = windows::with_dbghelp_lock(|| capture.backtrace.to_string());
+    #[cfg(not(windows))]
     let backtrace = capture.backtrace.to_string();
     let text = render_panic_report(
         &ReportHeader::new(pid, time, "panic"),

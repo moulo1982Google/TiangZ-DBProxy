@@ -1,6 +1,8 @@
 //! 入队组提交、期限与写入连接所有权。
 //! Enqueue group commit, deadlines and write-connection ownership.
-use super::{ENQUEUE_BATCH_SCRIPT, FENCE_SEQUENCE_KEY, PENDING_KEY, RedisSnapshotBacklog};
+use super::{
+    ENQUEUE_BATCH_SCRIPT, FENCE_SEQUENCE_KEY, PENDING_KEY, REQUEST_PREFIX, RedisSnapshotBacklog,
+};
 use crate::redis_durability::redis_result;
 use crate::{RedisDurabilityConfig, StorageError, StorageMetrics, latency::Stage};
 use async_trait::async_trait;
@@ -12,10 +14,19 @@ use std::{
     },
     time::Duration,
 };
+use tiangz_dbproxy_core::StoreError;
 use tokio::{
     sync::{mpsc, oneshot},
     time::{Instant, timeout_at},
 };
+
+/// Redis 入队幂等指纹默认保留期（1 小时，覆盖客户端重试窗口并控制 Redis 内存占用）。
+/// Default retention for backlog request-ID deduplication markers (1 hour, covering client retry budgets with bounded memory).
+pub const DEFAULT_BACKLOG_REQUEST_RETENTION_MS: u64 = 60 * 60 * 1_000;
+
+/// Redis 入队幂等指纹最长保留期（24 小时，防止误配导致去重键无限膨胀）。
+/// Maximum retention for backlog request-ID deduplication markers (24 hours, bounding Redis key growth).
+pub const MAX_BACKLOG_REQUEST_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 
 /// 入队组提交参数。排队上限与期限保证过载时快速拒绝，而不是执行调用方早已放弃的请求。
 /// Enqueue group-commit limits. The queue bound and deadline reject fast under overload instead of
@@ -32,6 +43,9 @@ pub struct EnqueueBatchConfig {
     /// 从组提交入口起，排队、连接、写入、确认共享的预算。
     /// Shared budget from batcher acceptance through queue, connect, write and acknowledgement.
     pub total_timeout: Duration,
+    /// 按 request_id 保存内容指纹与首次序号的去重保留期。
+    /// Retention window for per-request_id fingerprint and initial fence sequence markers.
+    pub request_retention: Duration,
     pub durability: RedisDurabilityConfig,
     /// 入队何时算成功。 / When an enqueue counts as accepted.
     pub ack: EnqueueAck,
@@ -58,6 +72,7 @@ impl Default for EnqueueBatchConfig {
             max_batch_records: 512,
             max_queue_wait: Duration::from_millis(2_000),
             total_timeout: Duration::from_millis(4_500),
+            request_retention: Duration::from_millis(DEFAULT_BACKLOG_REQUEST_RETENTION_MS),
             durability: RedisDurabilityConfig::default(),
             ack: EnqueueAck::Aof,
         }
@@ -86,14 +101,37 @@ impl EnqueueBatchConfig {
                 "enqueue requires positive queue wait, Redis I/O < total <= 60000ms, and queue + AOF < total",
             ));
         }
+        if self.request_retention < self.total_timeout
+            || self.request_retention > Duration::from_millis(MAX_BACKLOG_REQUEST_RETENTION_MS)
+        {
+            return Err(StorageError::InvalidRedisDurabilityBudget(
+                "enqueue requires total timeout <= request retention <= 86400000ms",
+            ));
+        }
         Ok(())
     }
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct EnqueueEntry {
+    pub(super) request_id: String,
+    pub(super) request_key: String,
     pub(super) entry_key: String,
     pub(super) encoded: Vec<u8>,
     pub(super) member: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EnqueueJobChunk<'a> {
+    pub(super) atomic: bool,
+    pub(super) entries: &'a [EnqueueEntry],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EnqueueItemStatus {
+    Accepted,
+    Conflict,
+    AbortedBySiblingConflict,
 }
 
 const QUEUED: u8 = 0;
@@ -138,9 +176,10 @@ impl Drop for EnqueueState {
 }
 
 struct EnqueueJob {
+    atomic: bool,
     entries: Vec<EnqueueEntry>,
     state: Arc<EnqueueState>,
-    reply: oneshot::Sender<Result<(), StorageError>>,
+    reply: oneshot::Sender<Result<Vec<Result<(), StorageError>>, StorageError>>,
 }
 
 /// 把同一时刻的入队合并为一次Redis写入和一次WAITAOF。 / Writes concurrent enqueues with one Redis write and one WAITAOF.
@@ -149,9 +188,9 @@ pub(super) trait EnqueueSink: Send + 'static {
     /// 写入全部记录并等待本连接此前的写入进入本地AOF。 / Write every record and wait until this connection's writes reach local AOF.
     async fn write(
         &mut self,
-        entries: &[&EnqueueEntry],
+        chunks: &[EnqueueJobChunk<'_>],
         deadline: Instant,
-    ) -> Result<(), StorageError>;
+    ) -> Result<Vec<EnqueueItemStatus>, StorageError>;
 }
 
 pub(super) struct RedisEnqueueSink {
@@ -186,9 +225,9 @@ impl RedisEnqueueSink {
 impl EnqueueSink for RedisEnqueueSink {
     async fn write(
         &mut self,
-        entries: &[&EnqueueEntry],
+        chunks: &[EnqueueJobChunk<'_>],
         deadline: Instant,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Vec<EnqueueItemStatus>, StorageError> {
         if Instant::now() >= deadline {
             return Err(StorageError::RedisDurabilityDeadlineExceeded);
         }
@@ -208,43 +247,83 @@ impl EnqueueSink for RedisEnqueueSink {
             )?,
         };
         let score = RedisSnapshotBacklog::now_unix_ms()?;
+        let retention_ms =
+            i64::try_from(self.config.request_retention.as_millis()).map_err(|_| {
+                StorageError::InvalidRedisDurabilityBudget(
+                    "enqueue request retention exceeds i64 milliseconds",
+                )
+            })?;
+        let total_entries: usize = chunks.iter().map(|chunk| chunk.entries.len()).sum();
         let mut invocation = self.script.prepare_invoke();
         invocation
             .key(PENDING_KEY)
             .key(FENCE_SEQUENCE_KEY)
-            .arg(score);
-        for entry in entries {
+            .arg(score)
+            .arg(retention_ms)
+            .arg(REQUEST_PREFIX);
+        for chunk in chunks {
             invocation
-                .arg(&entry.entry_key)
-                .arg(&entry.encoded)
-                .arg(&entry.member);
+                .arg(i64::from(chunk.atomic))
+                .arg(chunk.entries.len() as i64);
+            for entry in chunk.entries {
+                invocation
+                    .arg(&entry.entry_key)
+                    .arg(&entry.encoded)
+                    .arg(&entry.member)
+                    .arg(&entry.request_key);
+            }
         }
         if Instant::now() >= deadline {
             return Err(StorageError::RedisDurabilityDeadlineExceeded);
         }
-        let accepted: i64 = redis_result(
+        let raw_outcomes: Vec<i64> = redis_result(
             invocation.invoke_async(&mut connection).await,
             &self.metrics,
             Stage::EnqueueWrite,
         )?;
-        if accepted != i64::try_from(entries.len()).unwrap_or(i64::MAX) {
+        if raw_outcomes.len() != total_entries {
             return Err(StorageError::BacklogProtocol(
                 "batch enqueue returned an invalid count".to_string(),
             ));
         }
-        drop(timer);
-        match self.config.ack {
-            // WAITAOF覆盖本连接此前的全部写入，所以一次等待确认整批。 / WAITAOF covers every prior write of this connection, so one wait acknowledges the batch.
-            EnqueueAck::Aof => {
-                self.config
-                    .durability
-                    .wait_for_local_aof(&mut connection, deadline, &self.metrics, Stage::EnqueueAof)
-                    .await?
+        let mut statuses = Vec::with_capacity(raw_outcomes.len());
+        let mut any_accepted = false;
+        for code in raw_outcomes {
+            match code {
+                1 => {
+                    any_accepted = true;
+                    statuses.push(EnqueueItemStatus::Accepted);
+                }
+                0 => statuses.push(EnqueueItemStatus::Conflict),
+                -1 => statuses.push(EnqueueItemStatus::AbortedBySiblingConflict),
+                _ => {
+                    return Err(StorageError::BacklogProtocol(
+                        "batch enqueue returned an invalid item status".to_string(),
+                    ));
+                }
             }
-            EnqueueAck::Memory => (),
+        }
+        drop(timer);
+        if any_accepted {
+            match self.config.ack {
+                // WAITAOF覆盖本连接此前的全部写入（含幂等重试刷新的去重标记），所以一次等待确认整批已接受项。
+                // WAITAOF covers every prior write of this connection (including refreshed dedup markers on retry).
+                EnqueueAck::Aof => {
+                    self.config
+                        .durability
+                        .wait_for_local_aof(
+                            &mut connection,
+                            deadline,
+                            &self.metrics,
+                            Stage::EnqueueAof,
+                        )
+                        .await?
+                }
+                EnqueueAck::Memory => (),
+            }
         }
         self.connection = Some(connection);
-        Ok(())
+        Ok(statuses)
     }
 }
 
@@ -286,7 +365,25 @@ impl EnqueueBatcher {
         }
     }
 
-    pub(super) async fn submit(&self, entries: Vec<EnqueueEntry>) -> Result<(), StorageError> {
+    pub(super) async fn submit(
+        &self,
+        entries: Vec<EnqueueEntry>,
+    ) -> Result<Vec<Result<(), StorageError>>, StorageError> {
+        self.submit_with_atomicity(entries, false).await
+    }
+
+    pub(super) async fn submit_atomic(
+        &self,
+        entries: Vec<EnqueueEntry>,
+    ) -> Result<Vec<Result<(), StorageError>>, StorageError> {
+        self.submit_with_atomicity(entries, true).await
+    }
+
+    async fn submit_with_atomicity(
+        &self,
+        entries: Vec<EnqueueEntry>,
+        atomic: bool,
+    ) -> Result<Vec<Result<(), StorageError>>, StorageError> {
         let _timer = self.metrics.latency.start(Stage::EnqueueTotal);
         let permit = self.sender.try_reserve().map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => StorageError::BacklogEnqueueOverloaded {
@@ -298,6 +395,7 @@ impl EnqueueBatcher {
         let accepted_at = state.accepted_at;
         let (reply, mut result) = oneshot::channel();
         permit.send(EnqueueJob {
+            atomic,
             entries,
             state: state.clone(),
             reply,
@@ -378,7 +476,14 @@ async fn run_enqueue_batcher<S: EnqueueSink>(
         if live.is_empty() {
             continue;
         }
-        let entries: Vec<&EnqueueEntry> = live.iter().flat_map(|job| job.entries.iter()).collect();
+        let total_entries: usize = live.iter().map(|job| job.entries.len()).sum();
+        let chunks: Vec<EnqueueJobChunk<'_>> = live
+            .iter()
+            .map(|job| EnqueueJobChunk {
+                atomic: job.atomic,
+                entries: &job.entries,
+            })
+            .collect();
         let deadline = live
             .iter()
             .map(|job| job.state.accepted_at + config.total_timeout)
@@ -389,21 +494,67 @@ async fn run_enqueue_batcher<S: EnqueueSink>(
         let outcome = if Instant::now() >= deadline {
             Err(StorageError::RedisDurabilityDeadlineExceeded)
         } else {
-            timeout_at(deadline, sink.write(&entries, deadline))
+            timeout_at(deadline, sink.write(&chunks, deadline))
                 .await
                 .unwrap_or(Err(StorageError::RedisDurabilityDeadlineExceeded))
         };
         // total 指标按逻辑请求计数；原子标志合并 worker 与调用方的超时竞态。
         // Total timeouts count logical requests; an atomic flag merges worker/caller timeout races.
         let timed_out = matches!(outcome, Err(StorageError::RedisDurabilityDeadlineExceeded));
-        let outcome = outcome.map_err(|error| error.to_string());
-        for job in live {
-            if timed_out {
-                record_total_timeout(&job.state, &metrics);
+        match outcome {
+            Ok(statuses) if statuses.len() == total_entries => {
+                let mut cursor = 0;
+                for job in live {
+                    let next = cursor + job.entries.len();
+                    let slice = &statuses[cursor..next];
+                    let first_conflict_id = job
+                        .entries
+                        .iter()
+                        .zip(slice)
+                        .find(|(_, status)| **status == EnqueueItemStatus::Conflict)
+                        .map(|(entry, _)| entry.request_id.clone());
+                    let per_entry = job
+                        .entries
+                        .iter()
+                        .zip(slice)
+                        .map(|(entry, status)| match status {
+                            EnqueueItemStatus::Accepted => Ok(()),
+                            EnqueueItemStatus::Conflict => {
+                                Err(StorageError::from(StoreError::IdempotencyConflict {
+                                    request_id: entry.request_id.clone(),
+                                }))
+                            }
+                            EnqueueItemStatus::AbortedBySiblingConflict => {
+                                Err(StorageError::from(StoreError::IdempotencyConflict {
+                                    request_id: first_conflict_id
+                                        .clone()
+                                        .unwrap_or_else(|| entry.request_id.clone()),
+                                }))
+                            }
+                        })
+                        .collect();
+                    cursor = next;
+                    let _ = job.reply.send(Ok(per_entry));
+                }
             }
-            let _ = job
-                .reply
-                .send(outcome.clone().map_err(StorageError::BacklogEnqueueFailed));
+            Ok(_) => {
+                for job in live {
+                    let _ = job.reply.send(Err(StorageError::BacklogEnqueueFailed(
+                        "batch enqueue status count mismatch".to_string(),
+                    )));
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                for job in live {
+                    if timed_out {
+                        record_total_timeout(&job.state, &metrics);
+                    }
+                    let _ = job
+                        .reply
+                        .send(Err(StorageError::BacklogEnqueueFailed(message.clone())));
+                }
+            }
         }
     }
 }

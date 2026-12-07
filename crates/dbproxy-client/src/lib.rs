@@ -16,7 +16,7 @@ use std::{
     io,
     sync::{
         Arc, Mutex as StdMutex, PoisonError, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -35,8 +35,11 @@ use tiangz_dbproxy_core::{
 use tiangz_dbproxy_protocol::{
     DEFAULT_MAX_FRAME_BYTES, MAX_AUTH_TOKEN_BYTES, MAX_BATCH_LOAD_RECORDS,
     MAX_BATCH_SNAPSHOT_WRITES, MAX_CLIENT_NAME_BYTES, MAX_TRANSACTION_RECORDS,
-    PROTOCOL_FINGERPRINT, PROTOCOL_VERSION, ProtocolError, read_message, wire, write_message,
+    PROTOCOL_FINGERPRINT, PROTOCOL_VERSION, ProtocolError, encoded_frame_len, read_message, wire,
+    write_message,
 };
+#[cfg(test)]
+use tokio::time::timeout;
 use tokio::{
     io::AsyncWrite,
     net::{
@@ -45,7 +48,6 @@ use tokio::{
     },
     sync::{Mutex, MutexGuard, Semaphore, oneshot},
     task::JoinHandle,
-    time::timeout,
 };
 
 /// 每条连接默认同时在途的请求数，与服务端默认值一致。
@@ -238,6 +240,11 @@ pub enum ClientError {
     Remote(RemoteError),
 }
 
+enum ReconnectError {
+    BudgetExhausted,
+    Failed(ClientError),
+}
+
 type ResponseWaiter = oneshot::Sender<Result<wire::ResponseEnvelope, ClientError>>;
 
 /// 读取端结束的原因；每个等待者各自得到一个对应的错误。
@@ -278,8 +285,7 @@ struct PendingResponses {
 
 /// 发送端与读取任务共享的连接状态。 / Connection state shared by senders and the reader task.
 struct ConnectionShared {
-    opened_at: Instant,
-    last_frame_micros: AtomicU64,
+    frames_received: AtomicU64,
     usable: AtomicBool,
     pending: StdMutex<PendingResponses>,
 }
@@ -287,8 +293,7 @@ struct ConnectionShared {
 impl ConnectionShared {
     fn new() -> Self {
         Self {
-            opened_at: Instant::now(),
-            last_frame_micros: AtomicU64::new(0),
+            frames_received: AtomicU64::new(0),
             usable: AtomicBool::new(true),
             pending: StdMutex::new(PendingResponses::default()),
         }
@@ -296,10 +301,6 @@ impl ConnectionShared {
 
     fn pending(&self) -> std::sync::MutexGuard<'_, PendingResponses> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn now_micros(&self) -> u64 {
-        u64::try_from(self.opened_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
     fn usable(&self) -> bool {
@@ -329,8 +330,7 @@ impl ConnectionShared {
     }
 
     fn complete(&self, response: wire::ResponseEnvelope) {
-        self.last_frame_micros
-            .store(self.now_micros(), Ordering::Release);
+        self.frames_received.fetch_add(1, Ordering::AcqRel);
         // 超时后才到的响应已无人等待，直接丢弃。 / Late responses after a timeout have no waiter.
         let waiter = self.pending().waiters.remove(&response.rpc_id);
         if let Some(waiter) = waiter {
@@ -387,7 +387,8 @@ impl<W> Drop for WriteAttempt<'_, W> {
     }
 }
 
-/// 在同一预算内写完整帧；部分写失败或取消时释放写端，禁止复用截断流。 / Writes one frame within the shared budget and drops the write side after partial failure or cancellation.
+/// 在同一预算内写完整帧；编码超限在动连接前直接拒绝，部分写失败或取消时释放写端。
+/// Checks encoded frame length before touching the connection or marking `may_have_sent`; drops the write side after partial failure or cancellation.
 async fn write_request<W: AsyncWrite + Unpin>(
     writer: MutexGuard<'_, Option<W>>,
     shared: &ConnectionShared,
@@ -396,6 +397,14 @@ async fn write_request<W: AsyncWrite + Unpin>(
     budget: &mut RequestBudget,
 ) -> Result<(), ClientError> {
     budget.check()?;
+    let frame_len = encoded_frame_len(frame);
+    if !(1..=maximum).contains(&frame_len) {
+        return Err(ProtocolError::InvalidFrameLength {
+            length: frame_len,
+            maximum,
+        }
+        .into());
+    }
     let mut attempt = WriteAttempt {
         writer,
         shared,
@@ -489,8 +498,8 @@ impl ClientConnection {
                 body: Some(body),
             })),
         };
+        let frames_before = self.shared.frames_received.load(Ordering::Acquire);
         write_request(writer, &self.shared, &frame, self.max_frame_bytes, budget).await?;
-        let sent_at = self.shared.now_micros();
         match tokio::time::timeout_at(budget.deadline, response).await {
             Ok(Ok(Ok(response))) if response.error.is_some() => {
                 Err(ClientError::Remote(remote_error(response.error)))
@@ -501,7 +510,7 @@ impl ClientConnection {
                 // 发出后连一帧都没收到才判定连接失效；其他请求有响应说明只是这个请求慢。
                 // Only a connection silent since this send is presumed dead; other responses mean this request is
                 // merely slow.
-                if self.shared.last_frame_micros.load(Ordering::Acquire) < sent_at {
+                if self.shared.frames_received.load(Ordering::Acquire) == frames_before {
                     self.shared.mark_unusable();
                 }
                 Err(ClientError::RequestTimeout)
@@ -533,6 +542,7 @@ async fn read_responses(mut reader: OwnedReadHalf, shared: Arc<ConnectionShared>
 pub struct DbProxyClient {
     connection: Arc<RwLock<Arc<ClientConnection>>>,
     reconnecting: Arc<Mutex<()>>,
+    next_candidate: Arc<AtomicUsize>,
     config: ClientConfig,
 }
 
@@ -807,11 +817,13 @@ impl DbProxyClient {
         let mut last_error = None;
         let mut last_rejection = None;
         for endpoint_index in 0..candidates.len() {
-            match Self::connect_observed(&config, endpoint_index).await {
+            match Self::connect_observed(&config, endpoint_index, config.connect_timeout).await {
                 Ok(connection) => {
+                    let next = (endpoint_index + 1) % candidates.len();
                     return Ok(Self {
                         connection: Arc::new(RwLock::new(Arc::new(connection))),
                         reconnecting: Arc::new(Mutex::new(())),
+                        next_candidate: Arc::new(AtomicUsize::new(next)),
                         config,
                     });
                 }
@@ -830,9 +842,10 @@ impl DbProxyClient {
     async fn connect_observed(
         config: &ClientConfig,
         endpoint_index: usize,
+        attempt_timeout: Duration,
     ) -> Result<ClientConnection, ClientError> {
         let started_at = Instant::now();
-        let result = Self::connect_single(config, endpoint_index).await;
+        let result = Self::connect_single(config, endpoint_index, attempt_timeout).await;
         if let Some(observer) = &config.observer {
             observer.connection_attempt(
                 endpoint_index,
@@ -846,6 +859,7 @@ impl DbProxyClient {
     async fn connect_single(
         config: &ClientConfig,
         endpoint_index: usize,
+        attempt_timeout: Duration,
     ) -> Result<ClientConnection, ClientError> {
         let candidates = config.endpoint_candidates()?;
         let endpoint = candidates
@@ -875,7 +889,8 @@ impl DbProxyClient {
         }
         RequestBudget::new(config.request_timeout)?;
 
-        let mut stream = timeout(config.connect_timeout, TcpStream::connect(endpoint))
+        let deadline = tokio::time::Instant::now() + attempt_timeout;
+        let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(endpoint))
             .await
             .map_err(|_| ClientError::ConnectTimeout)?
             .map_err(ProtocolError::from)?;
@@ -889,14 +904,14 @@ impl DbProxyClient {
                 client_name: config.client_name.clone(),
             })),
         };
-        timeout(
-            config.connect_timeout,
+        tokio::time::timeout_at(
+            deadline,
             write_message(&mut stream, &hello, config.max_frame_bytes),
         )
         .await
         .map_err(|_| ClientError::ConnectTimeout)??;
-        let frame = timeout(
-            config.connect_timeout,
+        let frame = tokio::time::timeout_at(
+            deadline,
             read_message::<_, wire::ServerFrame>(&mut stream, config.max_frame_bytes),
         )
         .await
@@ -970,29 +985,99 @@ impl DbProxyClient {
         result
     }
 
+    #[cfg(test)]
     async fn call(
+        &self,
+        budget: RequestBudget,
+        body: wire::request_envelope::Body,
+    ) -> Result<wire::ResponseEnvelope, ClientError> {
+        self.call_parsed(budget, body, Ok).await
+    }
+
+    async fn call_parsed<T, F>(
         &self,
         mut budget: RequestBudget,
         body: wire::request_envelope::Body,
-    ) -> Result<wire::ResponseEnvelope, ClientError> {
+        parse: F,
+    ) -> Result<T, ClientError>
+    where
+        F: FnOnce(wire::ResponseEnvelope) -> Result<T, ClientError>,
+    {
+        let mutating = is_mutating_request(&body);
         match self.call_attempt(body.clone(), &mut budget).await {
-            Ok(response) => Ok(response),
-            Err(error) if is_reconnectable(&error) => {
+            Ok(response) => parse(response),
+            Err(first_error) if is_reconnectable(&first_error) => {
+                // 仅在“可能修改状态的写类请求且首次尝试已开始写帧”时，才需保留“原写入结果未知”语义；
+                // 只读请求或首次未发帧时，应如实透传备用节点的明确拒绝或响应错误。
+                // Only state-mutating requests that started writing on the first attempt have an
+                // unknown commit outcome; read-only requests and unsent first attempts must surface
+                // the fallback endpoint's explicit rejection verbatim.
+                let first_may_have_sent = budget.may_have_sent();
+                let first_write_may_have_sent = mutating && first_may_have_sent;
                 budget.check()?;
-                tokio::time::timeout_at(budget.deadline, self.reconnect_next())
-                    .await
-                    .map_err(|_| budget.timeout_error())??;
-                self.call_attempt(body, &mut budget).await
+                let reconnect_result = tokio::time::timeout_at(
+                    budget.deadline,
+                    self.reconnect_next_inner(budget.deadline),
+                )
+                .await
+                .map_err(|_| budget.timeout_error())?;
+                if let Err(reconnect_error) = reconnect_result {
+                    budget.check()?;
+                    // 若首次写类尝试已开始写帧，禁止用任何候选节点的重连失败掩盖“原写入结果未知”语义。
+                    // Never mask an already-sent mutating write's unknown outcome with a fallback reconnect failure.
+                    return match reconnect_error {
+                        ReconnectError::BudgetExhausted => Err(budget.timeout_error()),
+                        ReconnectError::Failed(_) if first_write_may_have_sent => Err(first_error),
+                        ReconnectError::Failed(error) => Err(error),
+                    };
+                }
+                match self.call_attempt(body, &mut budget).await.and_then(parse) {
+                    Ok(response) => Ok(response),
+                    Err(ClientError::RequestNotSentTimeout) if first_may_have_sent => {
+                        Err(ClientError::RequestTimeout)
+                    }
+                    Err(
+                        ClientError::ConnectTimeout
+                        | ClientError::ConnectionUnusable
+                        | ClientError::InvalidConfig(_)
+                        | ClientError::Protocol(_)
+                        | ClientError::UnexpectedResponse(_)
+                        | ClientError::Remote(RemoteError {
+                            code:
+                                wire::ErrorCode::Unauthorized
+                                | wire::ErrorCode::ProtocolMismatch
+                                | wire::ErrorCode::InvalidRequest,
+                            ..
+                        }),
+                    ) if first_write_may_have_sent => Err(first_error),
+                    Err(error) => Err(error),
+                }
             }
             Err(error) => Err(error),
         }
     }
 
-    /// 当前连接失效时换到下一个候选地址；旧连接上已发出的请求仍可收到响应。
-    /// Replace an unusable connection with the next candidate; requests already sent on the old one may still
-    /// be answered.
-    async fn reconnect_next(&self) -> Result<(), ClientError> {
-        let candidates = self.config.endpoint_candidates()?;
+    /// 当前连接失效时换到下一个候选地址；保留轮询游标并按所有剩余候选均分连接超时，防止挂起节点永久阻断后续或已恢复的原候选。
+    /// Replace an unusable connection with the next candidate; advances a persistent failover cursor and
+    /// splits remaining budget across all remaining candidates so one hung endpoint cannot starve later or recovered endpoints.
+    #[cfg(test)]
+    async fn reconnect_next(&self, deadline: tokio::time::Instant) -> Result<(), ClientError> {
+        self.reconnect_next_inner(deadline)
+            .await
+            .map_err(|error| match error {
+                ReconnectError::BudgetExhausted => ClientError::ConnectTimeout,
+                ReconnectError::Failed(error) => error,
+            })
+    }
+
+    async fn reconnect_next_inner(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), ReconnectError> {
+        let candidates = self
+            .config
+            .endpoint_candidates()
+            .map_err(ReconnectError::Failed)?;
         let _reconnecting = self.reconnecting.lock().await;
         let current = self.current();
         // 并发失败者可能排在成功重连者后面，不要再替换已修复的连接。
@@ -1001,11 +1086,30 @@ impl DbProxyClient {
             return Ok(());
         }
         let current_index = current.endpoint_index;
+        let start_index = self.next_candidate.load(Ordering::Acquire) % candidates.len();
+        let order: Vec<usize> = (0..candidates.len())
+            .map(|step| (start_index + step) % candidates.len())
+            .collect();
         let mut last_error = None;
         let mut last_rejection = None;
-        for offset in 1..=candidates.len() {
-            let endpoint_index = (current_index + offset) % candidates.len();
-            match Self::connect_observed(&self.config, endpoint_index).await {
+        let mut slice_clamped_timeout = false;
+        for (step, &endpoint_index) in order.iter().enumerate() {
+            // 先推进游标再等待建连：即便在挂起节点上被外层预算取消，下一次重连也会从后续候选继续。
+            // Advance cursor before awaiting so budget cancellation on a hung endpoint advances to the next candidate.
+            self.next_candidate
+                .store((endpoint_index + 1) % candidates.len(), Ordering::Release);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ReconnectError::BudgetExhausted);
+            }
+            let remaining_for_slice = (order.len() - step) as u32;
+            let slice = remaining
+                .checked_div(remaining_for_slice)
+                .unwrap_or(remaining)
+                .max(Duration::from_millis(25))
+                .min(remaining);
+            let attempt_timeout = self.config.connect_timeout.min(slice);
+            match Self::connect_observed(&self.config, endpoint_index, attempt_timeout).await {
                 Ok(next) => {
                     *self
                         .connection
@@ -1016,16 +1120,29 @@ impl DbProxyClient {
                     }
                     return Ok(());
                 }
-                Err(error) if is_endpoint_unavailable(&error) => last_error = Some(error),
-                Err(error) if is_candidate_handshake_rejection(&error) => {
-                    last_rejection = Some(error)
+                Err(error) if is_endpoint_unavailable(&error) => {
+                    if matches!(error, ClientError::ConnectTimeout)
+                        && slice < self.config.connect_timeout
+                    {
+                        slice_clamped_timeout = true;
+                    }
+                    last_error = Some(error);
                 }
-                Err(error) => return Err(error),
+                Err(error) if is_candidate_handshake_rejection(&error) => {
+                    last_rejection = Some(error);
+                }
+                Err(error) => return Err(ReconnectError::Failed(error)),
             }
         }
-        Err(last_rejection
-            .or(last_error)
-            .unwrap_or(ClientError::ConnectionClosed))
+        if let Some(rejection) = last_rejection {
+            return Err(ReconnectError::Failed(rejection));
+        }
+        if slice_clamped_timeout {
+            return Err(ReconnectError::BudgetExhausted);
+        }
+        Err(ReconnectError::Failed(
+            last_error.unwrap_or(ClientError::ConnectionClosed),
+        ))
     }
 
     /// 默认读取主库已提交状态，失败不回退旧缓存。
@@ -1051,26 +1168,37 @@ impl DbProxyClient {
         min_revision: Option<Revision>,
     ) -> Result<Option<SnapshotEnvelope>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadSnapshot(wire::LoadSnapshotRequest {
-                    record: Some(record.into()),
-                    allow_stale,
-                    min_revision: min_revision.map(|r| r.0),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadSnapshot(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "load returned another response type",
-            ));
-        };
-        result
-            .snapshot
-            .map(TryInto::try_into)
-            .transpose()
-            .map_err(Into::into)
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadSnapshot(wire::LoadSnapshotRequest {
+                record: Some(record.into()),
+                allow_stale,
+                min_revision: min_revision.map(|r| r.0),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadSnapshot(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "load returned another response type",
+                    ));
+                };
+                let snapshot: Option<SnapshotEnvelope> = result
+                    .snapshot
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .map_err(ClientError::from)?;
+                if snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| &snapshot.record != record)
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "load snapshot identity mismatch",
+                    ));
+                }
+                Ok(snapshot)
+            },
+        )
+        .await
     }
 
     pub async fn load_multi(
@@ -1113,63 +1241,68 @@ impl DbProxyClient {
                 "batch load records contain duplicates",
             ));
         }
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadMultiSnapshot(wire::LoadMultiSnapshotRequest {
-                    records: records.iter().map(Into::into).collect(),
-                    allow_stale,
-                    min_revisions: min_revisions.iter().map(|r| r.0).collect(),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadMultiSnapshot(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "batch load returned another response type",
-            ));
-        };
-        if result.entries.len() != records.len() {
-            return Err(ClientError::UnexpectedResponse(
-                "batch load returned a mismatched result count",
-            ));
-        }
-        result
-            .entries
-            .into_iter()
-            .zip(records)
-            .map(|(entry, expected)| {
-                let snapshot = entry
-                    .snapshot
-                    .map(TryInto::try_into)
-                    .transpose()
-                    .map_err(ClientError::from)?;
-                if snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot: &SnapshotEnvelope| &snapshot.record != expected)
-                {
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadMultiSnapshot(wire::LoadMultiSnapshotRequest {
+                records: records.iter().map(Into::into).collect(),
+                allow_stale,
+                min_revisions: min_revisions.iter().map(|r| r.0).collect(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadMultiSnapshot(result)) = response.body
+                else {
                     return Err(ClientError::UnexpectedResponse(
-                        "batch load snapshot identity mismatch",
+                        "batch load returned another response type",
+                    ));
+                };
+                if result.entries.len() != records.len() {
+                    return Err(ClientError::UnexpectedResponse(
+                        "batch load returned a mismatched result count",
                     ));
                 }
-                Ok(snapshot)
-            })
-            .collect()
+                result
+                    .entries
+                    .into_iter()
+                    .zip(records)
+                    .map(|(entry, expected)| {
+                        let snapshot = entry
+                            .snapshot
+                            .map(TryInto::try_into)
+                            .transpose()
+                            .map_err(ClientError::from)?;
+                        if snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot: &SnapshotEnvelope| &snapshot.record != expected)
+                        {
+                            return Err(ClientError::UnexpectedResponse(
+                                "batch load snapshot identity mismatch",
+                            ));
+                        }
+                        Ok(snapshot)
+                    })
+                    .collect()
+            },
+        )
+        .await
     }
 
     pub async fn save(&self, request: SnapshotWrite) -> Result<SnapshotWriteOutcome, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::SaveSnapshot((&request).into()),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::SaveSnapshot(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "save returned another response type",
-            ));
-        };
-        snapshot_write_outcome(result)
+        let expected_revision = request.expected_revision;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::SaveSnapshot((&request).into()),
+            |response| {
+                let Some(wire::response_envelope::Body::SaveSnapshot(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "save returned another response type",
+                    ));
+                };
+                snapshot_write_outcome(result, expected_revision)
+            },
+        )
+        .await
     }
 
     pub async fn save_multi(
@@ -1178,35 +1311,40 @@ impl DbProxyClient {
     ) -> Result<Vec<BatchSnapshotWriteOutcome>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
         validate_snapshot_write_batch(requests)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotRequest {
-                    writes: requests.iter().map(Into::into).collect(),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::SaveMultiSnapshot(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "batch save returned another response type",
-            ));
-        };
-        if result.entries.len() != requests.len() {
-            return Err(ClientError::UnexpectedResponse(
-                "batch save returned a mismatched result count",
-            ));
-        }
-        result
-            .entries
-            .into_iter()
-            .map(|entry| match (entry.result, entry.error) {
-                (Some(result), None) => snapshot_write_outcome(result).map(Ok),
-                (None, Some(error)) => Ok(Err(remote_error(Some(error)))),
-                _ => Err(ClientError::UnexpectedResponse(
-                    "batch save entry has an invalid result shape",
-                )),
-            })
-            .collect()
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotRequest {
+                writes: requests.iter().map(Into::into).collect(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::SaveMultiSnapshot(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "batch save returned another response type",
+                    ));
+                };
+                if result.entries.len() != requests.len() {
+                    return Err(ClientError::UnexpectedResponse(
+                        "batch save returned a mismatched result count",
+                    ));
+                }
+                result
+                    .entries
+                    .into_iter()
+                    .zip(requests)
+                    .map(|(entry, request)| match (entry.result, entry.error) {
+                        (Some(result), None) => {
+                            snapshot_write_outcome(result, request.expected_revision).map(Ok)
+                        }
+                        (None, Some(error)) => Ok(Err(remote_error(Some(error)))),
+                        _ => Err(ClientError::UnexpectedResponse(
+                            "batch save entry has an invalid result shape",
+                        )),
+                    })
+                    .collect()
+            },
+        )
+        .await
     }
 
     /// 把允许回退的普通快照写入 Redis 持久积压；成功只表示 backlog 已接收，
@@ -1214,25 +1352,27 @@ impl DbProxyClient {
     /// backlog accepted it, not that PostgreSQL has already committed it.
     pub async fn enqueue_snapshot(&self, request: SnapshotWrite) -> Result<(), ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::EnqueueSnapshot(wire::EnqueueSnapshotRequest {
-                    write: Some((&request).into()),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::EnqueueSnapshot(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "enqueue returned another response type",
-            ));
-        };
-        if !result.accepted {
-            return Err(ClientError::UnexpectedResponse(
-                "enqueue returned accepted=false without an error",
-            ));
-        }
-        Ok(())
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::EnqueueSnapshot(wire::EnqueueSnapshotRequest {
+                write: Some((&request).into()),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::EnqueueSnapshot(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "enqueue returned another response type",
+                    ));
+                };
+                if !result.accepted {
+                    return Err(ClientError::UnexpectedResponse(
+                        "enqueue returned accepted=false without an error",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     pub async fn enqueue_multi_snapshot(
@@ -1241,38 +1381,38 @@ impl DbProxyClient {
     ) -> Result<Vec<BatchSnapshotEnqueueOutcome>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
         validate_snapshot_write_batch(requests)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::EnqueueMultiSnapshot(
-                    wire::EnqueueMultiSnapshotRequest {
-                        writes: requests.iter().map(Into::into).collect(),
-                    },
-                ),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::EnqueueMultiSnapshot(result)) = response.body
-        else {
-            return Err(ClientError::UnexpectedResponse(
-                "batch enqueue returned another response type",
-            ));
-        };
-        if result.entries.len() != requests.len() {
-            return Err(ClientError::UnexpectedResponse(
-                "batch enqueue returned a mismatched result count",
-            ));
-        }
-        result
-            .entries
-            .into_iter()
-            .map(|entry| match (entry.accepted, entry.error) {
-                (true, None) => Ok(Ok(())),
-                (false, Some(error)) => Ok(Err(remote_error(Some(error)))),
-                _ => Err(ClientError::UnexpectedResponse(
-                    "batch enqueue entry has an invalid result shape",
-                )),
-            })
-            .collect()
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::EnqueueMultiSnapshot(wire::EnqueueMultiSnapshotRequest {
+                writes: requests.iter().map(Into::into).collect(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::EnqueueMultiSnapshot(result)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "batch enqueue returned another response type",
+                    ));
+                };
+                if result.entries.len() != requests.len() {
+                    return Err(ClientError::UnexpectedResponse(
+                        "batch enqueue returned a mismatched result count",
+                    ));
+                }
+                result
+                    .entries
+                    .into_iter()
+                    .map(|entry| match (entry.accepted, entry.error) {
+                        (true, None) => Ok(Ok(())),
+                        (false, Some(error)) => Ok(Err(remote_error(Some(error)))),
+                        _ => Err(ClientError::UnexpectedResponse(
+                            "batch enqueue entry has an invalid result shape",
+                        )),
+                    })
+                    .collect()
+            },
+        )
+        .await
     }
 
     pub async fn apply_transaction(
@@ -1280,30 +1420,46 @@ impl DbProxyClient {
         request: TransactionalWrite,
     ) -> Result<TransactionalWriteOutcome, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::ApplyTransaction((&request).into()),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::ApplyTransaction(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "transaction returned another response type",
-            ));
-        };
-        match wire::WriteDisposition::try_from(result.disposition).ok() {
-            Some(wire::WriteDisposition::Applied) => Ok(TransactionalWriteOutcome::Applied {
-                new_revision: Revision(result.new_revision),
-                result: result.result,
-            }),
-            Some(wire::WriteDisposition::Duplicate) => Ok(TransactionalWriteOutcome::Duplicate {
-                new_revision: Revision(result.new_revision),
-                result: result.result,
-            }),
-            _ => Err(ClientError::UnexpectedResponse(
-                "transaction returned an invalid disposition",
-            )),
-        }
+        let expected_new_revision = request
+            .expected_revision
+            .0
+            .checked_add(1)
+            .ok_or(ClientError::InvalidConfig("expected revision overflow"))?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::ApplyTransaction((&request).into()),
+            |response| {
+                let Some(wire::response_envelope::Body::ApplyTransaction(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "transaction returned another response type",
+                    ));
+                };
+                if result.new_revision != expected_new_revision {
+                    return Err(ClientError::UnexpectedResponse(
+                        "transaction returned an unexpected revision",
+                    ));
+                }
+                match wire::WriteDisposition::try_from(result.disposition).ok() {
+                    Some(wire::WriteDisposition::Applied) => {
+                        Ok(TransactionalWriteOutcome::Applied {
+                            new_revision: Revision(result.new_revision),
+                            result: result.result,
+                        })
+                    }
+                    Some(wire::WriteDisposition::Duplicate) => {
+                        Ok(TransactionalWriteOutcome::Duplicate {
+                            new_revision: Revision(result.new_revision),
+                            result: result.result,
+                        })
+                    }
+                    _ => Err(ClientError::UnexpectedResponse(
+                        "transaction returned an invalid disposition",
+                    )),
+                }
+            },
+        )
+        .await
     }
 
     /// 查询一次已经提交的事务结果；只用于恢复“提交成功但调用方未收到响应”的窄窗口。
@@ -1315,40 +1471,45 @@ impl DbProxyClient {
         record: &RecordKey,
     ) -> Result<Option<TransactionReceipt>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadTransaction(wire::LoadTransactionRequest {
-                    operation_id: operation_id.to_string(),
-                    record: Some(record.into()),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadTransaction(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "transaction lookup returned another response type",
-            ));
-        };
-        let Some(receipt) = result.receipt else {
-            return Ok(None);
-        };
-        let receipt_record: RecordKey = receipt
-            .record
-            .ok_or(ClientError::UnexpectedResponse(
-                "transaction receipt is missing its record",
-            ))?
-            .try_into()?;
-        if receipt.operation_id != operation_id || &receipt_record != record {
-            return Err(ClientError::UnexpectedResponse(
-                "transaction receipt identity mismatch",
-            ));
-        }
-        Ok(Some(TransactionReceipt {
-            operation_id: receipt.operation_id,
-            record: receipt_record,
-            new_revision: Revision(receipt.new_revision),
-            result: receipt.result,
-        }))
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadTransaction(wire::LoadTransactionRequest {
+                operation_id: operation_id.to_string(),
+                record: Some(record.into()),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadTransaction(result)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "transaction lookup returned another response type",
+                    ));
+                };
+                let Some(receipt) = result.receipt else {
+                    return Ok(None);
+                };
+                let receipt_record: RecordKey = receipt
+                    .record
+                    .ok_or(ClientError::UnexpectedResponse(
+                        "transaction receipt is missing its record",
+                    ))?
+                    .try_into()?;
+                if receipt.operation_id != operation_id
+                    || &receipt_record != record
+                    || receipt.new_revision == 0
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "transaction receipt identity mismatch",
+                    ));
+                }
+                Ok(Some(TransactionReceipt {
+                    operation_id: receipt.operation_id,
+                    record: receipt_record,
+                    new_revision: Revision(receipt.new_revision),
+                    result: receipt.result,
+                }))
+            },
+        )
+        .await
     }
 
     pub async fn apply_multi_transaction(
@@ -1377,6 +1538,23 @@ impl DbProxyClient {
                 "multi-record transaction size is outside the protocol limit",
             ));
         }
+        let expected_revisions = request
+            .writes
+            .iter()
+            .map(|write| {
+                let next = write
+                    .expected_revision
+                    .0
+                    .checked_add(1)
+                    .ok_or(ClientError::InvalidConfig("expected revision overflow"))?;
+                Ok((write.record.clone(), Revision(next)))
+            })
+            .collect::<Result<HashMap<_, _>, ClientError>>()?;
+        if expected_revisions.len() != request.writes.len() {
+            return Err(ClientError::InvalidConfig(
+                "multi-record transaction writes contain duplicate records",
+            ));
+        }
         let is_commit = effects.is_some();
         let body = if let Some(effects) = effects {
             if effects.appends.len() > MAX_TRANSACTION_RECORDS
@@ -1400,50 +1578,70 @@ impl DbProxyClient {
                 },
             )
         };
-        let response = self.call(budget, body).await?;
-        let result = match response.body {
-            Some(wire::response_envelope::Body::ApplyMultiTransaction(r)) if !is_commit => r,
-            Some(wire::response_envelope::Body::CommitRecords(r)) if is_commit => r,
-            _ => {
+        self.call_parsed(budget, body, |response| {
+            let result = match response.body {
+                Some(wire::response_envelope::Body::ApplyMultiTransaction(r)) if !is_commit => r,
+                Some(wire::response_envelope::Body::CommitRecords(r)) if is_commit => r,
+                _ => {
+                    return Err(ClientError::UnexpectedResponse(
+                        "record commit returned another response type",
+                    ));
+                }
+            };
+            let records = result
+                .records
+                .into_iter()
+                .map(|receipt| {
+                    let record = receipt
+                        .record
+                        .ok_or(ClientError::UnexpectedResponse(
+                            "multi-transaction receipt is missing its record",
+                        ))?
+                        .try_into()?;
+                    Ok(TransactionRecordReceipt {
+                        record,
+                        new_revision: Revision(receipt.new_revision),
+                    })
+                })
+                .collect::<Result<Vec<_>, ClientError>>()?;
+            if records.len() != expected_revisions.len()
+                || records
+                    .iter()
+                    .map(|r| &r.record)
+                    .collect::<HashSet<_>>()
+                    .len()
+                    != records.len()
+                || records
+                    .iter()
+                    .any(|r| expected_revisions.get(&r.record) != Some(&r.new_revision))
+            {
                 return Err(ClientError::UnexpectedResponse(
-                    "record commit returned another response type",
+                    "multi-transaction receipt does not match requested records",
                 ));
             }
-        };
-        let records = result
-            .records
-            .into_iter()
-            .map(|receipt| {
-                let record = receipt
-                    .record
-                    .ok_or(ClientError::UnexpectedResponse(
-                        "multi-transaction receipt is missing its record",
-                    ))?
-                    .try_into()?;
-                Ok(TransactionRecordReceipt {
-                    record,
-                    new_revision: Revision(receipt.new_revision),
-                })
-            })
-            .collect::<Result<Vec<_>, ClientError>>()?;
-        let disposition = wire::WriteDisposition::try_from(result.disposition).map_err(|_| {
-            ClientError::UnexpectedResponse("multi-transaction disposition is invalid")
-        })?;
-        match disposition {
-            wire::WriteDisposition::Applied => Ok(MultiRecordTransactionalWriteOutcome::Applied {
-                records,
-                result: result.result,
-            }),
-            wire::WriteDisposition::Duplicate => {
-                Ok(MultiRecordTransactionalWriteOutcome::Duplicate {
-                    records,
-                    result: result.result,
-                })
+            let disposition =
+                wire::WriteDisposition::try_from(result.disposition).map_err(|_| {
+                    ClientError::UnexpectedResponse("multi-transaction disposition is invalid")
+                })?;
+            match disposition {
+                wire::WriteDisposition::Applied => {
+                    Ok(MultiRecordTransactionalWriteOutcome::Applied {
+                        records,
+                        result: result.result,
+                    })
+                }
+                wire::WriteDisposition::Duplicate => {
+                    Ok(MultiRecordTransactionalWriteOutcome::Duplicate {
+                        records,
+                        result: result.result,
+                    })
+                }
+                _ => Err(ClientError::UnexpectedResponse(
+                    "multi-transaction returned an invalid disposition",
+                )),
             }
-            _ => Err(ClientError::UnexpectedResponse(
-                "multi-transaction returned an invalid disposition",
-            )),
-        }
+        })
+        .await
     }
 
     pub async fn load_multi_transaction(
@@ -1460,73 +1658,99 @@ impl DbProxyClient {
                 "multi-transaction lookup arguments are invalid",
             ));
         }
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadMultiTransaction(
-                    wire::LoadMultiTransactionRequest {
-                        operation_id: operation_id.to_string(),
-                        records: records.iter().map(Into::into).collect(),
-                    },
-                ),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadMultiTransaction(result)) = response.body
-        else {
-            return Err(ClientError::UnexpectedResponse(
-                "multi-transaction lookup returned another response type",
-            ));
-        };
-        let Some(receipt) = result.receipt else {
-            return Ok(None);
-        };
-        if receipt.operation_id != operation_id {
-            return Err(ClientError::UnexpectedResponse(
-                "multi-transaction receipt identity mismatch",
-            ));
-        }
-        let receipts = receipt
-            .records
-            .into_iter()
-            .map(|item| {
-                Ok(TransactionRecordReceipt {
-                    record: item
-                        .record
-                        .ok_or(ClientError::UnexpectedResponse(
-                            "multi-transaction lookup record is missing",
-                        ))?
-                        .try_into()?,
-                    new_revision: Revision(item.new_revision),
-                })
-            })
-            .collect::<Result<Vec<_>, ClientError>>()?;
-        Ok(Some(MultiRecordTransactionReceipt {
-            operation_id: receipt.operation_id,
-            records: receipts,
-            result: receipt.result,
-        }))
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadMultiTransaction(wire::LoadMultiTransactionRequest {
+                operation_id: operation_id.to_string(),
+                records: records.iter().map(Into::into).collect(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadMultiTransaction(result)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "multi-transaction lookup returned another response type",
+                    ));
+                };
+                let Some(receipt) = result.receipt else {
+                    return Ok(None);
+                };
+                if receipt.operation_id != operation_id {
+                    return Err(ClientError::UnexpectedResponse(
+                        "multi-transaction receipt identity mismatch",
+                    ));
+                }
+                let receipts = receipt
+                    .records
+                    .into_iter()
+                    .map(|item| {
+                        Ok(TransactionRecordReceipt {
+                            record: item
+                                .record
+                                .ok_or(ClientError::UnexpectedResponse(
+                                    "multi-transaction lookup record is missing",
+                                ))?
+                                .try_into()?,
+                            new_revision: Revision(item.new_revision),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, ClientError>>()?;
+                let expected_set: HashSet<&RecordKey> = records.iter().collect();
+                if receipts.len() != expected_set.len()
+                    || receipts
+                        .iter()
+                        .map(|r| &r.record)
+                        .collect::<HashSet<_>>()
+                        .len()
+                        != receipts.len()
+                    || receipts.iter().any(|r| {
+                        !expected_set.contains(&r.record) || r.new_revision == Revision::ZERO
+                    })
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "multi-transaction lookup receipt does not match requested records",
+                    ));
+                }
+                Ok(Some(MultiRecordTransactionReceipt {
+                    operation_id: receipt.operation_id,
+                    records: receipts,
+                    result: receipt.result,
+                }))
+            },
+        )
+        .await
     }
 
     pub async fn load_trade(&self, trade_id: &str) -> Result<Option<TradeEnvelope>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadTrade(wire::LoadTradeRequest {
-                    trade_id: trade_id.to_string(),
-                }),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadTrade(result)) = response.body else {
-            return Err(ClientError::UnexpectedResponse(
-                "trade lookup returned another response type",
-            ));
-        };
-        result
-            .trade
-            .map(TryInto::try_into)
-            .transpose()
-            .map_err(Into::into)
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadTrade(wire::LoadTradeRequest {
+                trade_id: trade_id.to_string(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadTrade(result)) = response.body else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade lookup returned another response type",
+                    ));
+                };
+                let trade: Option<TradeEnvelope> = result
+                    .trade
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .map_err(ClientError::from)?;
+                if trade
+                    .as_ref()
+                    .is_some_and(|trade| trade.trade_id != trade_id)
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade lookup identity mismatch",
+                    ));
+                }
+                Ok(trade)
+            },
+        )
+        .await
     }
 
     pub async fn apply_trade_transaction(
@@ -1536,41 +1760,45 @@ impl DbProxyClient {
         let budget = RequestBudget::new(self.config.request_timeout)?;
         let operation_id = request.operation_id.clone();
         let trade_id = request.transition.trade_id.clone();
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::ApplyTradeTransaction((&request).into()),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::ApplyTradeTransaction(result)) = response.body
-        else {
-            return Err(ClientError::UnexpectedResponse(
-                "trade transaction returned another response type",
-            ));
-        };
-        let receipt: TradeReceipt = result
-            .receipt
-            .ok_or(ClientError::UnexpectedResponse(
-                "trade transaction response is missing its receipt",
-            ))?
-            .try_into()?;
-        if receipt.operation_id != operation_id
-            || receipt.trade_id != trade_id
-            || !trade_receipt_matches_request(&receipt, &request)
-        {
-            return Err(ClientError::UnexpectedResponse(
-                "trade transaction receipt does not match the request",
-            ));
-        }
-        match wire::WriteDisposition::try_from(result.disposition).ok() {
-            Some(wire::WriteDisposition::Applied) => Ok(TradeTransactionOutcome::Applied(receipt)),
-            Some(wire::WriteDisposition::Duplicate) => {
-                Ok(TradeTransactionOutcome::Duplicate(receipt))
-            }
-            _ => Err(ClientError::UnexpectedResponse(
-                "trade transaction returned an invalid disposition",
-            )),
-        }
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::ApplyTradeTransaction((&request).into()),
+            |response| {
+                let Some(wire::response_envelope::Body::ApplyTradeTransaction(result)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade transaction returned another response type",
+                    ));
+                };
+                let receipt: TradeReceipt = result
+                    .receipt
+                    .ok_or(ClientError::UnexpectedResponse(
+                        "trade transaction response is missing its receipt",
+                    ))?
+                    .try_into()?;
+                if receipt.operation_id != operation_id
+                    || receipt.trade_id != trade_id
+                    || !trade_receipt_matches_request(&receipt, &request)
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade transaction receipt does not match the request",
+                    ));
+                }
+                match wire::WriteDisposition::try_from(result.disposition).ok() {
+                    Some(wire::WriteDisposition::Applied) => {
+                        Ok(TradeTransactionOutcome::Applied(receipt))
+                    }
+                    Some(wire::WriteDisposition::Duplicate) => {
+                        Ok(TradeTransactionOutcome::Duplicate(receipt))
+                    }
+                    _ => Err(ClientError::UnexpectedResponse(
+                        "trade transaction returned an invalid disposition",
+                    )),
+                }
+            },
+        )
+        .await
     }
 
     pub async fn load_trade_transaction(
@@ -1579,36 +1807,36 @@ impl DbProxyClient {
         trade_id: &str,
     ) -> Result<Option<TradeReceipt>, ClientError> {
         let budget = RequestBudget::new(self.config.request_timeout)?;
-        let response = self
-            .call(
-                budget,
-                wire::request_envelope::Body::LoadTradeTransaction(
-                    wire::LoadTradeTransactionRequest {
-                        operation_id: operation_id.to_string(),
-                        trade_id: trade_id.to_string(),
-                    },
-                ),
-            )
-            .await?;
-        let Some(wire::response_envelope::Body::LoadTradeTransaction(result)) = response.body
-        else {
-            return Err(ClientError::UnexpectedResponse(
-                "trade transaction lookup returned another response type",
-            ));
-        };
-        let receipt = result
-            .receipt
-            .map(TryInto::try_into)
-            .transpose()
-            .map_err(ClientError::from)?;
-        if receipt.as_ref().is_some_and(|receipt: &TradeReceipt| {
-            receipt.operation_id != operation_id || receipt.trade_id != trade_id
-        }) {
-            return Err(ClientError::UnexpectedResponse(
-                "trade transaction lookup identity mismatch",
-            ));
-        }
-        Ok(receipt)
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::LoadTradeTransaction(wire::LoadTradeTransactionRequest {
+                operation_id: operation_id.to_string(),
+                trade_id: trade_id.to_string(),
+            }),
+            |response| {
+                let Some(wire::response_envelope::Body::LoadTradeTransaction(result)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade transaction lookup returned another response type",
+                    ));
+                };
+                let receipt = result
+                    .receipt
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .map_err(ClientError::from)?;
+                if receipt.as_ref().is_some_and(|receipt: &TradeReceipt| {
+                    receipt.operation_id != operation_id || receipt.trade_id != trade_id
+                }) {
+                    return Err(ClientError::UnexpectedResponse(
+                        "trade transaction lookup identity mismatch",
+                    ));
+                }
+                Ok(receipt)
+            },
+        )
+        .await
     }
 }
 
@@ -1856,17 +2084,42 @@ fn remote_error(error: Option<wire::RpcError>) -> RemoteError {
 
 fn snapshot_write_outcome(
     result: wire::SaveSnapshotResponse,
+    expected_revision: Option<Revision>,
 ) -> Result<SnapshotWriteOutcome, ClientError> {
-    match wire::WriteDisposition::try_from(result.disposition).ok() {
-        Some(wire::WriteDisposition::Applied) => Ok(SnapshotWriteOutcome::Applied {
-            revision: Revision(result.revision),
-        }),
-        Some(wire::WriteDisposition::Duplicate) => Ok(SnapshotWriteOutcome::Duplicate {
-            revision: Revision(result.revision),
-        }),
-        _ => Err(ClientError::UnexpectedResponse(
-            "save returned an invalid disposition",
-        )),
+    let disposition = match wire::WriteDisposition::try_from(result.disposition).ok() {
+        Some(wire::WriteDisposition::Applied) => wire::WriteDisposition::Applied,
+        Some(wire::WriteDisposition::Duplicate) => wire::WriteDisposition::Duplicate,
+        _ => {
+            return Err(ClientError::UnexpectedResponse(
+                "save returned an invalid disposition",
+            ));
+        }
+    };
+    let revision = Revision(result.revision);
+    if revision == Revision::ZERO {
+        return Err(ClientError::UnexpectedResponse(
+            "save returned a zero revision",
+        ));
+    }
+    if let Some(expected) = expected_revision {
+        let next =
+            expected
+                .0
+                .checked_add(1)
+                .map(Revision)
+                .ok_or(ClientError::UnexpectedResponse(
+                    "save expected revision overflow",
+                ))?;
+        if revision != next {
+            return Err(ClientError::UnexpectedResponse(
+                "save returned an unexpected revision",
+            ));
+        }
+    }
+    match disposition {
+        wire::WriteDisposition::Applied => Ok(SnapshotWriteOutcome::Applied { revision }),
+        wire::WriteDisposition::Duplicate => Ok(SnapshotWriteOutcome::Duplicate { revision }),
+        _ => unreachable!(),
     }
 }
 
@@ -1930,6 +2183,25 @@ fn is_candidate_handshake_rejection(error: &ClientError) -> bool {
             ..
         }) | ClientError::UnexpectedResponse(_)
     )
+}
+
+fn is_mutating_request(body: &wire::request_envelope::Body) -> bool {
+    match body {
+        wire::request_envelope::Body::LoadSnapshot(_)
+        | wire::request_envelope::Body::LoadMultiSnapshot(_)
+        | wire::request_envelope::Body::LoadTransaction(_)
+        | wire::request_envelope::Body::LoadMultiTransaction(_)
+        | wire::request_envelope::Body::LoadTrade(_)
+        | wire::request_envelope::Body::LoadTradeTransaction(_) => false,
+        wire::request_envelope::Body::SaveSnapshot(_)
+        | wire::request_envelope::Body::SaveMultiSnapshot(_)
+        | wire::request_envelope::Body::EnqueueSnapshot(_)
+        | wire::request_envelope::Body::EnqueueMultiSnapshot(_)
+        | wire::request_envelope::Body::ApplyTransaction(_)
+        | wire::request_envelope::Body::ApplyMultiTransaction(_)
+        | wire::request_envelope::Body::ApplyTradeTransaction(_)
+        | wire::request_envelope::Body::CommitRecords(_) => true,
+    }
 }
 
 fn request_operation(body: &wire::request_envelope::Body) -> &'static str {
@@ -2110,6 +2382,84 @@ mod tests {
         assert!(matches!(
             DbProxyClientPool::connect_split(config, 1, 0).await,
             Err(ClientError::InvalidConfig("write pool size is zero"))
+        ));
+    }
+
+    #[test]
+    fn snapshot_write_outcome_validates_disposition_zero_and_expected_revision() {
+        assert_eq!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Applied as i32,
+                    revision: 3,
+                },
+                Some(Revision(2)),
+            )
+            .unwrap(),
+            SnapshotWriteOutcome::Applied {
+                revision: Revision(3),
+            }
+        );
+        assert_eq!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Duplicate as i32,
+                    revision: 7,
+                },
+                None,
+            )
+            .unwrap(),
+            SnapshotWriteOutcome::Duplicate {
+                revision: Revision(7),
+            }
+        );
+        assert!(matches!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Unspecified as i32,
+                    revision: 1,
+                },
+                Some(Revision::ZERO),
+            ),
+            Err(ClientError::UnexpectedResponse(
+                "save returned an invalid disposition"
+            ))
+        ));
+        assert!(matches!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Applied as i32,
+                    revision: 0,
+                },
+                None,
+            ),
+            Err(ClientError::UnexpectedResponse(
+                "save returned a zero revision"
+            ))
+        ));
+        assert!(matches!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Applied as i32,
+                    revision: 4,
+                },
+                Some(Revision(2)),
+            ),
+            Err(ClientError::UnexpectedResponse(
+                "save returned an unexpected revision"
+            ))
+        ));
+        assert!(matches!(
+            snapshot_write_outcome(
+                wire::SaveSnapshotResponse {
+                    disposition: wire::WriteDisposition::Applied as i32,
+                    revision: u64::MAX,
+                },
+                Some(Revision(u64::MAX)),
+            ),
+            Err(ClientError::UnexpectedResponse(
+                "save expected revision overflow"
+            ))
         ));
     }
 }

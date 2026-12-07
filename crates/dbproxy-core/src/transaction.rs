@@ -10,7 +10,10 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 
-use super::{RecordKey, Revision, SnapshotEnvelope, StoreError};
+use super::{
+    RecordKey, Revision, SnapshotEnvelope, StoreError, validate_persisted_i64,
+    validate_persisted_text,
+};
 
 /// 一次关键业务操作及其提交后的权威快照。
 /// One critical operation and the authoritative snapshot produced by it.
@@ -32,6 +35,31 @@ pub struct TransactionalWrite {
     /// Durable business result returned to the caller, such as granted count or new balance.
     pub result: Vec<u8>,
     pub updated_at_unix_ms: u64,
+}
+
+impl TransactionalWrite {
+    pub fn validate_persisted(&self) -> Result<(), StoreError> {
+        validate_persisted_text(
+            &self.operation_id,
+            StoreError::EmptyOperationId,
+            "operation_id contains NUL",
+        )?;
+        self.record.validate()?;
+        validate_persisted_text(
+            &self.schema,
+            StoreError::InvalidField("schema is empty"),
+            "schema contains NUL",
+        )?;
+        validate_persisted_i64(
+            self.expected_revision.0,
+            "expected_revision exceeds i64::MAX",
+        )?;
+        validate_persisted_i64(
+            self.updated_at_unix_ms,
+            "updated_at_unix_ms exceeds i64::MAX",
+        )?;
+        Ok(())
+    }
 }
 
 /// 已提交事务的可恢复回执；只暴露调用方重试所需的版本和业务结果。
@@ -148,9 +176,12 @@ impl TransactionStore for InMemoryTransactionalStore {
         operation_id: &str,
         record: &RecordKey,
     ) -> Result<Option<TransactionReceipt>, StoreError> {
-        if operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId);
-        }
+        validate_persisted_text(
+            operation_id,
+            StoreError::EmptyOperationId,
+            "operation_id contains NUL",
+        )?;
+        record.validate()?;
         let Some(receipt) = self.receipts.get(operation_id) else {
             return Ok(None);
         };
@@ -171,9 +202,7 @@ impl TransactionStore for InMemoryTransactionalStore {
         &mut self,
         request: TransactionalWrite,
     ) -> Result<TransactionalWriteOutcome, StoreError> {
-        if request.operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId);
-        }
+        request.validate_persisted()?;
 
         let fingerprint = TransactionFingerprint::from_request(&request);
         if let Some(receipt) = self.receipts.get(&request.operation_id) {

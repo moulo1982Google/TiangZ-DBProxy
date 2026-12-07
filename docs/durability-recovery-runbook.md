@@ -94,6 +94,8 @@ powershell -ExecutionPolicy Bypass -File tools/local_laptop.ps1 down
 
 `requested_at` 保留本轮未完成修复的首次入队时间。普通提交只合并最高目标，不重置退避、死信或有效租约；修复成功覆盖目标后删除任务。运维确认根因已修复后，`requeue_dead_letter` 才重置失败计数和可用时间、清理旧租约并分配新 token。全局 `dbproxy_cache_repair_lease_seq` 不随任务删除或清理重置。
 
+> **v0.7.6 -> v0.7.7 升级补充**：禁止 v0.7.6 与 v0.7.7 写入节点混跑同一 Redis backlog 队列。升级前须先停止 v0.7.6 入口并排空服务端 backlog，但**仅排空服务端 backlog 并不足够**：若 v0.7.6 在请求 `A` 落库 PostgreSQL 前已将其合并覆盖在 `B` 之下，Redis 与 `dbproxy_idempotency` 均无 `A` 的记录；若调用方在 v0.7.7 开放入口后重放 `A`，v0.7.7 会将其当作全新无条件写入并覆盖 `B`。因此开放 v0.7.7 入口前必须按调用方区分处理：（1）**有界重试调用方**（如 `DbProxyClient` 在 `request_timeout` 内最多重试一次，默认 5 秒）：停旧入口并排空 backlog 后，还须保持严格大于所有调用方最大 `request_timeout` / 重试截止时间外加时钟/网络余量的静默窗口（例如最大 `request_timeout` 为 5 秒时保持 `>= 30s`），确保所有在途 `A` 尝试已失败终止；（2）**无界/持久化调用方重试队列**（如无限重试失败刷盘的 `SnapshotFlushQueue` 或自定义 TS SDK 重试循环）：仅靠时间等待不会令 `A` 过期，必须在切流前排空/停止调用方 flush 队列，或隔离切流前会话（例如轮换 `server.authTokenEnv` 并从权威状态重启/重新种子化调用方），阻止切流前无回执的 `A` 重放进 v0.7.7。随后再启动 v0.7.7 执行完整窗口幂等回填并开放流量。`storage.cacheEmbeddedRevision` 默认 `false`，仅在全量升级后开启，回滚前须改回 `false` 并等待 TTL 过期或清理 `dbproxy:snapshot-cache:*`。详见 [v0.7.6 -> v0.7.7 升级与回滚步骤](redis-durability-budget.md#v076---v077-升级与回滚步骤)。
+
 ## 积压与死信处理
 
 Outbox 死信告警表示该 `(publisher_id, destination, partition_key)` 排序组会持续停止后续投递，直到原事件被处理并完成发布；其他 producer 只有共用这三个值时才同样受阻。同 destination 下其他 partition 不受这一死信阻塞。先 inspect 定位原事件、检查持久路由和 publisher 失败原因，修复根因后通过要求 operator/reason 的审计管理工具重试原 event_id。不得跳过、删除或伪造 published_at 来消除告警。

@@ -171,6 +171,7 @@ async fn prepare_backend(config: &ResolvedDbProxyConfig) -> Result<BackendPair, 
             cache_ttl_jitter_ms,
             cache_negative_ttl_ms,
             cache_stale_while_revalidate_ms,
+            cache_embedded_revision,
         } => {
             let storage_config = StorageBackendConfig {
                 shard_count: shards,
@@ -203,6 +204,7 @@ async fn prepare_backend(config: &ResolvedDbProxyConfig) -> Result<BackendPair, 
                         stale_while_revalidate: Duration::from_millis(
                             cache_stale_while_revalidate_ms,
                         ),
+                        cache_embedded_revision,
                     },
                 },
                 enqueue: config.backlog_enqueue_config,
@@ -254,7 +256,12 @@ async fn run_servers(
     let admission_metrics = Arc::new(DbProxyMetrics::default());
     server_config.metrics = Arc::clone(&admission_metrics);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    // `workers` holds ONLY permanent background daemons (receipt cleanup, operation retirement,
+    // storage metrics poller, backlog, cache repair, outbox) that loop until `shutdown_rx` becomes
+    // true. Any early exit before shutdown is treated as fatal. Test/probe tasks (`acceptance_worker`)
+    // may exit early on their own stop signal and live in `acceptance_workers` instead.
     let mut workers = JoinSet::new();
+    let mut acceptance_workers = JoinSet::new();
     let mut monitors = Vec::new();
     let mut routes = Vec::new();
     let mut tenant_metrics = Vec::new();
@@ -326,7 +333,7 @@ async fn run_servers(
         let span = tenant_span(id.as_deref());
         if let Some(backend) = durable_backend {
             if let Some(worker) = acceptance_worker {
-                workers.spawn(worker(
+                acceptance_workers.spawn(worker(
                     Arc::clone(&backend),
                     Arc::clone(metrics),
                     shutdown_rx.clone(),
@@ -445,7 +452,35 @@ async fn run_servers(
     // 只有启用崩溃诊断且设置了自测环境变量时才会触发，用于验证报告与转储。
     // Fires only with crash diagnostics on and the self-test variable set; used to verify reports and dumps.
     crash_diagnostics::run_self_test_if_requested();
-    let serve_result = server.serve(shutdown_rx.clone()).await;
+    let mut worker_exit_error: Option<std::io::Error> = None;
+    let serve_result = {
+        let mut serve_future = std::pin::pin!(server.serve(shutdown_rx.clone()));
+        loop {
+            tokio::select! {
+                result = &mut serve_future => break result,
+                Some(joined) = workers.join_next(), if !workers.is_empty() => {
+                    if !*shutdown_rx.borrow() {
+                        match joined {
+                            Ok(()) => tracing::error!("DBProxy background worker exited unexpectedly; initiating graceful shutdown"),
+                            Err(error) => tracing::error!(%error, "DBProxy background worker panicked; initiating graceful shutdown"),
+                        }
+                        if worker_exit_error.is_none() {
+                            worker_exit_error = Some(std::io::Error::other(
+                                "DBProxy background worker stopped unexpectedly",
+                            ));
+                        }
+                        admission_metrics.mark_stopping();
+                        for metrics in &tenant_metrics {
+                            metrics.mark_stopping();
+                        }
+                        let _ = shutdown_tx.send(true);
+                    } else if let Err(error) = joined {
+                        tracing::error!(%error, "DBProxy worker stopped unexpectedly during shutdown");
+                    }
+                }
+            }
+        }
+    };
     signal_task.abort();
     admission_metrics.mark_stopping();
     for metrics in &tenant_metrics {
@@ -458,18 +493,32 @@ async fn run_servers(
                 tracing::error!(%error, "DBProxy worker stopped unexpectedly");
             }
         }
+        while let Some(joined) = acceptance_workers.join_next().await {
+            if let Err(error) = joined {
+                tracing::error!(%error, "DBProxy acceptance worker stopped unexpectedly");
+            }
+        }
     })
     .await
     .is_err()
     {
         workers.abort_all();
+        acceptance_workers.abort_all();
         while workers.join_next().await.is_some() {}
+        while acceptance_workers.join_next().await.is_some() {}
         tracing::warn!("DBProxy worker shutdown grace expired; durable leases remain recoverable");
     }
     for monitor in monitors {
         monitor.stop().await;
     }
     serve_result?;
+    if let Some(error) = worker_exit_error {
+        for metrics in &tenant_metrics {
+            metrics.mark_stopped();
+        }
+        admission_metrics.mark_stopped();
+        return Err(error.into());
+    }
     for metrics in &tenant_metrics {
         metrics.mark_stopped();
     }

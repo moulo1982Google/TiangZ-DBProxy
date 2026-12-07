@@ -47,7 +47,9 @@ use tiangz_dbproxy_core::{
 };
 use tiangz_dbproxy_protocol::{
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_PAYLOAD_BYTES, MAX_AUTH_TOKEN_BYTES,
-    MAX_CLIENT_NAME_BYTES, PROTOCOL_FINGERPRINT, PROTOCOL_VERSION, ProtocolError,
+    MAX_BATCH_LOAD_RECORDS, MAX_BATCH_SNAPSHOT_WRITES, MAX_CLIENT_NAME_BYTES,
+    MAX_HANDSHAKE_FRAME_BYTES, MAX_LEDGER_POSTINGS, MAX_OUTBOX_EVENTS, MAX_TRANSACTION_RECORDS,
+    PROTOCOL_FINGERPRINT, PROTOCOL_VERSION, ProtocolError, encoded_frame_len,
     is_compatible_protocol_fingerprint, read_message, wire, write_message,
 };
 use tiangz_dbproxy_storage::{
@@ -85,6 +87,23 @@ pub enum BackendError {
     Storage(#[from] StorageError),
     #[error("backend worker failed: {0}")]
     Worker(String),
+}
+
+impl BackendError {
+    fn is_permanent_backlog_item_error(&self) -> bool {
+        match self {
+            Self::Core(
+                StoreError::InvalidKey(_)
+                | StoreError::InvalidField(_)
+                | StoreError::EmptyRequestId
+                | StoreError::QueuedSnapshotRequiresUnconditionalWrite { .. }
+                | StoreError::IdempotencyConflict { .. }
+                | StoreError::RevisionExhausted { .. },
+            ) => true,
+            Self::Storage(error) => error.is_permanent_backlog_item_error(),
+            _ => false,
+        }
+    }
 }
 
 /// 网络层依赖的最小后端接口。实现不能把业务对象泄漏到 DBProxy。
@@ -393,16 +412,23 @@ impl StorageBackend {
         for shard in &mut shards {
             shard.defer_cache_acknowledgements(cache_acknowledgements.clone());
         }
+        let backlog =
+            RedisSnapshotBacklog::connect_with_metrics(redis_url, config.enqueue, metrics.clone())
+                .await?;
+        let seeded_requests = backlog
+            .backfill_committed_idempotency_from_postgres(&maintenance)
+            .await?;
+        if seeded_requests > 0 {
+            tracing::info!(
+                seeded_requests,
+                "backfilled recent committed idempotency markers into Redis backlog"
+            );
+        }
         Ok(Self {
             shards,
             read_pool,
             authoritative_read_namespaces: Vec::new(),
-            backlog: RedisSnapshotBacklog::connect_with_metrics(
-                redis_url,
-                config.enqueue,
-                metrics.clone(),
-            )
-            .await?,
+            backlog,
             cache_repairs,
             receipt_cleanup,
             cache_acknowledgements,
@@ -523,31 +549,97 @@ impl StorageBackend {
         let Some(lease) = self.backlog.claim(lease_ms).await? else {
             return Ok(BacklogProcessOutcome::Empty);
         };
-        match self.save(lease.request.clone()).await {
-            Ok(_) => {
+        let mut outcomes = match self.save_backlog_leases(std::slice::from_ref(&lease)).await {
+            Ok(outcomes) => outcomes,
+            Err(error) => {
+                if let Err(release_error) = self.backlog.release(&lease).await {
+                    tracing::error!(%release_error, "failed to release snapshot backlog lease");
+                }
+                return Err(error);
+            }
+        };
+        match outcomes.pop() {
+            Some(Ok(_)) => {
                 let ack = self.backlog.ack(&lease).await?;
                 Ok(BacklogProcessOutcome::Committed(ack))
             }
-            Err(error) => {
+            Some(Err(error)) if error.is_permanent_backlog_item_error() => {
+                let reason = error.to_string();
+                match self.backlog.quarantine_multi(&[(&lease, &reason)]).await {
+                    Ok(acks) => {
+                        let ack = acks
+                            .into_iter()
+                            .next()
+                            .unwrap_or(SnapshotBacklogAck::Removed);
+                        tracing::error!(
+                            record = ?lease.request.record,
+                            request_id = %lease.request.request_id,
+                            ?ack,
+                            %error,
+                            "quarantined permanently unpersistable snapshot backlog entry"
+                        );
+                        Ok(BacklogProcessOutcome::Quarantined(ack))
+                    }
+                    Err(quarantine_error) => {
+                        tracing::error!(
+                            %quarantine_error,
+                            %error,
+                            "failed to quarantine permanently unpersistable snapshot backlog entry"
+                        );
+                        Err(quarantine_error.into())
+                    }
+                }
+            }
+            Some(Err(error)) => {
                 if let Err(release_error) = self.backlog.release(&lease).await {
                     tracing::error!(%release_error, "failed to release snapshot backlog lease");
                 }
                 Err(error)
             }
+            None => {
+                if let Err(release_error) = self.backlog.release(&lease).await {
+                    tracing::error!(%release_error, "failed to release malformed snapshot backlog lease");
+                }
+                Err(BackendError::Worker(
+                    "snapshot backlog single save returned an empty result".to_string(),
+                ))
+            }
         }
     }
 
     /// Drain multiple ordinary snapshots with one Redis claim, one PostgreSQL save batch, and
-    /// batched ACK/release commands. Failed entries are immediately released while successful
-    /// entries retain their original idempotency IDs.
+    /// batched ACK/quarantine/release commands. Permanently unpersistable entries are isolated
+    /// with lease and version checks while valid siblings commit.
     pub async fn process_backlog_batch(
         &self,
         lease_ms: u64,
         max_items: usize,
     ) -> Result<Vec<SnapshotBacklogAck>, BackendError> {
-        let leases = self.backlog.claim_multi(lease_ms, max_items).await?;
+        let report = self
+            .process_backlog_batch_outcomes(lease_ms, max_items)
+            .await?;
+        if let Some(error) = report.error {
+            return Err(error);
+        }
+        Ok(report.committed)
+    }
+
+    async fn process_backlog_batch_outcomes(
+        &self,
+        lease_ms: u64,
+        max_items: usize,
+    ) -> Result<BacklogBatchReport, BackendError> {
+        let (leases, claim_quarantined) = self
+            .backlog
+            .claim_multi_with_quarantined(lease_ms, max_items)
+            .await?;
+        let mut quarantined_items = count_quarantined_acks(&claim_quarantined);
         if leases.is_empty() {
-            return Ok(Vec::new());
+            return Ok(BacklogBatchReport {
+                committed: Vec::new(),
+                quarantined_items,
+                error: None,
+            });
         }
         let outcomes = match self.save_backlog_leases(&leases).await {
             Ok(outcomes) => outcomes,
@@ -555,42 +647,98 @@ impl StorageBackend {
                 if let Err(release_error) = self.backlog.release_multi(&leases).await {
                     tracing::error!(%release_error, "failed to release snapshot backlog batch after storage failure");
                 }
-                return Err(error);
+                return Ok(BacklogBatchReport {
+                    committed: Vec::new(),
+                    quarantined_items,
+                    error: Some(error),
+                });
             }
         };
         if outcomes.len() != leases.len() {
             if let Err(release_error) = self.backlog.release_multi(&leases).await {
                 tracing::error!(%release_error, "failed to release malformed snapshot backlog batch");
             }
-            return Err(BackendError::Worker(
-                "snapshot backlog batch returned an invalid result count".to_string(),
-            ));
+            return Ok(BacklogBatchReport {
+                committed: Vec::new(),
+                quarantined_items,
+                error: Some(BackendError::Worker(
+                    "snapshot backlog batch returned an invalid result count".to_string(),
+                )),
+            });
         }
 
         let mut committed = Vec::new();
+        let mut quarantined = Vec::new();
         let mut failed = Vec::new();
-        let mut first_error = None;
+        let mut first_transient_error = None;
         for (lease, outcome) in leases.into_iter().zip(outcomes) {
             match outcome {
                 Ok(_) => committed.push(lease),
                 Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
+                    if error.is_permanent_backlog_item_error() {
+                        let reason = error.to_string();
+                        tracing::error!(
+                            record = ?lease.request.record,
+                            request_id = %lease.request.request_id,
+                            %error,
+                            "quarantining permanently unpersistable snapshot backlog entry"
+                        );
+                        quarantined.push((lease, reason));
+                    } else {
+                        if first_transient_error.is_none() {
+                            first_transient_error = Some(error);
+                        }
+                        failed.push(lease);
                     }
-                    failed.push(lease);
                 }
             }
         }
-        let acknowledgements = self.backlog.ack_multi(&committed).await?;
+        let acknowledgements = match self.backlog.ack_multi(&committed).await {
+            Ok(acks) => acks,
+            Err(error) => {
+                return Ok(BacklogBatchReport {
+                    committed: Vec::new(),
+                    quarantined_items,
+                    error: Some(error.into()),
+                });
+            }
+        };
+        let quarantine_outcome = if quarantined.is_empty() {
+            Ok(Vec::new())
+        } else {
+            let refs = quarantined
+                .iter()
+                .map(|(lease, reason)| (lease, reason.as_str()))
+                .collect::<Vec<_>>();
+            self.backlog.quarantine_multi(&refs).await
+        };
         if !failed.is_empty()
             && let Err(release_error) = self.backlog.release_multi(&failed).await
         {
             tracing::error!(%release_error, record_count = failed.len(), "failed to release snapshot backlog batch entries");
         }
-        if let Some(error) = first_error {
-            return Err(error);
+        match quarantine_outcome {
+            Ok(acks) => {
+                quarantined_items += count_quarantined_acks(&acks);
+            }
+            Err(quarantine_error) => {
+                tracing::error!(
+                    %quarantine_error,
+                    record_count = quarantined.len(),
+                    "failed to quarantine unpersistable snapshot backlog entries"
+                );
+                return Ok(BacklogBatchReport {
+                    committed: acknowledgements,
+                    quarantined_items,
+                    error: Some(quarantine_error.into()),
+                });
+            }
         }
-        Ok(acknowledgements)
+        Ok(BacklogBatchReport {
+            committed: acknowledgements,
+            quarantined_items,
+            error: first_transient_error,
+        })
     }
 
     pub async fn process_cache_repair_once(
@@ -735,8 +883,13 @@ impl DbProxyBackend for StorageBackend {
         &self,
         requests: Vec<SnapshotWrite>,
     ) -> Result<Vec<Result<(), BackendError>>, BackendError> {
-        self.backlog.enqueue_multi(&requests).await?;
-        Ok(requests.into_iter().map(|_| Ok(())).collect())
+        Ok(self
+            .backlog
+            .enqueue_multi_outcomes(&requests)
+            .await?
+            .into_iter()
+            .map(|outcome| outcome.map_err(BackendError::from))
+            .collect())
     }
 
     async fn apply_transaction(
@@ -827,6 +980,7 @@ impl DbProxyBackend for StorageBackend {
 pub enum BacklogProcessOutcome {
     Empty,
     Committed(SnapshotBacklogAck),
+    Quarantined(SnapshotBacklogAck),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -896,6 +1050,40 @@ pub async fn run_backlog_worker(
     run_backlog_worker_observed(backend, lease_ms, idle_delay, failure_delay, shutdown, None).await;
 }
 
+struct BacklogBatchReport {
+    committed: Vec<SnapshotBacklogAck>,
+    quarantined_items: u64,
+    error: Option<BackendError>,
+}
+
+fn count_quarantined_acks(acks: &[SnapshotBacklogAck]) -> u64 {
+    acks.iter()
+        .filter(|ack| !matches!(ack, SnapshotBacklogAck::LeaseLost))
+        .count() as u64
+}
+
+fn record_backlog_batch_metrics(
+    metrics: &DbProxyMetrics,
+    committed: usize,
+    quarantined_items: u64,
+    failed: bool,
+    elapsed: Duration,
+) {
+    if quarantined_items > 0 {
+        metrics.backlog_quarantined_items(quarantined_items);
+    }
+    let outcome = if failed {
+        BacklogMetricResult::Failure
+    } else if committed > 0 {
+        BacklogMetricResult::Committed
+    } else if quarantined_items > 0 {
+        BacklogMetricResult::Quarantined
+    } else {
+        BacklogMetricResult::Empty
+    };
+    metrics.backlog_finished(outcome, elapsed);
+}
+
 /// 运行带Prometheus观测的积压消费者；指标不得影响Lease或ACK语义。
 /// Run an observed backlog consumer without changing lease or ACK semantics.
 pub async fn run_backlog_worker_observed(
@@ -912,27 +1100,38 @@ pub async fn run_backlog_worker_observed(
         }
         let started_at = Instant::now();
         match backend
-            .process_backlog_batch(lease_ms, BACKLOG_FLUSH_BATCH_SIZE)
+            .process_backlog_batch_outcomes(lease_ms, BACKLOG_FLUSH_BATCH_SIZE)
             .await
         {
-            Ok(acknowledgements) if !acknowledgements.is_empty() => {
+            Ok(report) => {
+                let failed = report.error.is_some();
                 if let Some(metrics) = &metrics {
-                    metrics.backlog_finished(BacklogMetricResult::Committed, started_at.elapsed());
+                    record_backlog_batch_metrics(
+                        metrics,
+                        report.committed.len(),
+                        report.quarantined_items,
+                        failed,
+                        started_at.elapsed(),
+                    );
                 }
-                continue;
-            }
-            Ok(_) => {
-                if let Some(metrics) = &metrics {
-                    metrics.backlog_finished(BacklogMetricResult::Empty, started_at.elapsed());
-                }
-                tokio::select! {
-                    _ = sleep(idle_delay) => {}
-                    _ = shutdown.changed() => return,
+                if let Some(error) = report.error {
+                    tracing::error!(%error, "snapshot backlog flush failed");
+                    tokio::select! {
+                        _ = sleep(failure_delay) => {}
+                        _ = shutdown.changed() => return,
+                    }
+                } else if !report.committed.is_empty() || report.quarantined_items > 0 {
+                    continue;
+                } else {
+                    tokio::select! {
+                        _ = sleep(idle_delay) => {}
+                        _ = shutdown.changed() => return,
+                    }
                 }
             }
             Err(error) => {
                 if let Some(metrics) = &metrics {
-                    metrics.backlog_finished(BacklogMetricResult::Failure, started_at.elapsed());
+                    record_backlog_batch_metrics(metrics, 0, 0, true, started_at.elapsed());
                 }
                 tracing::error!(%error, "snapshot backlog flush failed");
                 tokio::select! {
@@ -1104,6 +1303,7 @@ pub async fn run_storage_metrics_poller(
                 metrics.backlog_depth_updated(
                     stats.pending,
                     stats.processing,
+                    stats.quarantined,
                     stats.oldest_pending_age_ms,
                 );
             }
@@ -1312,72 +1512,229 @@ impl DbProxyServer {
         Ok(self.listener.local_addr()?)
     }
 
-    /// 接收连接直到收到 shutdown；随后通知连接任务并在有限窗口内等待退出。
-    /// Accept until shutdown, then signal connection tasks and wait within a bounded grace period.
-    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<(), ServerError> {
-        let mut connections = JoinSet::new();
-        let slots = Arc::new(Semaphore::new(self.config.max_connections));
-        loop {
-            while let Some(joined) = connections.try_join_next() {
-                if let Err(error) = joined {
-                    self.config.metrics.connection_failed();
-                    tracing::error!(%error, "DBProxy connection task panicked");
-                }
-            }
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                }
-                accepted = self.listener.accept() => {
-                    let (stream, peer) = accepted?;
-                    let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
-                        self.config.metrics.connection_rejected();
-                        drop(stream);
-                        continue;
-                    };
-                    self.config.metrics.connection_opened();
-                    let slot = ConnectionSlot { _permit: permit, metrics: Arc::clone(&self.config.metrics) };
-                    let config = Arc::clone(&self.config);
-                    let backend = Arc::clone(&self.backend);
-                    let tenants = Arc::clone(&self.tenants);
-                    let connection_shutdown = shutdown.clone();
-                    connections.spawn(async move {
-                        let _slot = slot;
-                        let result = handle_connection(
-                            stream,
-                            Arc::clone(&config),
-                            backend,
-                            tenants,
-                            connection_shutdown,
-                        ).await;
-                        if let Err(error) = result {
-                            config.metrics.connection_failed();
-                            tracing::warn!(%peer, %error, "DBProxy connection closed with an error");
-                        }
-                    });
-                }
-            }
-        }
-
-        let grace = self.config.shutdown_grace;
-        if timeout(grace, async {
-            while let Some(joined) = connections.join_next().await {
-                if let Err(error) = joined {
-                    tracing::error!(%error, "DBProxy connection task panicked during shutdown");
-                }
-            }
-        })
+    /// 接收连接直到收到 shutdown 或出现永久监听故障；随后通知存量连接任务并在有限宽限内排空或强制回收。
+    /// Accept until shutdown or a permanent listener failure, then signal and drain active connections within grace.
+    pub async fn serve(self, shutdown: watch::Receiver<bool>) -> Result<(), ServerError> {
+        serve_with_listener(
+            self.listener,
+            self.config,
+            self.backend,
+            self.tenants,
+            shutdown,
+            ACCEPT_ERROR_BACKOFF,
+        )
         .await
-        .is_err()
-        {
-            connections.abort_all();
-            while connections.join_next().await.is_some() {}
-            tracing::warn!(?grace, "DBProxy connection shutdown grace expired");
-        }
-        Ok(())
     }
+}
+
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+pub(crate) trait RpcAcceptListener: Send + Sync {
+    fn accept(
+        &self,
+    ) -> impl std::future::Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send;
+}
+
+impl RpcAcceptListener for TcpListener {
+    async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        TcpListener::accept(self).await
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AcceptErrorAction {
+    /// 单连接握手前重置/网络错误：内核已丢弃问题套接字，立即继续接受后续连接，禁止退避休眠避免慢速 RST DoS。
+    /// Per-peer or inherited network error: retry immediately without sleeping so TCP resets cannot stall accept().
+    RetryImmediately,
+    /// 进程句柄或内核缓冲/内存耗尽：退避 100ms 防止空转打满 CPU。
+    /// FD or kernel memory/buffer exhaustion: sleep briefly to avoid busy-spinning.
+    Backoff,
+    /// 监听套接字自身失效或参数错误：停止监听并优雅排空在途连接。
+    /// Broken listener descriptor: stop accepting and drain active connections.
+    Permanent,
+}
+
+pub(crate) fn classify_accept_error(error: &io::Error) -> AcceptErrorAction {
+    match error.kind() {
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::Interrupted
+        | io::ErrorKind::WouldBlock
+        | io::ErrorKind::TimedOut
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::NetworkDown => return AcceptErrorAction::RetryImmediately,
+        io::ErrorKind::OutOfMemory => return AcceptErrorAction::Backoff,
+        io::ErrorKind::InvalidInput
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::PermissionDenied
+        | io::ErrorKind::AddrNotAvailable => return AcceptErrorAction::Permanent,
+        _ => {}
+    }
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        if matches!(
+            code,
+            libc::ENOMEM | libc::ENFILE | libc::EMFILE | libc::ENOBUFS
+        ) {
+            return AcceptErrorAction::Backoff;
+        }
+        if matches!(
+            code,
+            libc::ECONNABORTED
+                | libc::ECONNRESET
+                | libc::ECONNREFUSED
+                | libc::EINTR
+                | libc::ETIMEDOUT
+                | libc::EPROTO
+                | libc::ENOPROTOOPT
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::EOPNOTSUPP
+                | libc::ENETDOWN
+                | libc::ENETUNREACH
+        ) {
+            return AcceptErrorAction::RetryImmediately;
+        }
+        #[cfg(target_os = "linux")]
+        if code == libc::ENONET {
+            return AcceptErrorAction::RetryImmediately;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        // WSAEMFILE (10024), WSAENOBUFS (10055)
+        if matches!(code, 10024 | 10055) {
+            return AcceptErrorAction::Backoff;
+        }
+        // Per-connection Winsock resets, aborts, network/host transient errors, and WSATRY_AGAIN
+        if matches!(
+            code,
+            10004
+                | 10035
+                | 10050
+                | 10051
+                | 10052
+                | 10053
+                | 10054
+                | 10060
+                | 10061
+                | 10064
+                | 10065
+                | 11002
+        ) {
+            return AcceptErrorAction::RetryImmediately;
+        }
+    }
+    AcceptErrorAction::Permanent
+}
+
+async fn serve_with_listener<L: RpcAcceptListener>(
+    listener: L,
+    config: Arc<ServerConfig>,
+    backend: Arc<dyn DbProxyBackend>,
+    tenants: Arc<Vec<TenantBackend>>,
+    mut shutdown: watch::Receiver<bool>,
+    accept_backoff: Duration,
+) -> Result<(), ServerError> {
+    let mut connections = JoinSet::new();
+    let slots = Arc::new(Semaphore::new(config.max_connections));
+    let (conn_shutdown_tx, conn_shutdown_rx) = watch::channel(*shutdown.borrow());
+    let mut accept_error: Option<ServerError> = None;
+    loop {
+        while let Some(joined) = connections.try_join_next() {
+            if let Err(error) = joined {
+                config.metrics.connection_failed();
+                tracing::error!(%error, "DBProxy connection task panicked");
+            }
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => match classify_accept_error(&error) {
+                        AcceptErrorAction::RetryImmediately => {
+                            tracing::debug!(%error, "DBProxy listener discarded transient peer accept error");
+                            continue;
+                        }
+                        AcceptErrorAction::Backoff => {
+                            tracing::warn!(%error, "DBProxy listener resource-constrained on accept; backing off");
+                            tokio::select! {
+                                changed = shutdown.changed() => {
+                                    if changed.is_err() || *shutdown.borrow() {
+                                        break;
+                                    }
+                                }
+                                _ = sleep(accept_backoff) => {}
+                            }
+                            continue;
+                        }
+                        AcceptErrorAction::Permanent => {
+                            tracing::error!(%error, "DBProxy listener failed permanently; draining active connections");
+                            accept_error = Some(ServerError::Io(error));
+                            break;
+                        }
+                    },
+                };
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    config.metrics.connection_rejected();
+                    drop(stream);
+                    continue;
+                };
+                config.metrics.connection_opened();
+                let slot = ConnectionSlot { _permit: permit, metrics: Arc::clone(&config.metrics) };
+                let config = Arc::clone(&config);
+                let backend = Arc::clone(&backend);
+                let tenants = Arc::clone(&tenants);
+                let connection_shutdown = conn_shutdown_rx.clone();
+                connections.spawn(async move {
+                    let _slot = slot;
+                    let result = handle_connection(
+                        stream,
+                        Arc::clone(&config),
+                        backend,
+                        tenants,
+                        connection_shutdown,
+                    ).await;
+                    if let Err(error) = result {
+                        config.metrics.connection_failed();
+                        tracing::warn!(%peer, %error, "DBProxy connection closed with an error");
+                    }
+                });
+            }
+        }
+    }
+
+    let _ = conn_shutdown_tx.send(true);
+    let grace = config.shutdown_grace;
+    if timeout(grace, async {
+        while let Some(joined) = connections.join_next().await {
+            if let Err(error) = joined {
+                tracing::error!(%error, "DBProxy connection task panicked during shutdown");
+            }
+        }
+    })
+    .await
+    .is_err()
+    {
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+        tracing::warn!(?grace, "DBProxy connection shutdown grace expired");
+    }
+    if let Some(error) = accept_error {
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Error)]
@@ -1400,9 +1757,10 @@ async fn handle_connection(
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), ConnectionError> {
     stream.set_nodelay(true).map_err(ProtocolError::from)?;
+    let handshake_limit = config.max_frame_bytes.min(MAX_HANDSHAKE_FRAME_BYTES);
     let first = timeout(
         config.handshake_timeout,
-        read_message::<_, wire::ClientFrame>(&mut stream, config.max_frame_bytes),
+        read_message::<_, wire::ClientFrame>(&mut stream, handshake_limit),
     )
     .await
     .map_err(|_| ConnectionError::HandshakeTimeout)??
@@ -1530,6 +1888,39 @@ pub fn tenant_span(tenant: Option<&str>) -> tracing::Span {
     }
 }
 
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn finish(mut self) -> Result<T, tokio::task::JoinError> {
+        // Keep the JoinHandle inside `self.0` while awaiting so cancelling `finish().await`
+        // (e.g. when shutdown grace expires) still triggers `Drop` -> `handle.abort()`.
+        let handle = self.0.as_mut().expect("responder handle already finished");
+        let result = handle.await;
+        self.0 = None;
+        result
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct WriterExitSignal(watch::Sender<bool>);
+
+impl Drop for WriterExitSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 /// 一条连接上并发处理多个请求，响应按完成顺序返回并以 rpc_id 对应；
 /// 涉及同一记录、操作或交易的请求按到达顺序执行。
 /// Serve several requests of one connection concurrently. Responses return in completion order and are
@@ -1545,17 +1936,36 @@ async fn serve_requests(
     let limit = config.max_in_flight_per_connection;
     let permits = Arc::new(Semaphore::new(limit));
     let (responses, outgoing) = mpsc::channel(limit);
-    let responder =
-        tokio::spawn(write_responses(writer, outgoing, config.max_frame_bytes).in_current_span());
+    let (writer_closed_tx, mut writer_closed_rx) = watch::channel(false);
+    let write_timeout = config.shutdown_grace.max(Duration::from_secs(30));
+    let responder = AbortOnDrop::new(tokio::spawn(
+        write_responses(
+            writer,
+            outgoing,
+            config.max_frame_bytes,
+            write_timeout,
+            writer_closed_tx,
+        )
+        .in_current_span(),
+    ));
     let mut requests = JoinSet::new();
     let mut ordering = RequestOrdering::default();
     let read_result = loop {
         while let Some(joined) = requests.try_join_next() {
             log_request_panic(joined);
         }
+        if *writer_closed_rx.borrow() {
+            break Ok(());
+        }
         let permit = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
+                    break Ok(());
+                }
+                continue;
+            }
+            changed = writer_closed_rx.changed() => {
+                if changed.is_err() || *writer_closed_rx.borrow() {
                     break Ok(());
                 }
                 continue;
@@ -1567,6 +1977,12 @@ async fn serve_requests(
         let frame = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
+                    break Ok(());
+                }
+                continue;
+            }
+            changed = writer_closed_rx.changed() => {
+                if changed.is_err() || *writer_closed_rx.borrow() {
                     break Ok(());
                 }
                 continue;
@@ -1595,11 +2011,19 @@ async fn serve_requests(
             None
         };
         let operation = observability::RpcOperation::from_body(request.body.as_ref());
-        let (predecessors, completion) = ordering.admit(order_keys(request.body.as_ref()));
+        // 先检查批大小上限再登记排序键，避免超限非法请求把成千上万个伪造键灌入 ordering.tails。
+        // Validate batch/record counts before admitting order keys so oversized invalid requests cannot bloat ordering.tails.
+        let (predecessors, completion) = if request_exceeds_ordering_limits(request.body.as_ref()) {
+            (Vec::new(), None)
+        } else {
+            let (preds, done) = ordering.admit(order_keys(request.body.as_ref()));
+            (preds, Some(done))
+        };
         let backend = Arc::clone(&backend);
         let metrics = Arc::clone(&metrics);
         let responses = responses.clone();
         let max_payload_bytes = config.max_payload_bytes;
+        let rpc_id = request.rpc_id;
         requests.spawn(
             async move {
                 let _permit = permit;
@@ -1637,8 +2061,13 @@ async fn serve_requests(
                         queued_at: Instant::now(),
                     }),
                 );
-                // 写出任务已退出时连接已失效，丢弃响应。 / The writer has failed, so the connection is gone.
-                let _ = responses.send(response).await;
+                // 写出任务已退出时连接已失效，记录后丢弃响应。 / The writer has failed, so the connection is gone.
+                if responses.send(response).await.is_err() {
+                    tracing::debug!(
+                        rpc_id,
+                        "connection writer closed before response could be sent"
+                    );
+                }
             }
             .in_current_span(),
         );
@@ -1649,7 +2078,7 @@ async fn serve_requests(
         log_request_panic(joined);
     }
     drop(responses);
-    let write_result = match responder.await {
+    let write_result = match responder.finish().await {
         Ok(result) => result.map_err(ConnectionError::from),
         Err(error) => {
             tracing::error!(%error, "DBProxy response writer panicked");
@@ -1707,17 +2136,101 @@ struct ResponseTrace {
     queued_at: Instant,
 }
 
+fn is_read_only_response_body(body: &wire::response_envelope::Body) -> bool {
+    use wire::response_envelope::Body;
+    match body {
+        Body::LoadSnapshot(_)
+        | Body::LoadMultiSnapshot(_)
+        | Body::LoadTransaction(_)
+        | Body::LoadMultiTransaction(_)
+        | Body::LoadTrade(_)
+        | Body::LoadTradeTransaction(_) => true,
+        Body::SaveSnapshot(_)
+        | Body::SaveMultiSnapshot(_)
+        | Body::EnqueueSnapshot(_)
+        | Body::EnqueueMultiSnapshot(_)
+        | Body::ApplyTransaction(_)
+        | Body::ApplyMultiTransaction(_)
+        | Body::CommitRecords(_)
+        | Body::ApplyTradeTransaction(_) => false,
+    }
+}
+
 async fn write_responses(
     mut writer: OwnedWriteHalf,
     mut outgoing: mpsc::Receiver<OutgoingResponse>,
     maximum: usize,
+    write_timeout: Duration,
+    writer_closed: watch::Sender<bool>,
 ) -> Result<(), ProtocolError> {
+    let _closed_signal = WriterExitSignal(writer_closed);
     while let Some(response) = outgoing.recv().await {
         #[cfg(feature = "acceptance-trace")]
         let (response, trace) = response;
         #[cfg(feature = "acceptance-trace")]
         let write_at = Instant::now();
-        write_message(&mut writer, &response, maximum).await?;
+        let actual_len = encoded_frame_len(&response);
+        let frame_to_send = if actual_len > maximum {
+            if let Some(wire::server_frame::Body::Response(envelope)) = &response.body {
+                if envelope
+                    .body
+                    .as_ref()
+                    .is_some_and(is_read_only_response_body)
+                {
+                    tracing::warn!(
+                        rpc_id = envelope.rpc_id,
+                        actual_len,
+                        maximum,
+                        "DBProxy read response exceeded max_frame_bytes; returning error response without closing connection"
+                    );
+                    wire::ServerFrame {
+                        body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                            rpc_id: envelope.rpc_id,
+                            error: Some(wire_error(
+                                wire::ErrorCode::InvalidRequest,
+                                &format!(
+                                    "DBProxy response exceeds max_frame_bytes ({actual_len} > {maximum})"
+                                ),
+                                None,
+                            )),
+                            body: None,
+                        })),
+                    }
+                } else {
+                    // Committed write responses must NOT be downgraded to InvalidRequest (which tells the SDK
+                    // the write definitely did not commit); let write_message fail and close the connection
+                    // so the caller sees unknown outcome and retries idempotently.
+                    tracing::error!(
+                        rpc_id = envelope.rpc_id,
+                        actual_len,
+                        maximum,
+                        "DBProxy committed/non-read response exceeded max_frame_bytes; closing connection"
+                    );
+                    response
+                }
+            } else {
+                response
+            }
+        } else {
+            response
+        };
+        match tokio::time::timeout(
+            write_timeout,
+            write_message(&mut writer, &frame_to_send, maximum),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(ProtocolError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "DBProxy response write timed out after {}ms",
+                        write_timeout.as_millis()
+                    ),
+                )));
+            }
+        }
         #[cfg(feature = "acceptance-trace")]
         if let Some(t) = trace {
             let finished_at = Instant::now();
@@ -1734,6 +2247,41 @@ async fn write_responses(
         }
     }
     Ok(())
+}
+
+fn request_exceeds_ordering_limits(body: Option<&wire::request_envelope::Body>) -> bool {
+    use wire::request_envelope::Body;
+    match body {
+        None => true,
+        Some(Body::LoadMultiSnapshot(r)) => {
+            r.records.is_empty() || r.records.len() > MAX_BATCH_LOAD_RECORDS
+        }
+        Some(Body::SaveMultiSnapshot(r)) => {
+            r.writes.is_empty() || r.writes.len() > MAX_BATCH_SNAPSHOT_WRITES
+        }
+        Some(Body::EnqueueMultiSnapshot(r)) => {
+            r.writes.is_empty() || r.writes.len() > MAX_BATCH_SNAPSHOT_WRITES
+        }
+        Some(Body::ApplyMultiTransaction(r)) => {
+            r.writes.is_empty() || r.writes.len() > MAX_TRANSACTION_RECORDS
+        }
+        Some(Body::CommitRecords(r)) => {
+            r.writes.is_empty()
+                || r.writes.len() > MAX_TRANSACTION_RECORDS
+                || r.appends.len() > MAX_TRANSACTION_RECORDS
+                || r.outbox_events.len() > MAX_OUTBOX_EVENTS
+        }
+        Some(Body::LoadMultiTransaction(r)) => {
+            r.records.is_empty() || r.records.len() > MAX_TRANSACTION_RECORDS
+        }
+        Some(Body::ApplyTradeTransaction(r)) => {
+            r.writes.is_empty()
+                || r.writes.len() > MAX_TRANSACTION_RECORDS
+                || r.ledger_postings.len() > MAX_LEDGER_POSTINGS
+                || r.outbox_events.len() > MAX_OUTBOX_EVENTS
+        }
+        _ => false,
+    }
 }
 
 fn log_request_panic(joined: Result<(), tokio::task::JoinError>) {
@@ -2610,9 +3158,9 @@ fn validate_payload_size(field: &str, length: usize, maximum: usize) -> Result<(
 }
 
 fn validate_text_field(field: &str, value: &str, maximum: usize) -> Result<(), RpcFailure> {
-    if value.trim().is_empty() || value.len() > maximum {
+    if value.trim().is_empty() || value.len() > maximum || value.contains('\0') {
         return Err(RpcFailure::invalid(format!(
-            "{field} is empty or exceeds {maximum} bytes"
+            "{field} is empty, contains NUL, or exceeds {maximum} bytes"
         )));
     }
     Ok(())
@@ -2689,6 +3237,12 @@ impl RpcFailure {
             BackendError::Core(error) | BackendError::Storage(StorageError::Core(error)) => {
                 Self::from_store(error)
             }
+            BackendError::Storage(
+                error @ (StorageError::RevisionTooLarge { .. }
+                | StorageError::TimestampTooLarge { .. }
+                | StorageError::SchemaVersionTooLarge { .. }
+                | StorageError::TradeVersionTooLarge { .. }),
+            ) => Self::invalid(error.to_string()),
             BackendError::Storage(error) => {
                 tracing::error!(%error, "DBProxy storage operation failed");
                 Self {
@@ -2708,6 +3262,7 @@ impl RpcFailure {
     fn from_store(error: StoreError) -> Self {
         match error {
             StoreError::InvalidKey(_)
+            | StoreError::InvalidField(_)
             | StoreError::EmptyRequestId
             | StoreError::EmptyOperationId
             | StoreError::EmptyTransactionRecords
@@ -2762,6 +3317,11 @@ impl RpcFailure {
             },
             StoreError::OutboxEventConflict { .. } => Self {
                 code: wire::ErrorCode::OutboxConflict,
+                public_message: error.to_string(),
+                actual_revision: None,
+            },
+            StoreError::FlushQueueFull { .. } => Self {
+                code: wire::ErrorCode::StorageUnavailable,
                 public_message: error.to_string(),
                 actual_revision: None,
             },
@@ -3020,6 +3580,7 @@ mod tests {
         assert!(validate_text_field("operation_id", "valid", 5).is_ok());
         assert!(validate_text_field("operation_id", "", 5).is_err());
         assert!(validate_text_field("operation_id", "123456", 5).is_err());
+        assert!(validate_text_field("operation_id", "ab\0cd", 5).is_err());
     }
 
     #[test]
@@ -3128,5 +3689,961 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(error.code, wire::ErrorCode::InvalidRequest);
         assert!(error.public_message.contains("maxPayloadBytes"));
+    }
+
+    struct ScriptedAcceptListener {
+        steps: tokio::sync::Mutex<std::collections::VecDeque<AcceptStep>>,
+    }
+
+    enum AcceptStep {
+        Error(io::Error),
+        Pair((TcpStream, SocketAddr)),
+        WaitForever,
+    }
+
+    impl RpcAcceptListener for ScriptedAcceptListener {
+        async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+            let step = self.steps.lock().await.pop_front();
+            match step.unwrap_or(AcceptStep::WaitForever) {
+                AcceptStep::Error(error) => Err(error),
+                AcceptStep::Pair(pair) => Ok(pair),
+                AcceptStep::WaitForever => std::future::pending().await,
+            }
+        }
+    }
+
+    async fn connected_pair() -> (TcpStream, (TcpStream, SocketAddr)) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (client.unwrap(), server.unwrap())
+    }
+
+    async fn complete_hello(client: &mut TcpStream, token: &str) {
+        let hello = wire::ClientFrame {
+            body: Some(wire::client_frame::Body::Hello(wire::ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                protocol_fingerprint: tiangz_dbproxy_protocol::PROTOCOL_FINGERPRINT.to_string(),
+                auth_token: token.to_string(),
+                client_name: "h4-test".to_string(),
+            })),
+        };
+        write_message(client, &hello, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap();
+        let reply = read_message::<_, wire::ServerFrame>(client, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            reply.body,
+            Some(wire::server_frame::Body::Hello(wire::ServerHello {
+                accepted: true,
+                ..
+            }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn transient_accept_error_backs_off_recovers_and_stays_shutdown_responsive() {
+        let token = "0123456789abcdef";
+        let config = Arc::new(ServerConfig::new("127.0.0.1:0".parse().unwrap(), token));
+        let backend: Arc<dyn DbProxyBackend> = Arc::new(MemoryBackend::new(1).unwrap());
+        let (mut client, server_pair) = connected_pair().await;
+        #[cfg(windows)]
+        let emfile = io::Error::from_raw_os_error(10024);
+        #[cfg(not(windows))]
+        let emfile = io::Error::from_raw_os_error(24);
+        let listener = ScriptedAcceptListener {
+            steps: tokio::sync::Mutex::new(std::collections::VecDeque::from([
+                AcceptStep::Error(emfile),
+                AcceptStep::Pair(server_pair),
+                AcceptStep::Error(io::Error::new(io::ErrorKind::OutOfMemory, "transient oom")),
+                AcceptStep::WaitForever,
+            ])),
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let serve_task = tokio::spawn(serve_with_listener(
+            listener,
+            Arc::clone(&config),
+            backend,
+            Arc::new(Vec::new()),
+            shutdown_rx,
+            Duration::from_millis(20),
+        ));
+
+        complete_hello(&mut client, token).await;
+        let save = wire::ClientFrame {
+            body: Some(wire::client_frame::Body::Request(wire::RequestEnvelope {
+                rpc_id: 1,
+                body: Some(wire::request_envelope::Body::SaveSnapshot(
+                    wire::SaveSnapshotRequest {
+                        request_id: "h4-req-1".to_string(),
+                        record: Some(wire::RecordKey {
+                            namespace: "player".to_string(),
+                            key: "1".to_string(),
+                        }),
+                        schema: "player".to_string(),
+                        schema_version: 1,
+                        payload: b"ok".to_vec(),
+                        expected_revision: None,
+                        updated_at_unix_ms: 1,
+                    },
+                )),
+            })),
+        };
+        write_message(&mut client, &save, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap();
+        let response = read_message::<_, wire::ServerFrame>(&mut client, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            response.body,
+            Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                rpc_id: 1,
+                error: None,
+                ..
+            }))
+        ));
+
+        shutdown_tx.send(true).unwrap();
+        assert!(serve_task.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn peer_reset_and_network_accept_errors_retry_immediately_without_backoff_stall() {
+        assert_eq!(
+            classify_accept_error(&io::Error::new(io::ErrorKind::ConnectionAborted, "rst")),
+            AcceptErrorAction::RetryImmediately
+        );
+        assert_eq!(
+            classify_accept_error(&io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "net unreach"
+            )),
+            AcceptErrorAction::RetryImmediately
+        );
+        assert_eq!(
+            classify_accept_error(&io::Error::new(io::ErrorKind::OutOfMemory, "oom")),
+            AcceptErrorAction::Backoff
+        );
+        assert_eq!(
+            classify_accept_error(&io::Error::new(io::ErrorKind::InvalidInput, "bad fd")),
+            AcceptErrorAction::Permanent
+        );
+
+        let token = "0123456789abcdef";
+        let config = Arc::new(ServerConfig::new("127.0.0.1:0".parse().unwrap(), token));
+        let backend: Arc<dyn DbProxyBackend> = Arc::new(MemoryBackend::new(1).unwrap());
+        let (mut client, server_pair) = connected_pair().await;
+        let mut steps = std::collections::VecDeque::new();
+        for _ in 0..15 {
+            steps.push_back(AcceptStep::Error(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "peer rst",
+            )));
+            steps.push_back(AcceptStep::Error(io::Error::new(
+                io::ErrorKind::HostUnreachable,
+                "host unreach",
+            )));
+        }
+        steps.push_back(AcceptStep::Pair(server_pair));
+        steps.push_back(AcceptStep::WaitForever);
+        let listener = ScriptedAcceptListener {
+            steps: tokio::sync::Mutex::new(steps),
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        // Set a huge 60s backoff: if per-peer resets slept at all, this test would time out!
+        let serve_task = tokio::spawn(serve_with_listener(
+            listener,
+            Arc::clone(&config),
+            backend,
+            Arc::new(Vec::new()),
+            shutdown_rx,
+            Duration::from_secs(60),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), complete_hello(&mut client, token))
+            .await
+            .expect("peer RST burst must not trigger accept backoff sleep");
+        shutdown_tx.send(true).unwrap();
+        assert!(serve_task.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn permanent_accept_error_drains_in_flight_connections_before_returning_error() {
+        struct GatedSaveBackend {
+            inner: MemoryBackend,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl DbProxyBackend for GatedSaveBackend {
+            async fn load(
+                &self,
+                record: &RecordKey,
+            ) -> Result<Option<SnapshotEnvelope>, BackendError> {
+                self.inner.load(record).await
+            }
+            async fn save(
+                &self,
+                request: SnapshotWrite,
+            ) -> Result<SnapshotWriteOutcome, BackendError> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.inner.save(request).await
+            }
+            async fn enqueue_snapshot(&self, request: SnapshotWrite) -> Result<(), BackendError> {
+                self.inner.enqueue_snapshot(request).await
+            }
+            async fn apply_transaction(
+                &self,
+                request: TransactionalWrite,
+            ) -> Result<TransactionalWriteOutcome, BackendError> {
+                self.inner.apply_transaction(request).await
+            }
+            async fn load_transaction(
+                &self,
+                operation_id: &str,
+                record: &RecordKey,
+            ) -> Result<Option<TransactionReceipt>, BackendError> {
+                self.inner.load_transaction(operation_id, record).await
+            }
+        }
+
+        let token = "0123456789abcdef";
+        let mut cfg = ServerConfig::new("127.0.0.1:0".parse().unwrap(), token);
+        cfg.shutdown_grace = Duration::from_secs(2);
+        let config = Arc::new(cfg);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let backend: Arc<dyn DbProxyBackend> = Arc::new(GatedSaveBackend {
+            inner: MemoryBackend::new(1).unwrap(),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let (mut client, server_pair) = connected_pair().await;
+        let accept_gate = Arc::new(tokio::sync::Notify::new());
+        struct DelayedPermanentFailListener {
+            first: tokio::sync::Mutex<Option<(TcpStream, SocketAddr)>>,
+            fail_signal: Arc<tokio::sync::Notify>,
+        }
+        impl RpcAcceptListener for DelayedPermanentFailListener {
+            async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+                if let Some(pair) = self.first.lock().await.take() {
+                    return Ok(pair);
+                }
+                self.fail_signal.notified().await;
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "permanent listener failure",
+                ))
+            }
+        }
+        let listener = DelayedPermanentFailListener {
+            first: tokio::sync::Mutex::new(Some(server_pair)),
+            fail_signal: Arc::clone(&accept_gate),
+        };
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let serve_task = tokio::spawn(serve_with_listener(
+            listener,
+            Arc::clone(&config),
+            backend,
+            Arc::new(Vec::new()),
+            shutdown_rx,
+            Duration::from_millis(10),
+        ));
+
+        complete_hello(&mut client, token).await;
+        let save = wire::ClientFrame {
+            body: Some(wire::client_frame::Body::Request(wire::RequestEnvelope {
+                rpc_id: 7,
+                body: Some(wire::request_envelope::Body::SaveSnapshot(
+                    wire::SaveSnapshotRequest {
+                        request_id: "h4-drain-1".to_string(),
+                        record: Some(wire::RecordKey {
+                            namespace: "player".to_string(),
+                            key: "7".to_string(),
+                        }),
+                        schema: "player".to_string(),
+                        schema_version: 1,
+                        payload: b"in-flight".to_vec(),
+                        expected_revision: None,
+                        updated_at_unix_ms: 1,
+                    },
+                )),
+            })),
+        };
+        write_message(&mut client, &save, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap();
+        entered.notified().await;
+
+        // Trigger permanent listener error while RPC 7 is in-flight!
+        accept_gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !serve_task.is_finished(),
+            "serve() must drain in-flight RPC before returning permanent listener error"
+        );
+
+        // Let RPC 7 complete; client receives its response and connection closes cleanly via conn_shutdown!
+        release.notify_one();
+        let response = read_message::<_, wire::ServerFrame>(&mut client, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            response.body,
+            Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                rpc_id: 7,
+                error: None,
+                ..
+            }))
+        ));
+        let serve_result = serve_task.await.unwrap();
+        assert!(matches!(serve_result, Err(ServerError::Io(_))));
+    }
+
+    #[tokio::test]
+    async fn oversized_response_returns_error_without_closing_connection() {
+        let token = "0123456789abcdef";
+        let mut config = ServerConfig::new("127.0.0.1:0".parse().unwrap(), token);
+        config.max_frame_bytes = 512;
+        config.max_payload_bytes = 512;
+        let config = Arc::new(config);
+        let backend = Arc::new(MemoryBackend::new(1).unwrap());
+        let big_record = RecordKey::new("player", "big").unwrap();
+        let small_record = RecordKey::new("player", "small").unwrap();
+        backend
+            .save(SnapshotWrite {
+                request_id: "seed-big".to_string(),
+                record: big_record.clone(),
+                schema: "player".to_string(),
+                schema_version: 1,
+                payload: vec![b'x'; 500],
+                expected_revision: Some(Revision::ZERO),
+                updated_at_unix_ms: 1,
+            })
+            .await
+            .unwrap();
+        backend
+            .save(SnapshotWrite {
+                request_id: "seed-small".to_string(),
+                record: small_record.clone(),
+                schema: "player".to_string(),
+                schema_version: 1,
+                payload: b"ok".to_vec(),
+                expected_revision: Some(Revision::ZERO),
+                updated_at_unix_ms: 1,
+            })
+            .await
+            .unwrap();
+
+        let (mut client, server_pair) = connected_pair().await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let listener = ScriptedAcceptListener {
+            steps: tokio::sync::Mutex::new(std::collections::VecDeque::from([
+                AcceptStep::Pair(server_pair),
+                AcceptStep::WaitForever,
+            ])),
+        };
+        let serve_task = tokio::spawn(serve_with_listener(
+            listener,
+            Arc::clone(&config),
+            backend,
+            Arc::new(Vec::new()),
+            shutdown_rx,
+            Duration::from_millis(10),
+        ));
+
+        complete_hello(&mut client, token).await;
+        // RPC 1 asks for the record whose response frame exceeds max_frame_bytes (512).
+        write_message(
+            &mut client,
+            &wire::ClientFrame {
+                body: Some(wire::client_frame::Body::Request(wire::RequestEnvelope {
+                    rpc_id: 1,
+                    body: Some(wire::request_envelope::Body::LoadSnapshot(
+                        wire::LoadSnapshotRequest {
+                            record: Some(wire::RecordKey {
+                                namespace: "player".to_string(),
+                                key: "big".to_string(),
+                            }),
+                            allow_stale: false,
+                            min_revision: None,
+                        },
+                    )),
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let reply1 = read_message::<_, wire::ServerFrame>(&mut client, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        match reply1.body {
+            Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                rpc_id: 1,
+                error: Some(err),
+                ..
+            })) => {
+                assert_eq!(err.code, wire::ErrorCode::InvalidRequest as i32);
+                assert!(err.message.contains("max_frame_bytes"));
+            }
+            other => panic!("expected InvalidRequest error for oversized response, got {other:?}"),
+        }
+
+        // RPC 2 on the exact same TCP connection must still succeed!
+        write_message(
+            &mut client,
+            &wire::ClientFrame {
+                body: Some(wire::client_frame::Body::Request(wire::RequestEnvelope {
+                    rpc_id: 2,
+                    body: Some(wire::request_envelope::Body::LoadSnapshot(
+                        wire::LoadSnapshotRequest {
+                            record: Some(wire::RecordKey {
+                                namespace: "player".to_string(),
+                                key: "small".to_string(),
+                            }),
+                            allow_stale: false,
+                            min_revision: None,
+                        },
+                    )),
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let reply2 = read_message::<_, wire::ServerFrame>(&mut client, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            reply2.body,
+            Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                rpc_id: 2,
+                error: None,
+                body: Some(wire::response_envelope::Body::LoadSnapshot(
+                    wire::LoadSnapshotResponse { snapshot: Some(_) }
+                )),
+            }))
+        ));
+        let _ = shutdown_tx.send(true);
+        drop(client);
+        serve_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_auth_oversized_client_hello_is_rejected_before_allocating_max_frame() {
+        let token = "0123456789abcdef";
+        let config = Arc::new(ServerConfig::new("127.0.0.1:0".parse().unwrap(), token));
+        let backend = Arc::new(MemoryBackend::new(1).unwrap());
+        let (mut client, server_pair) = connected_pair().await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let listener = ScriptedAcceptListener {
+            steps: tokio::sync::Mutex::new(std::collections::VecDeque::from([
+                AcceptStep::Pair(server_pair),
+                AcceptStep::WaitForever,
+            ])),
+        };
+        let serve_task = tokio::spawn(serve_with_listener(
+            listener,
+            Arc::clone(&config),
+            backend,
+            Arc::new(Vec::new()),
+            shutdown_rx,
+            Duration::from_millis(10),
+        ));
+
+        // Send a 5000-byte ClientHello frame (> MAX_HANDSHAKE_FRAME_BYTES = 4096)
+        // even though server max_frame_bytes defaults to 16 MiB.
+        let oversized_hello = wire::ClientFrame {
+            body: Some(wire::client_frame::Body::Hello(wire::ClientHello {
+                protocol_version: PROTOCOL_VERSION,
+                protocol_fingerprint: tiangz_dbproxy_protocol::PROTOCOL_FINGERPRINT.to_string(),
+                auth_token: token.to_string(),
+                client_name: "a".repeat(MAX_HANDSHAKE_FRAME_BYTES + 256),
+            })),
+        };
+        write_message(&mut client, &oversized_hello, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap();
+        let reply =
+            read_message::<_, wire::ServerFrame>(&mut client, DEFAULT_MAX_FRAME_BYTES).await;
+        assert!(
+            matches!(reply, Ok(None) | Err(_)),
+            "pre-auth oversized ClientHello must be rejected by closing connection, got {reply:?}"
+        );
+        let _ = shutdown_tx.send(true);
+        serve_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn request_exceeds_ordering_limits_catches_oversized_batches_before_admit() {
+        let oversized_loads =
+            wire::request_envelope::Body::LoadMultiSnapshot(wire::LoadMultiSnapshotRequest {
+                records: (0..=MAX_BATCH_LOAD_RECORDS)
+                    .map(|i| wire::RecordKey {
+                        namespace: "player".to_string(),
+                        key: i.to_string(),
+                    })
+                    .collect(),
+                allow_stale: false,
+                min_revisions: Vec::new(),
+            });
+        assert!(request_exceeds_ordering_limits(Some(&oversized_loads)));
+
+        let normal_loads =
+            wire::request_envelope::Body::LoadMultiSnapshot(wire::LoadMultiSnapshotRequest {
+                records: vec![wire::RecordKey {
+                    namespace: "player".to_string(),
+                    key: "1".to_string(),
+                }],
+                allow_stale: false,
+                min_revisions: Vec::new(),
+            });
+        assert!(!request_exceeds_ordering_limits(Some(&normal_loads)));
+    }
+
+    #[tokio::test]
+    async fn oversized_write_response_closes_connection_instead_of_returning_invalid_request() {
+        struct OversizedApplyTxBackend(MemoryBackend);
+
+        #[async_trait::async_trait]
+        impl DbProxyBackend for OversizedApplyTxBackend {
+            async fn load(
+                &self,
+                record: &RecordKey,
+            ) -> Result<Option<SnapshotEnvelope>, BackendError> {
+                self.0.load(record).await
+            }
+            async fn save(
+                &self,
+                request: SnapshotWrite,
+            ) -> Result<SnapshotWriteOutcome, BackendError> {
+                self.0.save(request).await
+            }
+            async fn enqueue_snapshot(&self, request: SnapshotWrite) -> Result<(), BackendError> {
+                self.0.enqueue_snapshot(request).await
+            }
+            async fn apply_transaction(
+                &self,
+                mut request: TransactionalWrite,
+            ) -> Result<TransactionalWriteOutcome, BackendError> {
+                // Commit into MemoryBackend, then return an oversized result exceeding max_frame_bytes (512).
+                request.result = vec![b'R'; 600];
+                self.0.apply_transaction(request).await
+            }
+            async fn load_transaction(
+                &self,
+                operation_id: &str,
+                record: &RecordKey,
+            ) -> Result<Option<TransactionReceipt>, BackendError> {
+                self.0.load_transaction(operation_id, record).await
+            }
+        }
+
+        let token = "0123456789abcdef";
+        let mut config = ServerConfig::new("127.0.0.1:0".parse().unwrap(), token);
+        config.max_frame_bytes = 512;
+        config.max_payload_bytes = 512;
+        let config = Arc::new(config);
+        let backend = Arc::new(OversizedApplyTxBackend(MemoryBackend::new(1).unwrap()));
+        let (mut client, server_pair) = connected_pair().await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let listener = ScriptedAcceptListener {
+            steps: tokio::sync::Mutex::new(std::collections::VecDeque::from([
+                AcceptStep::Pair(server_pair),
+                AcceptStep::WaitForever,
+            ])),
+        };
+        let serve_task = tokio::spawn(serve_with_listener(
+            listener,
+            Arc::clone(&config),
+            backend.clone(),
+            Arc::new(Vec::new()),
+            shutdown_rx,
+            Duration::from_millis(10),
+        ));
+
+        complete_hello(&mut client, token).await;
+        write_message(
+            &mut client,
+            &wire::ClientFrame {
+                body: Some(wire::client_frame::Body::Request(wire::RequestEnvelope {
+                    rpc_id: 1,
+                    body: Some(wire::request_envelope::Body::ApplyTransaction(
+                        wire::ApplyTransactionRequest {
+                            operation_id: "op-oversized-resp".to_string(),
+                            record: Some(wire::RecordKey {
+                                namespace: "player".to_string(),
+                                key: "tx-1".to_string(),
+                            }),
+                            schema: "player".to_string(),
+                            schema_version: 1,
+                            payload: b"ok".to_vec(),
+                            expected_revision: 0,
+                            updated_at_unix_ms: 1,
+                            result: b"small-req".to_vec(),
+                        },
+                    )),
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+
+        // Connection MUST close (EOF / error) instead of returning ErrorCode::InvalidRequest!
+        let reply =
+            read_message::<_, wire::ServerFrame>(&mut client, DEFAULT_MAX_FRAME_BYTES).await;
+        assert!(
+            matches!(reply, Ok(None) | Err(_)),
+            "oversized committed write response must close connection instead of returning InvalidRequest, got {reply:?}"
+        );
+        // Verify the write really committed in the backend.
+        let committed = backend
+            .load(&RecordKey::new("player", "tx-1").unwrap())
+            .await
+            .unwrap()
+            .expect("transaction must have committed");
+        assert_eq!(committed.payload, b"ok");
+
+        let _ = shutdown_tx.send(true);
+        drop(client);
+        serve_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_finish_aborts_task_when_cancelled() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _guard = DropSignal(Some(aborted_tx));
+            std::future::pending::<()>().await;
+        });
+        let guard = AbortOnDrop::new(handle);
+
+        // Cancel `finish().await` via timeout; `Drop` must still abort the inner JoinHandle!
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), guard.finish())
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(1), aborted_rx)
+            .await
+            .expect("cancelling AbortOnDrop::finish() must abort the spawned task")
+            .unwrap();
+    }
+
+    #[test]
+    fn backlog_batch_metrics_account_for_claim_time_and_mixed_batch_quarantines() {
+        let metrics = DbProxyMetrics::default();
+
+        // Case 1: claim-time corrupt entries quarantined with zero valid leases left to commit.
+        record_backlog_batch_metrics(&metrics, 0, 2, false, Duration::from_millis(5));
+        let rendered = metrics.prometheus("postgres_redis");
+        assert!(rendered.contains("dbproxy_backlog_quarantined_items_total 2"));
+        assert!(rendered.contains("dbproxy_backlog_polls_total{result=\"quarantined\"} 1"));
+
+        // Case 2: mixed batch with both quarantined items AND a transient failure.
+        record_backlog_batch_metrics(&metrics, 1, 3, true, Duration::from_millis(8));
+        let rendered = metrics.prometheus("postgres_redis");
+        assert!(
+            rendered.contains("dbproxy_backlog_quarantined_items_total 5"),
+            "quarantined items in a mixed failing batch must still be counted: {rendered}"
+        );
+        assert!(rendered.contains("dbproxy_backlog_polls_total{result=\"failure\"} 1"));
+    }
+
+    #[test]
+    fn classify_accept_error_covers_os_and_kind_branches() {
+        #[cfg(unix)]
+        {
+            for code in [libc::ENOMEM, libc::ENFILE, libc::EMFILE, libc::ENOBUFS] {
+                assert!(matches!(
+                    classify_accept_error(&io::Error::from_raw_os_error(code)),
+                    AcceptErrorAction::Backoff
+                ));
+            }
+            for code in [
+                libc::ECONNABORTED,
+                libc::ECONNRESET,
+                libc::ECONNREFUSED,
+                libc::EINTR,
+                libc::ETIMEDOUT,
+                libc::EPROTO,
+                libc::ENOPROTOOPT,
+                libc::EHOSTDOWN,
+                libc::EHOSTUNREACH,
+                libc::EOPNOTSUPP,
+                libc::ENETDOWN,
+                libc::ENETUNREACH,
+            ] {
+                assert!(matches!(
+                    classify_accept_error(&io::Error::from_raw_os_error(code)),
+                    AcceptErrorAction::RetryImmediately
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            assert!(matches!(
+                classify_accept_error(&io::Error::from_raw_os_error(libc::ENONET)),
+                AcceptErrorAction::RetryImmediately
+            ));
+            assert!(matches!(
+                classify_accept_error(&io::Error::from_raw_os_error(libc::EBADF)),
+                AcceptErrorAction::Permanent
+            ));
+        }
+
+        #[cfg(windows)]
+        {
+            for code in [10024, 10055] {
+                assert!(matches!(
+                    classify_accept_error(&io::Error::from_raw_os_error(code)),
+                    AcceptErrorAction::Backoff
+                ));
+            }
+            for code in [
+                10004, 10035, 10050, 10051, 10052, 10053, 10054, 10060, 10061, 10064, 10065, 11002,
+            ] {
+                assert!(matches!(
+                    classify_accept_error(&io::Error::from_raw_os_error(code)),
+                    AcceptErrorAction::RetryImmediately
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn is_read_only_response_body_and_ordering_limits_cover_all_variants() {
+        let record = wire::RecordKey {
+            namespace: "player".to_string(),
+            key: "1".to_string(),
+        };
+        let write = wire::SaveSnapshotRequest {
+            request_id: "r".to_string(),
+            record: Some(record.clone()),
+            schema: "s".to_string(),
+            schema_version: 1,
+            payload: Vec::new(),
+            expected_revision: None,
+            updated_at_unix_ms: 1,
+        };
+        let tx_write = wire::TransactionalRecordWrite {
+            record: Some(record.clone()),
+            schema: "s".to_string(),
+            schema_version: 1,
+            expected_revision: 0,
+            payload: Vec::new(),
+            updated_at_unix_ms: 1,
+        };
+
+        let read_responses = [
+            wire::response_envelope::Body::LoadSnapshot(wire::LoadSnapshotResponse {
+                snapshot: None,
+            }),
+            wire::response_envelope::Body::LoadMultiSnapshot(wire::LoadMultiSnapshotResponse {
+                entries: Vec::new(),
+            }),
+            wire::response_envelope::Body::LoadTransaction(wire::LoadTransactionResponse {
+                receipt: None,
+            }),
+            wire::response_envelope::Body::LoadMultiTransaction(
+                wire::LoadMultiTransactionResponse { receipt: None },
+            ),
+            wire::response_envelope::Body::LoadTrade(wire::LoadTradeResponse { trade: None }),
+            wire::response_envelope::Body::LoadTradeTransaction(
+                wire::LoadTradeTransactionResponse { receipt: None },
+            ),
+        ];
+        for body in &read_responses {
+            assert!(is_read_only_response_body(body));
+        }
+        let write_responses = [
+            wire::response_envelope::Body::SaveSnapshot(wire::SaveSnapshotResponse {
+                disposition: 1,
+                revision: 1,
+            }),
+            wire::response_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotResponse {
+                entries: Vec::new(),
+            }),
+            wire::response_envelope::Body::EnqueueSnapshot(wire::EnqueueSnapshotResponse {
+                accepted: true,
+            }),
+            wire::response_envelope::Body::EnqueueMultiSnapshot(
+                wire::EnqueueMultiSnapshotResponse {
+                    entries: Vec::new(),
+                },
+            ),
+            wire::response_envelope::Body::ApplyTransaction(wire::ApplyTransactionResponse {
+                disposition: 1,
+                new_revision: 1,
+                result: Vec::new(),
+            }),
+            wire::response_envelope::Body::ApplyMultiTransaction(
+                wire::ApplyMultiTransactionResponse {
+                    disposition: 1,
+                    records: Vec::new(),
+                    result: Vec::new(),
+                },
+            ),
+            wire::response_envelope::Body::CommitRecords(wire::ApplyMultiTransactionResponse {
+                disposition: 1,
+                records: Vec::new(),
+                result: Vec::new(),
+            }),
+            wire::response_envelope::Body::ApplyTradeTransaction(
+                wire::ApplyTradeTransactionResponse {
+                    disposition: 1,
+                    receipt: None,
+                },
+            ),
+        ];
+        for body in &write_responses {
+            assert!(!is_read_only_response_body(body));
+        }
+
+        assert!(request_exceeds_ordering_limits(None));
+        assert!(request_exceeds_ordering_limits(Some(
+            &wire::request_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotRequest {
+                writes: vec![write.clone(); MAX_BATCH_SNAPSHOT_WRITES + 1],
+            })
+        )));
+        assert!(request_exceeds_ordering_limits(Some(
+            &wire::request_envelope::Body::EnqueueMultiSnapshot(
+                wire::EnqueueMultiSnapshotRequest {
+                    writes: vec![write; MAX_BATCH_SNAPSHOT_WRITES + 1],
+                }
+            )
+        )));
+        assert!(request_exceeds_ordering_limits(Some(
+            &wire::request_envelope::Body::ApplyMultiTransaction(
+                wire::ApplyMultiTransactionRequest {
+                    operation_id: "op".to_string(),
+                    writes: vec![tx_write.clone(); MAX_TRANSACTION_RECORDS + 1],
+                    result: Vec::new(),
+                }
+            )
+        )));
+        assert!(request_exceeds_ordering_limits(Some(
+            &wire::request_envelope::Body::CommitRecords(wire::CommitRecordsRequest {
+                operation_id: "op".to_string(),
+                writes: vec![tx_write],
+                result: Vec::new(),
+                appends: Vec::new(),
+                outbox_events: vec![wire::OutboxEvent::default(); MAX_OUTBOX_EVENTS + 1],
+            })
+        )));
+        assert!(!request_exceeds_ordering_limits(Some(
+            &wire::request_envelope::Body::LoadSnapshot(wire::LoadSnapshotRequest {
+                record: Some(record),
+                allow_stale: false,
+                min_revision: None,
+            })
+        )));
+    }
+
+    #[test]
+    fn backend_error_permanent_classification_covers_core_and_storage_variants() {
+        let rec = RecordKey::new("player", "1").unwrap();
+        for permanent in [
+            BackendError::Core(StoreError::InvalidKey("bad")),
+            BackendError::Core(StoreError::InvalidField("bad")),
+            BackendError::Core(StoreError::EmptyRequestId),
+            BackendError::Core(StoreError::QueuedSnapshotRequiresUnconditionalWrite {
+                record: rec.clone(),
+            }),
+            BackendError::Core(StoreError::IdempotencyConflict {
+                request_id: "r".into(),
+            }),
+            BackendError::Core(StoreError::RevisionExhausted {
+                record: rec.clone(),
+            }),
+            BackendError::Storage(StorageError::TimestampTooLarge {
+                record: rec.clone(),
+            }),
+            BackendError::Storage(StorageError::RevisionTooLarge {
+                record: rec.clone(),
+            }),
+            BackendError::Storage(StorageError::SchemaVersionTooLarge { record: rec }),
+        ] {
+            assert!(
+                permanent.is_permanent_backlog_item_error(),
+                "expected permanent: {permanent:?}"
+            );
+        }
+        assert!(
+            !BackendError::Core(StoreError::FlushQueueFull { capacity: 1 })
+                .is_permanent_backlog_item_error()
+        );
+        assert!(
+            !BackendError::Storage(StorageError::InvalidBacklogLease)
+                .is_permanent_backlog_item_error()
+        );
+        assert!(!BackendError::Worker("boom".into()).is_permanent_backlog_item_error());
+    }
+
+    #[cfg(not(feature = "acceptance-trace"))]
+    #[tokio::test]
+    async fn write_responses_returns_timeout_when_peer_stalls_socket() {
+        let (_client_keep_unread, (server_stream, _addr)) = connected_pair().await;
+        let (_read_half, write_half) = server_stream.into_split();
+        let (tx, rx) = mpsc::channel(64);
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let huge = wire::ServerFrame {
+            body: Some(wire::server_frame::Body::Response(wire::ResponseEnvelope {
+                rpc_id: 1,
+                error: None,
+                body: Some(wire::response_envelope::Body::LoadSnapshot(
+                    wire::LoadSnapshotResponse {
+                        snapshot: Some(wire::SnapshotEnvelope {
+                            record: Some(wire::RecordKey {
+                                namespace: "player".into(),
+                                key: "stall".into(),
+                            }),
+                            schema: "s".into(),
+                            schema_version: 1,
+                            revision: 1,
+                            payload: vec![b'z'; 1_000_000],
+                            updated_at_unix_ms: 1,
+                        }),
+                    },
+                )),
+            })),
+        };
+        for _ in 0..64 {
+            tx.send(huge.clone()).await.unwrap();
+        }
+        drop(tx);
+        let err = write_responses(
+            write_half,
+            rx,
+            2_000_000,
+            Duration::from_millis(50),
+            closed_tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::Io(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut
+        ));
+        assert!(*closed_rx.borrow());
     }
 }

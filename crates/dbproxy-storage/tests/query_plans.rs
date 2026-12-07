@@ -150,10 +150,10 @@ async fn outbox_claim_plans() {
             ("after", OUTBOX.to_string()),
         ] {
             tx.batch_execute("SAVEPOINT probe").await.unwrap();
-            // 正式 SQL 多一个批量上限参数 $4；旧版对照保持 3 个参数。
-            // The production query takes the batch maximum as $4; the old baseline keeps 3 parameters.
+            // 正式 SQL 多一个批量上限参数 $4 且 $3 为 TEXT[]；旧版对照保持 3 个参数和标量 $3。
+            // The production query takes $3 as TEXT[] and the batch maximum as $4; the old baseline keeps 3 parameters.
             let batch_params: &[&(dyn ToSql + Sync)] =
-                &[&"query-worker", &30000_i64, &None::<String>, &1_i64];
+                &[&"query-worker", &30000_i64, &None::<&[String]>, &1_i64];
             let single_params: &[&(dyn ToSql + Sync)] =
                 &[&"query-worker", &30000_i64, &None::<String>];
             let params = if label == "after" {
@@ -185,10 +185,16 @@ async fn outbox_claim_plans() {
                 .await
                 .unwrap();
         }
+        let legacy_publishers = ["legacy".to_string()];
         let scoped = tx
             .query_one(
                 OUTBOX,
-                &[&"query-worker", &30000_i64, &Some("legacy"), &1_i64],
+                &[
+                    &"query-worker",
+                    &30000_i64,
+                    &Some(&legacy_publishers[..]),
+                    &1_i64,
+                ],
             )
             .await
             .unwrap();
@@ -200,13 +206,14 @@ async fn outbox_claim_plans() {
                 "query-event-100001"
             }
         );
+        let unknown_publishers = ["unknown-publisher".to_string()];
         assert!(
             tx.query_opt(
                 OUTBOX,
                 &[
                     &"query-worker",
                     &30000_i64,
-                    &Some("unknown-publisher"),
+                    &Some(&unknown_publishers[..]),
                     &1_i64
                 ]
             )
@@ -254,7 +261,7 @@ async fn claim_uses_statement_time_inside_an_older_transaction() {
     let event = tx
         .query_one(
             OUTBOX,
-            &[&"time-worker", &30000_i64, &None::<String>, &1_i64],
+            &[&"time-worker", &30000_i64, &None::<&[String]>, &1_i64],
         )
         .await
         .unwrap();
@@ -262,7 +269,7 @@ async fn claim_uses_statement_time_inside_an_older_transaction() {
     assert!(
         tx.query_opt(
             OUTBOX,
-            &[&"time-worker", &30000_i64, &None::<String>, &1_i64]
+            &[&"time-worker", &30000_i64, &None::<&[String]>, &1_i64]
         )
         .await
         .unwrap()

@@ -221,9 +221,11 @@ impl AsyncTradeStore for PostgresSnapshotStore {
     type Error = StorageError;
 
     async fn load_trade(&self, trade_id: &str) -> Result<Option<TradeEnvelope>, Self::Error> {
-        if trade_id.trim().is_empty() {
-            return Err(StoreError::EmptyTradeId.into());
-        }
+        tiangz_dbproxy_core::validate_persisted_text(
+            trade_id,
+            StoreError::EmptyTradeId,
+            "trade_id contains NUL",
+        )?;
         let mut client = self.read_client("load_trade", Some(trade_id), 1).await?;
         let _postgres_timer = self.metrics.latency.start(super::Stage::PostgresOperation);
         let _kind_timer = self
@@ -257,12 +259,16 @@ impl AsyncTradeStore for PostgresSnapshotStore {
         operation_id: &str,
         trade_id: &str,
     ) -> Result<Option<TradeReceipt>, Self::Error> {
-        if operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId.into());
-        }
-        if trade_id.trim().is_empty() {
-            return Err(StoreError::EmptyTradeId.into());
-        }
+        tiangz_dbproxy_core::validate_persisted_text(
+            operation_id,
+            StoreError::EmptyOperationId,
+            "operation_id contains NUL",
+        )?;
+        tiangz_dbproxy_core::validate_persisted_text(
+            trade_id,
+            StoreError::EmptyTradeId,
+            "trade_id contains NUL",
+        )?;
         let mut client = self
             .read_client("load_trade_receipt", Some(operation_id), 1)
             .await?;
@@ -653,15 +659,17 @@ impl AsyncTradeStore for TieredSnapshotStore {
                 .iter()
                 .map(|write| write.record.clone())
                 .collect::<Vec<_>>();
-            self.postgres
-                .load_multi(&records)
-                .await?
-                .into_iter()
-                .zip(records)
-                .map(|(snapshot, record)| {
-                    snapshot.ok_or(StorageError::MissingAfterWrite { record })
-                })
-                .collect::<Result<Vec<_>, _>>()?
+            match self.postgres.load_multi(&records).await {
+                Ok(loaded) => loaded.into_iter().flatten().collect::<Vec<_>>(),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        record_count = records.len(),
+                        "post-commit duplicate trade readback failed; deferring to cache repair"
+                    );
+                    Vec::new()
+                }
+            }
         } else {
             let revisions = outcome
                 .receipt()
@@ -682,7 +690,9 @@ impl AsyncTradeStore for TieredSnapshotStore {
                 })
                 .collect::<Result<Vec<_>, StorageError>>()?
         };
-        self.synchronize_committed_cache_multi(&snapshots).await;
+        if !snapshots.is_empty() {
+            self.synchronize_committed_cache_multi(&snapshots).await;
+        }
         Ok(outcome)
     }
 }

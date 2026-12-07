@@ -182,8 +182,64 @@ async fn batch_timeout_discards_connection_without_successful_receipts() {
 }
 
 #[tokio::test]
-async fn partial_batch_write_cannot_ack_any_event_before_republication() {
-    batch_failure_case(Failure::WriteError, false).await;
+async fn partial_batch_write_isolates_failed_stream_while_acking_healthy_siblings() {
+    let fixture = Fixture::start(Plan {
+        write: b"XADD",
+        max_ack_ms: 2000,
+        failure: Failure::WriteError,
+        first_write_delay: Duration::ZERO,
+        second_ack_delay: Duration::ZERO,
+    })
+    .await;
+    let publisher = RedisStreamPublisher::connect(&fixture.url, "legacy-prefix:")
+        .await
+        .unwrap();
+    let events = (0..16)
+        .map(|index| OutboxEvent {
+            event_id: format!("batch-event-{index}"),
+            topic: "legacy.topic".into(),
+            partition_key: format!("group-{index}"),
+            payload: vec![index as u8; 8],
+            occurred_at_unix_ms: index,
+        })
+        .collect::<Vec<_>>();
+    let messages = events
+        .iter()
+        .map(|event| PublishMessage {
+            event,
+            destination: "fixture.destination",
+            operation_id: "same-operation",
+            trade_id: "same-trade",
+        })
+        .collect::<Vec<_>>();
+    let receipts = Publisher::publish_batch(&publisher, &messages).await;
+    assert_eq!(receipts.len(), 16);
+    for (index, receipt) in receipts.iter().enumerate() {
+        if index == 1 {
+            assert!(
+                matches!(receipt, Err(crate::PublishError::Transient(_))),
+                "WRONGTYPE on batch-event-1 must fail only item 1"
+            );
+        } else {
+            assert!(
+                receipt.is_ok(),
+                "healthy sibling {index} must succeed after WAITAOF"
+            );
+        }
+    }
+    let observed = fixture.observed.lock().unwrap();
+    assert_eq!(
+        observed
+            .ack_ms
+            .iter()
+            .filter(|(conn, _)| *conn == 0)
+            .count(),
+        1,
+        "one WAITAOF must confirm the 15 succeeded XADDs on connection 0"
+    );
+    drop(observed);
+    drop(publisher);
+    // Shut down fixture cleanly (second connection slot is unused since connection 0 stayed healthy).
 }
 
 #[tokio::test]

@@ -78,8 +78,9 @@ pub use latency::{STORAGE_LATENCY_BOUNDS_MS, StorageStageSnapshot};
 use latency::{Stage, StorageLatency};
 
 pub use backlog::{
-    EnqueueAck, EnqueueBatchConfig, RedisSnapshotBacklog, RedisSnapshotBacklogStats,
-    SnapshotBacklogAck, SnapshotBacklogLease,
+    DEFAULT_BACKLOG_REQUEST_RETENTION_MS, EnqueueAck, EnqueueBatchConfig,
+    MAX_BACKLOG_QUARANTINE_ENTRIES, MAX_BACKLOG_REQUEST_RETENTION_MS, RedisSnapshotBacklog,
+    RedisSnapshotBacklogStats, SnapshotBacklogAck, SnapshotBacklogLease,
 };
 pub use cache_repair::{CacheRepairLease, CacheRepairStats, PostgresCacheRepairQueue};
 mod outbox_publisher;
@@ -329,8 +330,43 @@ impl StorageMetrics {
     }
 }
 
-const REVISION_AWARE_CACHE_PUT_SCRIPT: &str = r#"
-local current = redis.call('GET', KEYS[2])
+const CACHE_VALUE_REVISION_TAG: &[u8] = b"\0R1:";
+const CACHE_VALUE_REVISION_HEADER_LEN: usize = 4 + 20 + 1;
+
+macro_rules! cache_revision_lua {
+    () => {
+        r#"
+local function effective_revision(val_key, rev_key)
+    local best = nil
+    local has_val = redis.call('EXISTS', val_key) == 1
+    if has_val then
+        local hdr = redis.call('GETRANGE', val_key, 0, 24)
+        if hdr and #hdr == 25 and string.sub(hdr, 1, 4) == '\0R1:' and string.byte(hdr, 25) == 58 then
+            local embedded = string.sub(hdr, 5, 24)
+            if string.match(embedded, '^%d+$') then
+                best = embedded
+            end
+        end
+    end
+    local separate = redis.call('GET', rev_key)
+    if separate then
+        if not best
+            or string.len(separate) > string.len(best)
+            or (string.len(separate) == string.len(best) and separate > best)
+        then
+            best = separate
+        end
+    end
+    return best, has_val
+end
+"#
+    };
+}
+
+const REVISION_AWARE_CACHE_PUT_SCRIPT: &str = concat!(
+    cache_revision_lua!(),
+    r#"
+local current = effective_revision(KEYS[1], KEYS[2])
 if current then
     if string.len(current) > string.len(ARGV[2]) then
         return 0
@@ -339,39 +375,41 @@ if current then
         return 0
     end
 end
-redis.call('SET', KEYS[1], ARGV[1])
-redis.call('SET', KEYS[2], ARGV[2])
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[4])
+redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[4])
 redis.call('DEL', KEYS[4])
 redis.call('SET', KEYS[3], '1', 'PX', ARGV[3])
-redis.call('PEXPIRE', KEYS[1], ARGV[4])
-redis.call('PEXPIRE', KEYS[2], ARGV[4])
 return 1
-"#;
+"#
+);
 
-const REVISION_AWARE_CACHE_PUT_MULTI_SCRIPT: &str = r#"
+const REVISION_AWARE_CACHE_PUT_MULTI_SCRIPT: &str = concat!(
+    cache_revision_lua!(),
+    r#"
 local stored = 0
 for index = 1, #ARGV, 4 do
     local key_index = index
-    local current = redis.call('GET', KEYS[key_index + 1])
+    local current = effective_revision(KEYS[key_index], KEYS[key_index + 1])
     local incoming_revision = ARGV[index + 1]
     if not current
         or string.len(current) < string.len(incoming_revision)
         or (string.len(current) == string.len(incoming_revision) and current <= incoming_revision)
     then
-        redis.call('SET', KEYS[key_index], ARGV[index])
-        redis.call('SET', KEYS[key_index + 1], incoming_revision)
+        redis.call('SET', KEYS[key_index], ARGV[index], 'PX', ARGV[index + 3])
+        redis.call('SET', KEYS[key_index + 1], incoming_revision, 'PX', ARGV[index + 3])
         redis.call('DEL', KEYS[key_index + 3])
         redis.call('SET', KEYS[key_index + 2], '1', 'PX', ARGV[index + 2])
-        redis.call('PEXPIRE', KEYS[key_index], ARGV[index + 3])
-        redis.call('PEXPIRE', KEYS[key_index + 1], ARGV[index + 3])
         stored = stored + 1
     end
 end
 return stored
-"#;
+"#
+);
 
-const NEGATIVE_CACHE_PUT_SCRIPT: &str = r#"
-local current = redis.call('GET', KEYS[2])
+const NEGATIVE_CACHE_PUT_SCRIPT: &str = concat!(
+    cache_revision_lua!(),
+    r#"
+local current, has_val = effective_revision(KEYS[1], KEYS[2])
 if ARGV[2] ~= '' then
     if current ~= ARGV[2] then
         return 0
@@ -380,14 +418,15 @@ if ARGV[2] ~= '' then
     redis.call('SET', KEYS[4], '1', 'PX', ARGV[1])
     return 1
 end
-if redis.call('EXISTS', KEYS[1]) == 1 or current then
+if has_val or current then
     redis.call('DEL', KEYS[4])
     return 0
 end
 redis.call('DEL', KEYS[3])
 redis.call('SET', KEYS[4], '1', 'PX', ARGV[1])
 return 1
-"#;
+"#
+);
 
 const CACHE_DELETE_SCRIPT: &str = "return redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4])";
 
@@ -545,6 +584,36 @@ impl StorageError {
                 || *code == tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
         })
     }
+
+    /// PostgreSQL SQLSTATE 22xxx 数据异常（如非法字节序列、数值越界）；整批失败时用于触发单条归因。
+    /// PostgreSQL class-22 data exception; used on batch failure to trigger per-entry attribution.
+    pub fn is_data_exception(&self) -> bool {
+        let Self::Postgres(error) = self else {
+            return false;
+        };
+        error
+            .code()
+            .is_some_and(|code| code.code().starts_with("22"))
+    }
+
+    /// 判断积压队列中的单条落库失败是否属于不可通过原样重试恢复的永久数据错误。
+    /// Returns true if an attributed per-item backlog flush failure is permanently unpersistable.
+    pub fn is_permanent_backlog_item_error(&self) -> bool {
+        match self {
+            Self::Core(
+                StoreError::InvalidKey(_)
+                | StoreError::InvalidField(_)
+                | StoreError::EmptyRequestId
+                | StoreError::QueuedSnapshotRequiresUnconditionalWrite { .. }
+                | StoreError::IdempotencyConflict { .. }
+                | StoreError::RevisionExhausted { .. },
+            )
+            | Self::TimestampTooLarge { .. }
+            | Self::RevisionTooLarge { .. }
+            | Self::SchemaVersionTooLarge { .. } => true,
+            other => other.is_data_exception(),
+        }
+    }
 }
 
 /// Limits applied when Redis misses force a read from PostgreSQL.
@@ -666,6 +735,11 @@ pub struct SnapshotCacheConfig {
     pub ttl_jitter: Duration,
     pub negative_ttl: Duration,
     pub stale_while_revalidate: Duration,
+    /// When `true`, cache writers embed a `\0R1:<20-digit-rev>:` prefix in snapshot values so
+    /// revision fencing survives independent LRU eviction of the sibling `:revision` key.
+    /// Defaults to `false` during the transition release so rolling deploys with v0.7.6 readers
+    /// never encounter `Codec` decode errors; readers always decode both formats.
+    pub cache_embedded_revision: bool,
 }
 
 impl Default for SnapshotCacheConfig {
@@ -675,6 +749,7 @@ impl Default for SnapshotCacheConfig {
             ttl_jitter: Duration::from_millis(DEFAULT_CACHE_TTL_JITTER_MS),
             negative_ttl: Duration::from_millis(DEFAULT_CACHE_NEGATIVE_TTL_MS),
             stale_while_revalidate: Duration::from_millis(DEFAULT_CACHE_STALE_WHILE_REVALIDATE_MS),
+            cache_embedded_revision: false,
         }
     }
 }
@@ -709,6 +784,101 @@ impl SnapshotCacheConfig {
             .saturating_add(duration_millis(self.stale_while_revalidate))
             .max(1)
     }
+}
+
+const LOAD_RECENT_QUEUED_IDEMPOTENCY_PAGE_SQL: &str = r#"
+WITH candidates AS (
+    SELECT
+        request_id,
+        namespace,
+        record_key,
+        schema_name,
+        schema_version,
+        payload,
+        updated_at_unix_ms,
+        recorded_at,
+        GREATEST(
+            1,
+            FLOOR(
+                EXTRACT(
+                    EPOCH FROM (
+                        (recorded_at + make_interval(secs => $1::double precision)) - clock_timestamp()
+                    )
+                ) * 1000.0
+            )
+        )::BIGINT AS remaining_ttl_ms
+    FROM dbproxy_idempotency
+    WHERE recorded_at >= statement_timestamp() - make_interval(secs => $1::double precision)
+      AND expected_revision IS NULL
+      AND revision > 0
+      AND ($2::TIMESTAMPTZ IS NULL OR (recorded_at, request_id) < ($2::TIMESTAMPTZ, $3::TEXT))
+    ORDER BY recorded_at DESC, request_id DESC
+    LIMIT $4::BIGINT
+),
+budgeted AS (
+    SELECT
+        *,
+        ROW_NUMBER() OVER (ORDER BY recorded_at DESC, request_id DESC) AS rn,
+        COUNT(*) OVER () AS candidate_count,
+        SUM(octet_length(payload)::BIGINT + 256) OVER (
+            ORDER BY recorded_at DESC, request_id DESC
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS cumulative_bytes
+    FROM candidates
+)
+SELECT
+    request_id,
+    namespace,
+    record_key,
+    schema_name,
+    schema_version,
+    payload,
+    updated_at_unix_ms,
+    recorded_at,
+    remaining_ttl_ms,
+    candidate_count
+FROM budgeted
+WHERE rn = 1 OR cumulative_bytes <= $5::BIGINT
+ORDER BY recorded_at DESC, request_id DESC
+"#;
+
+/// Default per-page byte budget for startup PostgreSQL idempotency backfill queries (4 MiB).
+pub const IDEMPOTENCY_BACKFILL_PAGE_BYTE_BUDGET: i64 = 4 * 1024 * 1024;
+
+/// One committed unconditional `dbproxy_idempotency` receipt eligible for Redis backlog
+/// deduplication backfill across upgrades from v0.7.6.
+/// Stores only the 40-char SHA-1 fingerprint so full snapshot payloads are never retained in memory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommittedIdempotencyRecord {
+    pub request_id: String,
+    /// 40-char lowercase hex SHA-1 digest of the bincode-encoded `SnapshotWrite` bytes
+    /// after the leading `request_id` string, matching Lua `parse_entry` (`redis.sha1hex`).
+    pub fingerprint: String,
+    pub remaining_ttl_ms: u64,
+}
+
+impl CommittedIdempotencyRecord {
+    /// Compute a compact fingerprint record from a `SnapshotWrite` without retaining its payload.
+    pub fn from_snapshot_write(
+        request: &SnapshotWrite,
+        remaining_ttl_ms: u64,
+    ) -> Result<Self, StorageError> {
+        let fingerprint = crate::backlog::snapshot_write_fingerprint(request)?;
+        Ok(Self {
+            request_id: request.request_id.clone(),
+            fingerprint,
+            remaining_ttl_ms,
+        })
+    }
+}
+
+/// Paginated result returned by [`PostgresSnapshotStore::load_recent_queued_idempotency_page`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CommittedIdempotencyPage {
+    pub records: Vec<CommittedIdempotencyRecord>,
+    pub next_cursor: Option<(SystemTime, String)>,
+    pub scanned_rows: usize,
+    pub has_more: bool,
 }
 
 /// Complete Redis read/cache policy for a tiered PostgreSQL + Redis store.
@@ -749,53 +919,29 @@ fn duration_millis(duration: Duration) -> u64 {
 }
 
 fn validate_request(request: &SnapshotWrite) -> Result<(), StorageError> {
-    if request.request_id.trim().is_empty() {
-        return Err(StoreError::EmptyRequestId.into());
-    }
-    if request.record.namespace.trim().is_empty() {
-        return Err(StoreError::InvalidKey("namespace is empty").into());
-    }
-    if request.record.key.trim().is_empty() {
-        return Err(StoreError::InvalidKey("key is empty").into());
-    }
+    request.validate_persisted()?;
     Ok(())
 }
 
 fn validate_transaction_request(request: &TransactionalWrite) -> Result<(), StorageError> {
-    if request.operation_id.trim().is_empty() {
-        return Err(StoreError::EmptyOperationId.into());
-    }
-    if request.record.namespace.trim().is_empty() {
-        return Err(StoreError::InvalidKey("namespace is empty").into());
-    }
-    if request.record.key.trim().is_empty() {
-        return Err(StoreError::InvalidKey("key is empty").into());
-    }
+    request.validate_persisted()?;
     Ok(())
 }
 
 fn validate_receipt_lookup(operation_id: &str, record: &RecordKey) -> Result<(), StorageError> {
-    if operation_id.trim().is_empty() {
-        return Err(StoreError::EmptyOperationId.into());
-    }
-    if record.namespace.trim().is_empty() {
-        return Err(StoreError::InvalidKey("namespace is empty").into());
-    }
-    if record.key.trim().is_empty() {
-        return Err(StoreError::InvalidKey("key is empty").into());
-    }
+    tiangz_dbproxy_core::validate_persisted_text(
+        operation_id,
+        StoreError::EmptyOperationId,
+        "operation_id contains NUL",
+    )?;
+    record.validate()?;
     Ok(())
 }
 
 fn validate_multi_transaction_request(
     request: &MultiRecordTransactionalWrite,
 ) -> Result<(), StorageError> {
-    if request.operation_id.trim().is_empty() {
-        return Err(StoreError::EmptyOperationId.into());
-    }
-    if request.writes.is_empty() {
-        return Err(StoreError::EmptyTransactionRecords.into());
-    }
+    request.validate_persisted()?;
     let mut records = request
         .writes
         .iter()
@@ -812,17 +958,6 @@ fn validate_multi_transaction_request(
                 record: pair[0].clone(),
             }
             .into());
-        }
-    }
-    for write in &request.writes {
-        if write.record.namespace.trim().is_empty() {
-            return Err(StoreError::InvalidKey("namespace is empty").into());
-        }
-        if write.record.key.trim().is_empty() {
-            return Err(StoreError::InvalidKey("key is empty").into());
-        }
-        if write.schema.trim().is_empty() {
-            return Err(StoreError::InvalidKey("schema is empty").into());
         }
     }
     Ok(())
@@ -1771,6 +1906,124 @@ impl PostgresSnapshotStore {
         PostgresOutboxQueue::new(Arc::clone(&self.client))
     }
 
+    /// Query one byte-budgeted page of recent committed unconditional (`expected_revision IS NULL`)
+    /// `dbproxy_idempotency` rows within `retention`, ordered newest-first for startup Redis
+    /// deduplication backfill across upgrades from v0.7.6.
+    /// Computes each row's 40-char SHA-1 fingerprint immediately while scanning and drops `payload`
+    /// without accumulating snapshot payloads in memory.
+    pub async fn load_recent_queued_idempotency_page(
+        &self,
+        retention: Duration,
+        after: Option<&(SystemTime, String)>,
+        limit: i64,
+    ) -> Result<CommittedIdempotencyPage, StorageError> {
+        self.load_recent_queued_idempotency_page_with_budget(
+            retention,
+            after,
+            limit,
+            IDEMPOTENCY_BACKFILL_PAGE_BYTE_BUDGET,
+        )
+        .await
+    }
+
+    /// Same as [`Self::load_recent_queued_idempotency_page`] with an explicit per-page byte budget.
+    pub async fn load_recent_queued_idempotency_page_with_budget(
+        &self,
+        retention: Duration,
+        after: Option<&(SystemTime, String)>,
+        limit: i64,
+        max_page_bytes: i64,
+    ) -> Result<CommittedIdempotencyPage, StorageError> {
+        if limit <= 0 || retention.is_zero() || max_page_bytes <= 0 {
+            return Ok(CommittedIdempotencyPage::default());
+        }
+        let retention_secs = retention.as_secs_f64();
+        let after_recorded_at = after.map(|(ts, _)| *ts);
+        let after_request_id = after.map(|(_, id)| id.as_str());
+        let mut client = self
+            .read_client(
+                "load_recent_queued_idempotency_page",
+                after_request_id,
+                limit as usize,
+            )
+            .await?;
+        let _postgres_timer = self.metrics.latency.start(Stage::PostgresOperation);
+        let _kind_timer = self.metrics.latency.start(Stage::PostgresReadOperation);
+        client.ensure_connected().await?;
+        let rows = client
+            .query(
+                LOAD_RECENT_QUEUED_IDEMPOTENCY_PAGE_SQL,
+                &[
+                    &retention_secs,
+                    &after_recorded_at,
+                    &after_request_id,
+                    &limit,
+                    &max_page_bytes,
+                ],
+            )
+            .await?;
+        let scanned_rows = rows.len();
+        let candidate_count = rows.first().map(|row| row.get::<_, i64>(9)).unwrap_or(0);
+        let has_more = scanned_rows > 0
+            && ((scanned_rows as i64) < candidate_count || candidate_count >= limit);
+        let mut records = Vec::with_capacity(scanned_rows);
+        let mut next_cursor = None;
+        for row in rows {
+            let request_id: String = row.get(0);
+            let namespace: String = row.get(1);
+            let key: String = row.get(2);
+            let schema: String = row.get(3);
+            let schema_version: i64 = row.get(4);
+            let payload: Vec<u8> = row.get(5);
+            let updated_at_unix_ms: Option<i64> = row.get(6);
+            let recorded_at: SystemTime = row.get(7);
+            let remaining_ttl_ms: i64 = row.get(8);
+            next_cursor = Some((recorded_at, request_id.clone()));
+
+            let Ok(record) = RecordKey::new(namespace, key) else {
+                tracing::warn!(%request_id, "skipping malformed record key during idempotency backfill");
+                continue;
+            };
+            let Ok(schema_version) = u32::try_from(schema_version) else {
+                tracing::warn!(%request_id, schema_version, "skipping out-of-range schema_version during idempotency backfill");
+                continue;
+            };
+            let Ok(updated_at_unix_ms) = u64::try_from(updated_at_unix_ms.unwrap_or(0)) else {
+                tracing::warn!(%request_id, "skipping negative timestamp during idempotency backfill");
+                continue;
+            };
+            let Ok(remaining_ttl_ms) = u64::try_from(remaining_ttl_ms) else {
+                continue;
+            };
+            let request = SnapshotWrite {
+                request_id,
+                record,
+                schema,
+                schema_version,
+                payload,
+                expected_revision: None,
+                updated_at_unix_ms,
+            };
+            if let Err(error) = request.validate_persisted() {
+                tracing::warn!(request_id = %request.request_id, %error, "skipping invalid persisted snapshot receipt during idempotency backfill");
+                continue;
+            }
+            // Compute the 40-char SHA-1 fingerprint immediately and drop `request` (and its payload).
+            match CommittedIdempotencyRecord::from_snapshot_write(&request, remaining_ttl_ms) {
+                Ok(compact) => records.push(compact),
+                Err(error) => {
+                    tracing::warn!(request_id = %request.request_id, %error, "skipping snapshot receipt that failed fingerprinting during idempotency backfill");
+                }
+            }
+        }
+        Ok(CommittedIdempotencyPage {
+            records,
+            next_cursor,
+            scanned_rows,
+            has_more,
+        })
+    }
+
     /// 在一次数据库查询中读取多条快照，并保持调用方的记录顺序与缺失位置。
     /// Load multiple snapshots in one query while preserving input order and missing positions.
     pub async fn load_multi(
@@ -1779,6 +2032,9 @@ impl PostgresSnapshotStore {
     ) -> Result<Vec<Option<SnapshotEnvelope>>, StorageError> {
         if records.is_empty() {
             return Ok(Vec::new());
+        }
+        for record in records {
+            record.validate()?;
         }
         let namespaces = records
             .iter()
@@ -1805,7 +2061,7 @@ impl PostgresSnapshotStore {
         }
         Ok(records
             .iter()
-            .map(|record| snapshots.remove(record))
+            .map(|record| snapshots.get(record).cloned())
             .collect())
     }
 
@@ -1907,34 +2163,87 @@ impl PostgresSnapshotStore {
         let _postgres_timer = self.metrics.latency.start(Stage::PostgresOperation);
         let _kind_timer = self.metrics.latency.start(Stage::PostgresWriteOperation);
         client.ensure_connected().await?;
-        let transaction = client.transaction().await?;
-        if fence_sequences.is_some() {
-            transaction
-                .batch_execute(&format!(
-                    "SET LOCAL statement_timeout = {QUEUED_FLUSH_STATEMENT_TIMEOUT_MS}"
-                ))
-                .await?;
-        }
-        for (index, values) in prepared.into_iter().enumerate() {
-            let Some((schema_version, expected, updated_at, fence)) = values else {
-                continue;
-            };
-            match save_snapshot_in_transaction(
-                &transaction,
-                &requests[index],
-                schema_version,
-                expected,
-                updated_at,
-                fence,
-            )
-            .await
-            {
-                Ok(outcome) => results[index] = Some(Ok(outcome)),
-                Err(error @ StorageError::Core(_)) => results[index] = Some(Err(error)),
-                Err(error) => return Err(error),
+        let mut batch_data_exception = false;
+        {
+            let transaction = client.transaction().await?;
+            if fence_sequences.is_some() {
+                transaction
+                    .batch_execute(&format!(
+                        "SET LOCAL statement_timeout = {QUEUED_FLUSH_STATEMENT_TIMEOUT_MS}"
+                    ))
+                    .await?;
+            }
+            for (index, values) in prepared.iter().enumerate() {
+                let Some((schema_version, expected, updated_at, fence)) = *values else {
+                    continue;
+                };
+                match save_snapshot_in_transaction(
+                    &transaction,
+                    &requests[index],
+                    schema_version,
+                    expected,
+                    updated_at,
+                    fence,
+                )
+                .await
+                {
+                    Ok(outcome) => results[index] = Some(Ok(outcome)),
+                    Err(error @ StorageError::Core(_)) => results[index] = Some(Err(error)),
+                    Err(error) if fence_sequences.is_some() && error.is_data_exception() => {
+                        // Whole-batch SQLSTATE 22xxx only triggers per-item attribution; never mark
+                        // unrelated valid siblings dead-lettered.
+                        batch_data_exception = true;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if !batch_data_exception {
+                transaction.commit().await?;
             }
         }
-        transaction.commit().await?;
+        if batch_data_exception {
+            struct PostgresSingleRunner<'a, 'g> {
+                client: &'a mut postgres_diagnostics::PostgresGuard<'g>,
+                requests: &'a [SnapshotWrite],
+            }
+            impl FencedSingleRunner<(i64, Option<i64>, i64, Option<i64>)> for PostgresSingleRunner<'_, '_> {
+                async fn run_single(
+                    &mut self,
+                    index: usize,
+                    (schema_version, expected, updated_at, fence): (
+                        i64,
+                        Option<i64>,
+                        i64,
+                        Option<i64>,
+                    ),
+                ) -> Result<SnapshotWriteOutcome, StorageError> {
+                    self.client.ensure_connected().await?;
+                    let transaction = self.client.transaction().await?;
+                    transaction
+                        .batch_execute(&format!(
+                            "SET LOCAL statement_timeout = {QUEUED_FLUSH_STATEMENT_TIMEOUT_MS}"
+                        ))
+                        .await?;
+                    let outcome = save_snapshot_in_transaction(
+                        &transaction,
+                        &self.requests[index],
+                        schema_version,
+                        expected,
+                        updated_at,
+                        fence,
+                    )
+                    .await?;
+                    transaction.commit().await?;
+                    Ok(outcome)
+                }
+            }
+            let mut runner = PostgresSingleRunner {
+                client: &mut client,
+                requests,
+            };
+            attribute_fenced_batch_after_data_exception(&prepared, &mut results, &mut runner).await;
+        }
         Ok(results
             .into_iter()
             .map(|result| {
@@ -1950,6 +2259,30 @@ impl PostgresSnapshotStore {
 
 /// 排队写落库语句的超时，远小于默认30秒积压租约。 / Statement timeout for queued flushes, well under the default 30 s lease.
 pub const QUEUED_FLUSH_STATEMENT_TIMEOUT_MS: u64 = 10_000;
+
+trait FencedSingleRunner<T> {
+    async fn run_single(
+        &mut self,
+        index: usize,
+        values: T,
+    ) -> Result<SnapshotWriteOutcome, StorageError>;
+}
+
+async fn attribute_fenced_batch_after_data_exception<T, R>(
+    prepared: &[Option<T>],
+    results: &mut [Option<Result<SnapshotWriteOutcome, StorageError>>],
+    runner: &mut R,
+) where
+    T: Copy,
+    R: FencedSingleRunner<T>,
+{
+    for (index, values) in prepared.iter().copied().enumerate() {
+        let Some(values) = values else {
+            continue;
+        };
+        results[index] = Some(runner.run_single(index, values).await);
+    }
+}
 
 async fn save_snapshot_in_transaction(
     transaction: &Transaction<'_>,
@@ -2193,6 +2526,7 @@ impl AsyncSnapshotStore for PostgresSnapshotStore {
     type Error = StorageError;
 
     async fn load(&self, record: &RecordKey) -> Result<Option<SnapshotEnvelope>, Self::Error> {
+        record.validate()?;
         let mut client = self.read_client(self.read_operation, None, 1).await?;
         let _postgres_timer = self.metrics.latency.start(Stage::PostgresOperation);
         let _kind_timer = self.metrics.latency.start(Stage::PostgresReadOperation);
@@ -2437,9 +2771,11 @@ impl AsyncMultiRecordTransactionStore for PostgresSnapshotStore {
         operation_id: &str,
         records: &[RecordKey],
     ) -> Result<Option<MultiRecordTransactionReceipt>, Self::Error> {
-        if operation_id.trim().is_empty() {
-            return Err(StoreError::EmptyOperationId.into());
-        }
+        tiangz_dbproxy_core::validate_persisted_text(
+            operation_id,
+            StoreError::EmptyOperationId,
+            "operation_id contains NUL",
+        )?;
         if records.is_empty() {
             return Err(StoreError::EmptyTransactionRecords.into());
         }
@@ -2450,22 +2786,59 @@ impl AsyncMultiRecordTransactionStore for PostgresSnapshotStore {
         let _postgres_timer = self.metrics.latency.start(Stage::PostgresOperation);
         let _kind_timer = self.metrics.latency.start(Stage::PostgresReadOperation);
         client.ensure_connected().await?;
-        let header = client
-            .query_opt(
-                "SELECT result, record_count FROM dbproxy_multi_transactions WHERE operation_id = $1",
+        // 单条语句内完成头表、退休标记与明细行读取，保证同一 MVCC 快照，避免退休竞态误报 OperationIdConflict。
+        // Read header, retirement marker, and record rows in one statement/MVCC snapshot so concurrent
+        // retirement never splits the query into a false OperationIdConflict.
+        let rows = client
+            .query(
+                r#"
+WITH header AS (
+    SELECT result, record_count
+    FROM dbproxy_multi_transactions
+    WHERE operation_id = $1
+),
+claim AS (
+    SELECT EXISTS (
+        SELECT 1
+        FROM dbproxy_operation_claims
+        WHERE operation_id = $1
+          AND operation_kind = 'multi'
+          AND retired_at IS NOT NULL
+    ) AS retired
+),
+records AS (
+    SELECT namespace, record_key, new_revision
+    FROM dbproxy_multi_transaction_records
+    WHERE operation_id = $1
+)
+SELECT
+    (SELECT retired FROM claim) AS retired,
+    CASE
+        WHEN ROW_NUMBER() OVER (ORDER BY r.namespace COLLATE "C", r.record_key COLLATE "C") = 1
+        THEN h.result
+        ELSE NULL
+    END AS result,
+    h.record_count,
+    r.namespace,
+    r.record_key,
+    r.new_revision
+FROM (SELECT 1) AS anchor
+LEFT JOIN header h ON TRUE
+LEFT JOIN records r ON h.record_count IS NOT NULL
+ORDER BY r.namespace COLLATE "C", r.record_key COLLATE "C"
+"#,
                 &[&operation_id],
             )
             .await?;
-        let Some(header) = header else {
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let retired: bool = first.get(0);
+        let expected_count: Option<i64> = first.get(2);
+        let Some(expected_count) = expected_count else {
             // A retired receipt is "expired", never "not executed": the caller must not run the
             // operation again because its receipt is gone.
-            let retired = client
-                .query_opt(
-                    "SELECT 1 FROM dbproxy_operation_claims WHERE operation_id = $1 AND operation_kind = 'multi' AND retired_at IS NOT NULL",
-                    &[&operation_id],
-                )
-                .await?;
-            if retired.is_some() {
+            if retired {
                 return Err(StoreError::OperationExpired {
                     operation_id: operation_id.to_string(),
                 }
@@ -2473,30 +2846,30 @@ impl AsyncMultiRecordTransactionStore for PostgresSnapshotStore {
             }
             return Ok(None);
         };
-        // 与 sorted_unique_records 的 Rust 字节序逐位比对，必须按 "C"（字节）排序，不能用库默认排序规则。
-        // Compared by position with the Rust byte order of sorted_unique_records: sort with "C"
-        // (bytes), never the database default collation.
-        let rows = client
-            .query(
-                "SELECT namespace, record_key, new_revision FROM dbproxy_multi_transaction_records WHERE operation_id = $1 ORDER BY namespace COLLATE \"C\", record_key COLLATE \"C\"",
-                &[&operation_id],
-            )
-            .await?;
-        let expected_count: i64 = header.get(1);
+        let result_bytes: Vec<u8> = first.get::<_, Option<Vec<u8>>>(1).unwrap_or_default();
+        let record_rows = rows
+            .iter()
+            .filter_map(|row| {
+                let namespace: Option<String> = row.get(3);
+                let key: Option<String> = row.get(4);
+                let new_revision: Option<i64> = row.get(5);
+                Some((namespace?, key?, new_revision?))
+            })
+            .collect::<Vec<_>>();
         if expected_count < 0
-            || rows.len() != expected_records.len()
-            || rows.len() as i64 != expected_count
+            || record_rows.len() != expected_records.len()
+            || record_rows.len() as i64 != expected_count
         {
             return Err(StoreError::OperationIdConflict {
                 operation_id: operation_id.to_string(),
             }
             .into());
         }
-        let mut receipts = Vec::with_capacity(rows.len());
-        for (row, expected) in rows.iter().zip(expected_records.iter()) {
-            if row.get::<_, String>(0) != expected.namespace
-                || row.get::<_, String>(1) != expected.key
-            {
+        let mut receipts = Vec::with_capacity(record_rows.len());
+        for ((namespace, key, new_revision), expected) in
+            record_rows.into_iter().zip(expected_records.iter())
+        {
+            if namespace != expected.namespace || key != expected.key {
                 return Err(StoreError::OperationIdConflict {
                     operation_id: operation_id.to_string(),
                 }
@@ -2504,13 +2877,13 @@ impl AsyncMultiRecordTransactionStore for PostgresSnapshotStore {
             }
             receipts.push(TransactionRecordReceipt {
                 record: expected.clone(),
-                new_revision: revision_from_i64(expected, row.get(2))?,
+                new_revision: revision_from_i64(expected, new_revision)?,
             });
         }
         Ok(Some(MultiRecordTransactionReceipt {
             operation_id: operation_id.to_string(),
             records: receipts,
-            result: header.get(0),
+            result: result_bytes,
         }))
     }
 
@@ -2531,6 +2904,7 @@ impl PostgresSnapshotStore {
         effects: CommitEffects,
     ) -> Result<MultiRecordTransactionalWriteOutcome, StorageError> {
         let effects = effects.normalize()?;
+        effects.validate_persisted()?;
         validate_multi_transaction_request(&request)?;
         let mut request = request;
         request.writes.sort_by(|left, right| {
@@ -2710,12 +3084,7 @@ fn sorted_unique_records(records: &[RecordKey]) -> Result<Vec<RecordKey>, Storag
             .then_with(|| left.key.cmp(&right.key))
     });
     for record in &sorted {
-        if record.namespace.trim().is_empty() {
-            return Err(StoreError::InvalidKey("namespace is empty").into());
-        }
-        if record.key.trim().is_empty() {
-            return Err(StoreError::InvalidKey("key is empty").into());
-        }
+        record.validate()?;
     }
     for pair in sorted.windows(2) {
         if pair[0] == pair[1] {
@@ -2763,6 +3132,51 @@ enum CacheFallbackCircuitState {
 enum CacheFallbackCircuitPermit {
     Closed { generation: u64 },
     HalfOpen { generation: u64 },
+}
+
+/// RAII 熔断许可守卫：若持许可的 Future 被取消或 panic，Drop 自动按失败结算，防止 HalfOpen 永久锁死。
+/// RAII guard for a circuit-breaker permit: dropping without explicit settlement records failure so a
+/// cancelled or panicked HalfOpen probe never bricks the breaker.
+struct CacheFallbackCircuitGuard {
+    circuit: Arc<CacheFallbackCircuit>,
+    permit: Option<CacheFallbackCircuitPermit>,
+}
+
+impl CacheFallbackCircuitGuard {
+    fn succeeded(mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.circuit.succeeded(permit);
+        }
+    }
+
+    fn failed(mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.circuit.failed(permit);
+        }
+    }
+}
+
+impl Drop for CacheFallbackCircuitGuard {
+    fn drop(&mut self) {
+        if let Some(permit @ CacheFallbackCircuitPermit::HalfOpen { .. }) = self.permit.take() {
+            self.circuit.failed(permit);
+        }
+    }
+}
+
+struct RefreshingGuard {
+    refreshing: Arc<StdMutex<HashSet<RecordKey>>>,
+    record: RecordKey,
+}
+
+impl Drop for RefreshingGuard {
+    fn drop(&mut self) {
+        let mut refreshing = self
+            .refreshing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        refreshing.remove(&self.record);
+    }
 }
 
 /// Small in-process circuit breaker around PostgreSQL cache-fallback reads.
@@ -2910,7 +3324,7 @@ struct CacheReadCoordinator {
     refresh_slots: Arc<Semaphore>,
     fallback_timeout: Duration,
     fallback_timeout_ms: u64,
-    fallback_circuit: CacheFallbackCircuit,
+    fallback_circuit: Arc<CacheFallbackCircuit>,
     fallback_lock: CacheFallbackLockConfig,
 }
 
@@ -2930,7 +3344,7 @@ impl CacheReadCoordinator {
             refresh_slots: Arc::new(Semaphore::new(config.max_concurrent)),
             fallback_timeout: config.timeout,
             fallback_timeout_ms: config.timeout_ms(),
-            fallback_circuit: CacheFallbackCircuit::new(circuit_config)?,
+            fallback_circuit: Arc::new(CacheFallbackCircuit::new(circuit_config)?),
             fallback_lock: lock_config,
         })
     }
@@ -2967,16 +3381,12 @@ impl CacheReadCoordinator {
         }
     }
 
-    fn allow_fallback(&self) -> Result<CacheFallbackCircuitPermit, StorageError> {
-        self.fallback_circuit.allow()
-    }
-
-    fn fallback_succeeded(&self, permit: CacheFallbackCircuitPermit) {
-        self.fallback_circuit.succeeded(permit);
-    }
-
-    fn fallback_failed(&self, permit: CacheFallbackCircuitPermit) {
-        self.fallback_circuit.failed(permit);
+    fn allow_fallback(&self) -> Result<CacheFallbackCircuitGuard, StorageError> {
+        let permit = self.fallback_circuit.allow()?;
+        Ok(CacheFallbackCircuitGuard {
+            circuit: Arc::clone(&self.fallback_circuit),
+            permit: Some(permit),
+        })
     }
 
     fn fallback_lock_config(&self) -> CacheFallbackLockConfig {
@@ -3004,7 +3414,7 @@ impl CacheReadCoordinator {
 /// Redis snapshot cache; it only caches PostgreSQL-committed envelopes.
 #[derive(Clone)]
 pub struct RedisSnapshotCache {
-    connection: Arc<Mutex<ConnectionManager>>,
+    connection: ConnectionManager,
     metrics: Arc<StorageMetrics>,
     policy: SnapshotCacheConfig,
 }
@@ -3052,7 +3462,7 @@ impl RedisSnapshotCache {
         let policy = policy.validate()?;
         let connection = open_redis_connection_manager(url).await?;
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection,
             metrics,
             policy,
         })
@@ -3113,9 +3523,21 @@ impl RedisSnapshotCache {
                 Ok(CacheLookup::Miss)
             };
         };
-        let snapshot = bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-            .map(|(snapshot, _)| snapshot)
-            .map_err(|error| StorageError::Codec(error.to_string()))?;
+        let payload_bytes = if bytes.len() > CACHE_VALUE_REVISION_HEADER_LEN
+            && bytes.starts_with(CACHE_VALUE_REVISION_TAG)
+            && bytes[CACHE_VALUE_REVISION_HEADER_LEN - 1] == b':'
+            && bytes[CACHE_VALUE_REVISION_TAG.len()..CACHE_VALUE_REVISION_HEADER_LEN - 1]
+                .iter()
+                .all(u8::is_ascii_digit)
+        {
+            &bytes[CACHE_VALUE_REVISION_HEADER_LEN..]
+        } else {
+            bytes.as_slice()
+        };
+        let snapshot =
+            bincode::serde::decode_from_slice(payload_bytes, bincode::config::standard())
+                .map(|(snapshot, _)| snapshot)
+                .map_err(|error| StorageError::Codec(error.to_string()))?;
         // Freshness is a short-lived Redis marker rather than an application-clock timestamp.
         // Missing markers include both naturally stale entries and entries from older versions.
         let stale = values[1].is_none();
@@ -3137,7 +3559,7 @@ impl RedisSnapshotCache {
     }
 
     async fn lookup_unobserved(&self, record: &RecordKey) -> Result<CacheLookup, StorageError> {
-        let mut connection = self.connection.lock().await;
+        let mut connection = self.connection.clone();
         let keys = [
             Self::cache_key(record),
             Self::freshness_key(record),
@@ -3145,7 +3567,7 @@ impl RedisSnapshotCache {
         ];
         let values: Vec<Option<Vec<u8>>> = redis::cmd("MGET")
             .arg(&keys)
-            .query_async(&mut *connection)
+            .query_async(&mut connection)
             .await?;
         Self::decode_lookup(&values)
     }
@@ -3173,10 +3595,10 @@ impl RedisSnapshotCache {
                 ]
             })
             .collect::<Vec<_>>();
-        let mut connection = self.connection.lock().await;
+        let mut connection = self.connection.clone();
         let values: Vec<Option<Vec<u8>>> = redis::cmd("MGET")
             .arg(keys)
-            .query_async(&mut *connection)
+            .query_async(&mut connection)
             .await?;
         if values.len() != records.len().saturating_mul(3) {
             return Err(StorageError::CacheProtocol(format!(
@@ -3243,38 +3665,55 @@ impl RedisSnapshotCache {
         token: &str,
         lease_ms: u64,
     ) -> Result<bool, StorageError> {
-        let mut connection = self.connection.lock().await;
+        let mut connection = self.connection.clone();
         let result: Option<String> = redis::cmd("SET")
             .arg(Self::fallback_lock_key(record))
             .arg(token)
             .arg("NX")
             .arg("PX")
             .arg(lease_ms)
-            .query_async(&mut *connection)
+            .query_async(&mut connection)
             .await?;
         Ok(result.is_some())
     }
 
     async fn release_fallback_lock(&self, lock: &CacheFallbackLock) -> Result<(), StorageError> {
-        let mut connection = self.connection.lock().await;
+        let mut connection = self.connection.clone();
         let _: i64 = Script::new(CACHE_FALLBACK_LOCK_RELEASE_SCRIPT)
             .key(&lock.key)
             .arg(&lock.token)
-            .invoke_async(&mut *connection)
+            .invoke_async(&mut connection)
             .await?;
         Ok(())
+    }
+
+    fn encode_cache_value(
+        &self,
+        snapshot: &SnapshotEnvelope,
+        revision: &str,
+    ) -> Result<Vec<u8>, StorageError> {
+        let bytes = bincode::serde::encode_to_vec(snapshot, bincode::config::standard())
+            .map_err(|error| StorageError::Codec(error.to_string()))?;
+        if !self.policy.cache_embedded_revision {
+            return Ok(bytes);
+        }
+        let mut tagged = Vec::with_capacity(CACHE_VALUE_REVISION_HEADER_LEN + bytes.len());
+        tagged.extend_from_slice(CACHE_VALUE_REVISION_TAG);
+        tagged.extend_from_slice(revision.as_bytes());
+        tagged.push(b':');
+        tagged.extend_from_slice(&bytes);
+        Ok(tagged)
     }
 
     /// 写入缓存；调用方必须在权威存储成功后调用。
     /// Write the cache; callers must invoke this only after the authoritative store succeeds.
     pub async fn put(&self, snapshot: &SnapshotEnvelope) -> Result<(), StorageError> {
         let result = async {
-            let bytes = bincode::serde::encode_to_vec(snapshot, bincode::config::standard())
-                .map_err(|error| StorageError::Codec(error.to_string()))?;
             let revision = Self::revision_token(snapshot.revision);
+            let bytes = self.encode_cache_value(snapshot, &revision)?;
             let fresh_ttl = self.policy.fresh_ttl_ms(&snapshot.record);
             let hard_ttl = self.policy.hard_ttl_ms(&snapshot.record);
-            let mut connection = self.connection.lock().await;
+            let mut connection = self.connection.clone();
             let _: i64 = Script::new(REVISION_AWARE_CACHE_PUT_SCRIPT)
                 .key(Self::cache_key(&snapshot.record))
                 .key(Self::revision_key(&snapshot.record))
@@ -3284,7 +3723,7 @@ impl RedisSnapshotCache {
                 .arg(revision)
                 .arg(fresh_ttl)
                 .arg(hard_ttl)
-                .invoke_async(&mut *connection)
+                .invoke_async(&mut connection)
                 .await?;
             Ok(())
         }
@@ -3304,10 +3743,10 @@ impl RedisSnapshotCache {
         }
         let mut prepared = Vec::with_capacity(snapshots.len());
         for snapshot in snapshots {
+            let revision = Self::revision_token(snapshot.revision);
             prepared.push((
-                bincode::serde::encode_to_vec(snapshot, bincode::config::standard())
-                    .map_err(|error| StorageError::Codec(error.to_string()))?,
-                Self::revision_token(snapshot.revision),
+                self.encode_cache_value(snapshot, &revision)?,
+                revision,
                 self.policy.fresh_ttl_ms(&snapshot.record),
                 self.policy.hard_ttl_ms(&snapshot.record),
             ));
@@ -3330,8 +3769,8 @@ impl RedisSnapshotCache {
                     .arg(hard_ttl);
             }
             let _: i64 = {
-                let mut connection = self.connection.lock().await;
-                invocation.invoke_async(&mut *connection).await?
+                let mut connection = self.connection.clone();
+                invocation.invoke_async(&mut connection).await?
             };
             Ok(())
         }
@@ -3357,7 +3796,7 @@ impl RedisSnapshotCache {
             return Ok(());
         }
         let result = async {
-            let mut connection = self.connection.lock().await;
+            let mut connection = self.connection.clone();
             let stored: i64 = Script::new(NEGATIVE_CACHE_PUT_SCRIPT)
                 .key(Self::cache_key(record))
                 .key(Self::revision_key(record))
@@ -3369,7 +3808,7 @@ impl RedisSnapshotCache {
                         .map(Self::revision_token)
                         .unwrap_or_default(),
                 )
-                .invoke_async(&mut *connection)
+                .invoke_async(&mut connection)
                 .await?;
             Ok(stored == 1)
         }
@@ -3386,13 +3825,13 @@ impl RedisSnapshotCache {
     /// Delete one snapshot cache entry; repair uses this when the durable record is absent.
     pub async fn delete(&self, record: &RecordKey) -> Result<(), StorageError> {
         let result = async {
-            let mut connection = self.connection.lock().await;
+            let mut connection = self.connection.clone();
             let _: i64 = Script::new(CACHE_DELETE_SCRIPT)
                 .key(Self::cache_key(record))
                 .key(Self::revision_key(record))
                 .key(Self::freshness_key(record))
                 .key(Self::negative_key(record))
-                .invoke_async(&mut *connection)
+                .invoke_async(&mut connection)
                 .await?;
             Ok(())
         }
@@ -3542,7 +3981,7 @@ impl TieredSnapshotStore {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let mut outcomes = match &fence_sequences {
+        let outcomes = match &fence_sequences {
             Some(sequences) => {
                 self.postgres
                     .save_queued_batch(&requests, sequences)
@@ -3563,26 +4002,30 @@ impl TieredSnapshotStore {
         }
 
         if !duplicate_indexes.is_empty() {
-            // 重复写的事务已提交并释放写连接；这里的回读走读池（或无读池时的分片连接），
-            // 新连接必能看到已提交版本。读池满时该回读会返回连接等待错误，不影响已提交数据。
-            // The duplicate's transaction has committed and released the write connection; this
-            // re-read uses the read pool (or the shard connection without a pool), where the
-            // committed revision is always visible. A saturated pool surfaces a wait error here
-            // without affecting the committed data.
+            // 重复写事务已提交并登记持久缓存修复；回读仅用于加速缓存回写，失败时降级交给修复队列收敛，绝不把已提交结果改写成错误。
+            // The duplicate transaction already committed and registered durable cache repair; readback is
+            // best-effort warmup only and must never turn a committed write into an error.
             let records = duplicate_indexes
                 .iter()
                 .map(|index| requests[*index].record.clone())
                 .collect::<Vec<_>>();
-            let loaded = self.postgres.load_multi(&records).await?;
-            for (index, snapshot) in duplicate_indexes.into_iter().zip(loaded) {
-                match snapshot {
-                    Some(snapshot) => snapshots.push(snapshot),
-                    None => {
-                        outcomes[index] = Err(StorageError::MissingAfterWrite {
-                            record: requests[index].record.clone(),
-                        });
+            match self.postgres.load_multi(&records).await {
+                Ok(loaded) => {
+                    for (index, snapshot) in duplicate_indexes.into_iter().zip(loaded) {
+                        match snapshot {
+                            Some(snapshot) => snapshots.push(snapshot),
+                            None => tracing::warn!(
+                                record = ?requests[index].record,
+                                "post-commit duplicate readback returned no row; deferring to cache repair"
+                            ),
+                        }
                     }
                 }
+                Err(error) => tracing::warn!(
+                    %error,
+                    record_count = records.len(),
+                    "post-commit duplicate readback failed; deferring to cache repair"
+                ),
             }
         }
         self.synchronize_committed_cache_multi(&snapshots).await;
@@ -3929,12 +4372,17 @@ impl TieredSnapshotStore {
         if !should_start {
             return;
         }
+        let refresh_guard = RefreshingGuard {
+            refreshing: Arc::clone(&self.refreshing),
+            record: record.clone(),
+        };
         self.metrics.cache_refresh_started();
         let store = self.clone();
         let record = record.clone();
         tokio::spawn(
             async move {
                 let _refresh_slot = refresh_slot;
+                let _refresh_guard = refresh_guard;
                 match store.refresh_cache(&record).await {
                     Ok(()) => store.metrics.cache_refresh_completed(),
                     Err(error) => {
@@ -3942,11 +4390,6 @@ impl TieredSnapshotStore {
                         tracing::debug!(%error, namespace = %record.namespace, key = %record.key, "stale snapshot refresh failed")
                     }
                 }
-                let mut refreshing = store
-                    .refreshing
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                refreshing.remove(&record);
             }
             .in_current_span(),
         );
@@ -3995,11 +4438,11 @@ impl TieredSnapshotStore {
         let loaded =
             match timeout(self.read_coordinator.timeout(), self.postgres.load(record)).await {
                 Ok(Ok(snapshot)) => {
-                    self.read_coordinator.fallback_succeeded(circuit_permit);
+                    circuit_permit.succeeded();
                     snapshot
                 }
                 Ok(Err(error)) => {
-                    self.read_coordinator.fallback_failed(circuit_permit);
+                    circuit_permit.failed();
                     self.record_fallback_error(&error);
                     if let Some(lock) = distributed_lock.take() {
                         self.release_fallback_lock(lock).await;
@@ -4007,7 +4450,7 @@ impl TieredSnapshotStore {
                     return Err(error);
                 }
                 Err(_) => {
-                    self.read_coordinator.fallback_failed(circuit_permit);
+                    circuit_permit.failed();
                     let error = self.read_coordinator.timeout_error();
                     self.record_fallback_error(&error);
                     if let Some(lock) = distributed_lock.take() {
@@ -4185,16 +4628,16 @@ impl TieredSnapshotStore {
         let fallback_result =
             match timeout(self.read_coordinator.timeout(), self.postgres.load(record)).await {
                 Ok(Ok(snapshot)) => {
-                    self.read_coordinator.fallback_succeeded(circuit_permit);
+                    circuit_permit.succeeded();
                     Ok(snapshot)
                 }
                 Ok(Err(error)) => {
-                    self.read_coordinator.fallback_failed(circuit_permit);
+                    circuit_permit.failed();
                     self.record_fallback_error(&error);
                     Err(error)
                 }
                 Err(_) => {
-                    self.read_coordinator.fallback_failed(circuit_permit);
+                    circuit_permit.failed();
                     let error = self.read_coordinator.timeout_error();
                     self.record_fallback_error(&error);
                     Err(error)
@@ -4446,17 +4889,17 @@ impl TieredSnapshotStore {
         .await
         {
             Ok(Ok(loaded)) => {
-                self.read_coordinator.fallback_succeeded(circuit_permit);
+                circuit_permit.succeeded();
                 loaded
             }
             Ok(Err(error)) => {
-                self.read_coordinator.fallback_failed(circuit_permit);
+                circuit_permit.failed();
                 self.record_fallback_error(&error);
                 self.release_fallback_locks(distributed_locks).await;
                 return Err(error);
             }
             Err(_) => {
-                self.read_coordinator.fallback_failed(circuit_permit);
+                circuit_permit.failed();
                 let error = self.read_coordinator.timeout_error();
                 self.record_fallback_error(&error);
                 self.release_fallback_locks(distributed_locks).await;
@@ -4523,17 +4966,23 @@ impl AsyncTransactionalStore for TieredSnapshotStore {
             TransactionalWriteOutcome::Applied { new_revision, .. } => (*new_revision, false),
             TransactionalWriteOutcome::Duplicate { new_revision, .. } => (*new_revision, true),
         };
-        let snapshot = if duplicate {
-            self.postgres
-                .load(&committed_write.record)
-                .await?
-                .ok_or_else(|| StorageError::MissingAfterWrite {
-                    record: committed_write.record.clone(),
-                })?
+        if duplicate {
+            match self.postgres.load(&committed_write.record).await {
+                Ok(Some(snapshot)) => self.synchronize_committed_cache(&snapshot).await,
+                Ok(None) => tracing::warn!(
+                    record = ?committed_write.record,
+                    "post-commit duplicate transaction readback returned no row; deferring to cache repair"
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    record = ?committed_write.record,
+                    "post-commit duplicate transaction readback failed; deferring to cache repair"
+                ),
+            }
         } else {
-            snapshot_from_single_transactional_write(&committed_write, revision)
-        };
-        self.synchronize_committed_cache(&snapshot).await;
+            let snapshot = snapshot_from_single_transactional_write(&committed_write, revision);
+            self.synchronize_committed_cache(&snapshot).await;
+        }
         Ok(outcome)
     }
 }
@@ -4579,15 +5028,17 @@ impl TieredSnapshotStore {
                 .iter()
                 .map(|write| write.record.clone())
                 .collect::<Vec<_>>();
-            self.postgres
-                .load_multi(&keys)
-                .await?
-                .into_iter()
-                .zip(keys)
-                .map(|(snapshot, record)| {
-                    snapshot.ok_or(StorageError::MissingAfterWrite { record })
-                })
-                .collect::<Result<Vec<_>, _>>()?
+            match self.postgres.load_multi(&keys).await {
+                Ok(loaded) => loaded.into_iter().flatten().collect::<Vec<_>>(),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        record_count = keys.len(),
+                        "post-commit duplicate multi-transaction readback failed; deferring to cache repair"
+                    );
+                    Vec::new()
+                }
+            }
         } else {
             let revisions = records
                 .iter()
@@ -4606,7 +5057,9 @@ impl TieredSnapshotStore {
                 })
                 .collect::<Result<Vec<_>, StorageError>>()?
         };
-        self.synchronize_committed_cache_multi(&snapshots).await;
+        if !snapshots.is_empty() {
+            self.synchronize_committed_cache_multi(&snapshots).await;
+        }
         Ok(outcome)
     }
 }
@@ -4915,7 +5368,9 @@ mod tests {
             ttl_jitter: Duration::from_millis(25),
             negative_ttl: Duration::ZERO,
             stale_while_revalidate: Duration::from_millis(40),
+            ..SnapshotCacheConfig::default()
         };
+        assert!(!policy.cache_embedded_revision);
         let record = RecordKey::new("tests", "jitter").unwrap();
         let fresh = policy.fresh_ttl_ms(&record);
         assert!((100..=125).contains(&fresh));
@@ -4951,5 +5406,598 @@ mod tests {
             RedisSnapshotCache::decode_lookup(&[None, None, None]).unwrap(),
             CacheLookup::Miss
         ));
+
+        let mut tagged = format!("\0R1:{:020}:", snapshot.revision.0).into_bytes();
+        tagged.extend_from_slice(&bytes);
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[Some(tagged), Some(vec![b'1']), None]).unwrap(),
+            CacheLookup::Fresh(value) if value == snapshot
+        ));
+    }
+
+    #[test]
+    fn dropping_closed_guard_does_not_trip_circuit_while_dropping_half_open_reopens() {
+        let coordinator = CacheReadCoordinator::new_with_circuit_and_lock(
+            CacheFallbackConfig::default(),
+            CacheFallbackCircuitConfig {
+                failure_threshold: 1,
+                cooldown: Duration::from_millis(10),
+            },
+            CacheFallbackLockConfig::default(),
+        )
+        .unwrap();
+
+        // Dropping a Closed guard (e.g. cancelled normal read future) must NOT increment failures or open the circuit.
+        let cancelled_closed = coordinator.allow_fallback().unwrap();
+        assert!(matches!(
+            cancelled_closed.permit,
+            Some(CacheFallbackCircuitPermit::Closed { .. })
+        ));
+        drop(cancelled_closed);
+        assert!(
+            coordinator.allow_fallback().is_ok(),
+            "dropping a Closed guard must not trip the circuit breaker"
+        );
+
+        // Explicitly failing a Closed guard DOES open the circuit.
+        let failing_closed = coordinator.allow_fallback().unwrap();
+        failing_closed.failed();
+        assert!(matches!(
+            coordinator.allow_fallback(),
+            Err(StorageError::CacheFallbackCircuitOpen { .. })
+        ));
+
+        // Wait for cooldown -> HalfOpen probe acquired -> dropped without settling -> must re-open, NOT wedge!
+        std::thread::sleep(Duration::from_millis(20));
+        let probe_guard = coordinator.allow_fallback().unwrap();
+        assert!(matches!(
+            probe_guard.permit,
+            Some(CacheFallbackCircuitPermit::HalfOpen { .. })
+        ));
+        drop(probe_guard);
+        assert!(matches!(
+            coordinator.allow_fallback(),
+            Err(StorageError::CacheFallbackCircuitOpen { .. })
+        ));
+
+        // Next cooldown allows a fresh HalfOpen probe that can recover the circuit to Closed.
+        std::thread::sleep(Duration::from_millis(20));
+        let recovery_guard = coordinator.allow_fallback().unwrap();
+        recovery_guard.succeeded();
+        assert!(coordinator.allow_fallback().is_ok());
+    }
+
+    #[test]
+    fn refreshing_guard_removes_record_on_drop_including_unwind() {
+        let set = Arc::new(StdMutex::new(HashSet::new()));
+        let key = RecordKey::new("tests", "swr-guard").unwrap();
+        set.lock().unwrap().insert(key.clone());
+        let guard = RefreshingGuard {
+            refreshing: Arc::clone(&set),
+            record: key.clone(),
+        };
+        assert!(set.lock().unwrap().contains(&key));
+        drop(guard);
+        assert!(!set.lock().unwrap().contains(&key));
+    }
+
+    #[tokio::test]
+    async fn fenced_batch_data_exception_attribution_keeps_committed_siblings_when_later_slot_fails()
+     {
+        struct FakeSingleRunner {
+            seen: Vec<usize>,
+        }
+        impl FencedSingleRunner<u64> for FakeSingleRunner {
+            async fn run_single(
+                &mut self,
+                index: usize,
+                fence: u64,
+            ) -> Result<SnapshotWriteOutcome, StorageError> {
+                self.seen.push(index);
+                match index {
+                    0 => Ok(SnapshotWriteOutcome::Applied {
+                        revision: Revision(fence),
+                    }),
+                    1 => Err(StorageError::PersistenceProtocol(
+                        "22021 invalid byte sequence".to_string(),
+                    )),
+                    2 => Err(StorageError::PostgresConnectTimeout { timeout_ms: 100 }),
+                    _ => unreachable!("unprepared slot must not execute"),
+                }
+            }
+        }
+
+        let prepared = [Some(10_u64), Some(20_u64), Some(30_u64), None];
+        let mut results: Vec<Option<Result<SnapshotWriteOutcome, StorageError>>> = vec![
+            Some(Ok(SnapshotWriteOutcome::Applied {
+                revision: Revision(999),
+            })),
+            None,
+            None,
+            Some(Err(StorageError::Core(StoreError::InvalidField(
+                "schema is empty",
+            )))),
+        ];
+        let mut runner = FakeSingleRunner { seen: Vec::new() };
+        attribute_fenced_batch_after_data_exception(&prepared, &mut results, &mut runner).await;
+
+        assert_eq!(runner.seen, vec![0, 1, 2]);
+        assert!(matches!(
+            results[0],
+            Some(Ok(SnapshotWriteOutcome::Applied {
+                revision: Revision(10)
+            }))
+        ));
+        assert!(matches!(
+            results[1],
+            Some(Err(StorageError::PersistenceProtocol(_)))
+        ));
+        assert!(matches!(
+            results[2],
+            Some(Err(StorageError::PostgresConnectTimeout {
+                timeout_ms: 100
+            }))
+        ));
+        assert!(matches!(
+            results[3],
+            Some(Err(StorageError::Core(StoreError::InvalidField(
+                "schema is empty"
+            ))))
+        ));
+    }
+
+    #[test]
+    fn cache_lua_scripts_use_getrange_exists_and_preserve_revision_key_on_negative_put() {
+        // Item 8: effective_revision must read only the 25-byte prefix via GETRANGE + EXISTS, never full GET.
+        assert!(REVISION_AWARE_CACHE_PUT_SCRIPT.contains("redis.call('EXISTS', val_key) == 1"));
+        assert!(REVISION_AWARE_CACHE_PUT_SCRIPT.contains("redis.call('GETRANGE', val_key, 0, 24)"));
+        assert!(!REVISION_AWARE_CACHE_PUT_SCRIPT.contains("redis.call('GET', val_key)"));
+        assert!(
+            REVISION_AWARE_CACHE_PUT_MULTI_SCRIPT
+                .contains("redis.call('GETRANGE', val_key, 0, 24)")
+        );
+
+        // Item 4: unfenced negative cache put must fence on `has_val or current` and never delete KEYS[2].
+        assert!(NEGATIVE_CACHE_PUT_SCRIPT.contains("if has_val or current then"));
+        assert!(
+            !NEGATIVE_CACHE_PUT_SCRIPT.contains("redis.call('DEL', KEYS[2], KEYS[3])"),
+            "unfenced negative cache put must never delete KEYS[2] (revision_key)"
+        );
+        assert!(NEGATIVE_CACHE_PUT_SCRIPT.contains("redis.call('DEL', KEYS[3])"));
+    }
+
+    #[tokio::test]
+    async fn redis_snapshot_cache_embedded_revision_toggle_and_negative_cache_fence_preserve_rev_key()
+     {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        #[derive(Default)]
+        struct MockCacheRedis {
+            strings: HashMap<String, Vec<u8>>,
+        }
+
+        impl MockCacheRedis {
+            fn effective_revision(&self, val_key: &str, rev_key: &str) -> (Option<String>, bool) {
+                let mut best: Option<String> = None;
+                let has_val = self.strings.contains_key(val_key);
+                if let Some(raw) = self.strings.get(val_key)
+                    && raw.len() >= CACHE_VALUE_REVISION_HEADER_LEN
+                    && &raw[..4] == CACHE_VALUE_REVISION_TAG
+                    && raw[24] == b':'
+                    && raw[4..24].iter().all(u8::is_ascii_digit)
+                {
+                    best = Some(std::str::from_utf8(&raw[4..24]).unwrap().to_string());
+                }
+                if let Some(sep_bytes) = self.strings.get(rev_key)
+                    && let Ok(sep) = std::str::from_utf8(sep_bytes)
+                {
+                    let replace = match &best {
+                        None => true,
+                        Some(b) => {
+                            sep.len() > b.len() || (sep.len() == b.len() && sep > b.as_str())
+                        }
+                    };
+                    if replace {
+                        best = Some(sep.to_string());
+                    }
+                }
+                (best, has_val)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}/", listener.local_addr().unwrap());
+        let state = Arc::new(StdMutex::new(MockCacheRedis::default()));
+        let shared = Arc::clone(&state);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let state = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = socket.into_split();
+                    let mut reader = BufReader::new(reader);
+                    loop {
+                        let mut line = String::new();
+                        if matches!(reader.read_line(&mut line).await, Ok(0) | Err(_)) {
+                            break;
+                        }
+                        let Some(count_str) = line.trim().strip_prefix('*') else {
+                            break;
+                        };
+                        let count: usize = count_str.parse().unwrap();
+                        let mut args = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            line.clear();
+                            reader.read_line(&mut line).await.unwrap();
+                            let size: usize =
+                                line.trim().strip_prefix('$').unwrap().parse().unwrap();
+                            let mut buf = vec![0u8; size + 2];
+                            reader.read_exact(&mut buf).await.unwrap();
+                            buf.truncate(size);
+                            args.push(buf);
+                        }
+                        let cmd = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+                        let reply = {
+                            let mut st = state.lock().unwrap();
+                            match cmd.as_str() {
+                                "EVAL" | "EVALSHA" => {
+                                    let numkeys: usize =
+                                        std::str::from_utf8(&args[2]).unwrap().parse().unwrap();
+                                    let keys: Vec<String> = args[3..3 + numkeys]
+                                        .iter()
+                                        .map(|k| String::from_utf8(k.clone()).unwrap())
+                                        .collect();
+                                    let argv = &args[3 + numkeys..];
+                                    if numkeys == 4 && argv.len() == 2 {
+                                        // NEGATIVE_CACHE_PUT_SCRIPT
+                                        let expected_rev = std::str::from_utf8(&argv[1]).unwrap();
+                                        let (current, has_val) =
+                                            st.effective_revision(&keys[0], &keys[1]);
+                                        let stored = if !expected_rev.is_empty() {
+                                            if current.as_deref() != Some(expected_rev) {
+                                                0
+                                            } else {
+                                                st.strings.remove(&keys[0]);
+                                                st.strings.remove(&keys[1]);
+                                                st.strings.remove(&keys[2]);
+                                                st.strings.insert(keys[3].clone(), b"1".to_vec());
+                                                1
+                                            }
+                                        } else if has_val || current.is_some() {
+                                            st.strings.remove(&keys[3]);
+                                            0
+                                        } else {
+                                            st.strings.remove(&keys[2]);
+                                            st.strings.insert(keys[3].clone(), b"1".to_vec());
+                                            1
+                                        };
+                                        format!(":{stored}\r\n").into_bytes()
+                                    } else if numkeys >= 4 && argv.len() == numkeys {
+                                        // REVISION_AWARE_CACHE_PUT[_MULTI]_SCRIPT
+                                        let mut stored = 0i64;
+                                        for idx in (0..argv.len()).step_by(4) {
+                                            let (current, _) =
+                                                st.effective_revision(&keys[idx], &keys[idx + 1]);
+                                            let incoming =
+                                                std::str::from_utf8(&argv[idx + 1]).unwrap();
+                                            let allow = match &current {
+                                                None => true,
+                                                Some(cur) => {
+                                                    cur.len() < incoming.len()
+                                                        || (cur.len() == incoming.len()
+                                                            && cur.as_str() <= incoming)
+                                                }
+                                            };
+                                            if allow {
+                                                st.strings
+                                                    .insert(keys[idx].clone(), argv[idx].clone());
+                                                st.strings.insert(
+                                                    keys[idx + 1].clone(),
+                                                    argv[idx + 1].clone(),
+                                                );
+                                                st.strings.remove(&keys[idx + 3]);
+                                                st.strings
+                                                    .insert(keys[idx + 2].clone(), b"1".to_vec());
+                                                stored += 1;
+                                            }
+                                        }
+                                        format!(":{stored}\r\n").into_bytes()
+                                    } else {
+                                        b":0\r\n".to_vec()
+                                    }
+                                }
+                                "MGET" => {
+                                    let mut resp = format!("*{}\r\n", args.len() - 1).into_bytes();
+                                    for key in &args[1..] {
+                                        let key = std::str::from_utf8(key).unwrap();
+                                        if let Some(val) = st.strings.get(key) {
+                                            resp.extend_from_slice(
+                                                format!("${}\r\n", val.len()).as_bytes(),
+                                            );
+                                            resp.extend_from_slice(val);
+                                            resp.extend_from_slice(b"\r\n");
+                                        } else {
+                                            resp.extend_from_slice(b"$-1\r\n");
+                                        }
+                                    }
+                                    resp
+                                }
+                                _ => b"+OK\r\n".to_vec(),
+                            }
+                        };
+                        if writer.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let record = RecordKey::new("player", "cache-mode").unwrap();
+        let snap_v1 = SnapshotEnvelope {
+            record: record.clone(),
+            schema: "player.snapshot".to_string(),
+            schema_version: 1,
+            revision: Revision(5),
+            payload: b"v5".to_vec(),
+            updated_at_unix_ms: 50,
+        };
+
+        // 1. Default mode (`cache_embedded_revision == false`) writes raw bincode (v0.7.6 compatible)
+        //    plus sibling revision_key; both default and embedded readers decode it.
+        let legacy_writer = RedisSnapshotCache::connect(&url).await.unwrap();
+        assert!(!legacy_writer.policy.cache_embedded_revision);
+        legacy_writer.put(&snap_v1).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            let raw = &st.strings[&RedisSnapshotCache::cache_key(&record)];
+            assert!(
+                !raw.starts_with(CACHE_VALUE_REVISION_TAG),
+                "default mode must write raw bincode for v0.7.6 rolling-upgrade compatibility"
+            );
+            assert_eq!(
+                st.strings[&RedisSnapshotCache::revision_key(&record)],
+                format!("{:020}", 5).into_bytes()
+            );
+        }
+        assert!(matches!(
+            legacy_writer.lookup(&record).await.unwrap(),
+            CacheLookup::Fresh(v) if v == snap_v1
+        ));
+
+        // 2. Embedded mode (`cache_embedded_revision == true`) writes `\0R1:<rev>:` prefix + sibling revision_key;
+        //    older-mode reader still decodes it cleanly.
+        let embedded_writer = RedisSnapshotCache::connect_with_metrics_and_policy(
+            &url,
+            Arc::new(StorageMetrics::default()),
+            SnapshotCacheConfig {
+                cache_embedded_revision: true,
+                ..SnapshotCacheConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let snap_v2 = SnapshotEnvelope {
+            revision: Revision(6),
+            payload: b"v6".to_vec(),
+            ..snap_v1.clone()
+        };
+        embedded_writer.put(&snap_v2).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            let raw = &st.strings[&RedisSnapshotCache::cache_key(&record)];
+            assert!(
+                raw.starts_with(b"\0R1:00000000000000000006:"),
+                "embedded mode must write \\0R1:<rev>: header"
+            );
+        }
+        assert!(matches!(
+            legacy_writer.lookup(&record).await.unwrap(),
+            CacheLookup::Fresh(v) if v == snap_v2
+        ));
+
+        // 3. Item 4: Simulate LRU eviction of KEYS[1] (value) while KEYS[2] (revision_key) survives.
+        //    Unfenced negative cache put must be REFUSED and KEYS[2] must stay intact!
+        {
+            let mut st = state.lock().unwrap();
+            st.strings.remove(&RedisSnapshotCache::cache_key(&record));
+            st.strings
+                .remove(&RedisSnapshotCache::freshness_key(&record));
+        }
+        legacy_writer.put_negative(&record).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert!(
+                !st.strings
+                    .contains_key(&RedisSnapshotCache::negative_key(&record)),
+                "unfenced negative cache must be refused when KEYS[2] survives LRU eviction of KEYS[1]"
+            );
+            assert_eq!(
+                st.strings.get(&RedisSnapshotCache::revision_key(&record)),
+                Some(&format!("{:020}", 6).into_bytes()),
+                "KEYS[2] (revision_key) must remain intact"
+            );
+        }
+        // A stale rev=5 write must still be fenced out by surviving KEYS[2] = 6!
+        legacy_writer.put(&snap_v1).await.unwrap();
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .strings
+                .contains_key(&RedisSnapshotCache::cache_key(&record)),
+            "surviving KEYS[2] must continue fencing out stale revision writes"
+        );
+    }
+
+    #[test]
+    fn direct_storage_validation_rejects_nul_in_records_and_ids() {
+        let bad_record = RecordKey {
+            namespace: "player\0ns".to_string(),
+            key: "1".to_string(),
+        };
+        assert!(matches!(
+            sorted_unique_records(std::slice::from_ref(&bad_record)),
+            Err(StorageError::Core(StoreError::InvalidKey(
+                "namespace contains NUL"
+            )))
+        ));
+        let bad_key = RecordKey {
+            namespace: "player".to_string(),
+            key: "k\0bad".to_string(),
+        };
+        assert!(matches!(
+            sorted_unique_records(&[bad_key]),
+            Err(StorageError::Core(StoreError::InvalidKey(
+                "key contains NUL"
+            )))
+        ));
+        assert!(matches!(
+            tiangz_dbproxy_core::validate_persisted_text(
+                "op\0bad",
+                StoreError::EmptyOperationId,
+                "operation_id contains NUL",
+            ),
+            Err(StoreError::InvalidField("operation_id contains NUL"))
+        ));
+        assert!(matches!(
+            tiangz_dbproxy_core::validate_persisted_text(
+                "trade\0bad",
+                StoreError::EmptyTradeId,
+                "trade_id contains NUL",
+            ),
+            Err(StoreError::InvalidField("trade_id contains NUL"))
+        ));
+    }
+
+    #[test]
+    fn load_recent_queued_idempotency_page_sql_explicitly_casts_every_parameter() {
+        let sql = LOAD_RECENT_QUEUED_IDEMPOTENCY_PAGE_SQL;
+        for required in [
+            "$1::double precision",
+            "$2::TIMESTAMPTZ IS NULL",
+            "($2::TIMESTAMPTZ, $3::TEXT)",
+            "$3::TEXT",
+            "LIMIT $4::BIGINT",
+            "$4::BIGINT",
+            "cumulative_bytes <= $5::BIGINT",
+            "$5::BIGINT",
+        ] {
+            assert!(
+                sql.contains(required),
+                "idempotency backfill SQL must contain explicit cast `{required}`"
+            );
+        }
+
+        let bytes = sql.as_bytes();
+        let mut idx = 0;
+        let mut param_count = 0;
+        while idx < bytes.len() {
+            if bytes[idx] == b'$' {
+                idx += 1;
+                let digit_start = idx;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+                assert!(
+                    idx > digit_start && sql[idx..].starts_with("::"),
+                    "every positional parameter in LOAD_RECENT_QUEUED_IDEMPOTENCY_PAGE_SQL must carry an explicit `::TYPE` cast, failed near `{}`",
+                    &sql[digit_start.saturating_sub(1)..(idx + 16).min(sql.len())]
+                );
+                param_count += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        assert_eq!(param_count, 7);
+    }
+
+    #[test]
+    fn storage_error_permanent_and_data_exception_classification() {
+        let rec = RecordKey::new("player", "1").unwrap();
+        assert!(!StorageError::InvalidBacklogLease.is_data_exception());
+        for err in [
+            StorageError::Core(StoreError::InvalidKey("k")),
+            StorageError::Core(StoreError::InvalidField("f")),
+            StorageError::Core(StoreError::EmptyRequestId),
+            StorageError::Core(StoreError::QueuedSnapshotRequiresUnconditionalWrite {
+                record: rec.clone(),
+            }),
+            StorageError::Core(StoreError::IdempotencyConflict {
+                request_id: "r".into(),
+            }),
+            StorageError::Core(StoreError::RevisionExhausted {
+                record: rec.clone(),
+            }),
+            StorageError::TimestampTooLarge {
+                record: rec.clone(),
+            },
+            StorageError::RevisionTooLarge {
+                record: rec.clone(),
+            },
+            StorageError::SchemaVersionTooLarge { record: rec },
+        ] {
+            assert!(err.is_permanent_backlog_item_error());
+        }
+        assert!(!StorageError::InvalidBacklogLease.is_permanent_backlog_item_error());
+    }
+
+    #[test]
+    fn cache_decode_lookup_handles_malformed_embedded_headers_and_lookup_shapes() {
+        // Wrong MGET length
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[None, None]),
+            Err(StorageError::CacheProtocol(_))
+        ));
+        // Missing value + negative marker vs total miss
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[None, None, Some(b"1".to_vec())]).unwrap(),
+            CacheLookup::Negative
+        ));
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[None, None, None]).unwrap(),
+            CacheLookup::Miss
+        ));
+
+        let snap = SnapshotEnvelope {
+            record: RecordKey::new("player", "cache-edge").unwrap(),
+            schema: "s".into(),
+            schema_version: 1,
+            revision: Revision(7),
+            payload: vec![1, 2, 3],
+            updated_at_unix_ms: 42,
+        };
+        let bincode = bincode::serde::encode_to_vec(&snap, bincode::config::standard()).unwrap();
+
+        // Embedded \0R1: header (fresh vs stale)
+        let mut embedded = Vec::from(*b"\0R1:00000000000000000007:");
+        embedded.extend_from_slice(&bincode);
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[Some(embedded.clone()), Some(b"1".to_vec()), None]).unwrap(),
+            CacheLookup::Fresh(ref decoded) if decoded == &snap
+        ));
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[Some(embedded), None, None]).unwrap(),
+            CacheLookup::Stale(ref decoded) if decoded == &snap
+        ));
+
+        // Legacy raw bincode
+        assert!(matches!(
+            RedisSnapshotCache::decode_lookup(&[Some(bincode.clone()), Some(b"1".to_vec()), None]).unwrap(),
+            CacheLookup::Fresh(ref decoded) if decoded == &snap
+        ));
+
+        // Malformed headers fall through to bincode decode -> StorageError::Codec
+        for bad in [
+            b"\0R1:short".to_vec(),
+            [b"\0R1:00000000000000000007;".as_slice(), bincode.as_slice()].concat(),
+            [b"\0R1:0000000000000000000x:".as_slice(), bincode.as_slice()].concat(),
+            b"\0R1:00000000000000000007:not-bincode".to_vec(),
+        ] {
+            assert!(matches!(
+                RedisSnapshotCache::decode_lookup(&[Some(bad), Some(b"1".to_vec()), None]),
+                Err(StorageError::Codec(_))
+            ));
+        }
     }
 }

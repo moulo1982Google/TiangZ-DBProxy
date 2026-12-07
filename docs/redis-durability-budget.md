@@ -95,3 +95,24 @@ Windows 候选 `0.7.0-rc.2`：工作区全部 target 测试 222 通过、49 项�
 这不是 AOF 单独阶段 p95，也不是无其他负载干扰的吞吐比较；同机当时仍运行旧版本联合基线。有限样本未复现旧 HDD 路径尾延迟，不足以选择统一新默认值，暂保留两秒。
 
 测试中新增的 RESP 替身曾在主动丢弃超时连接后把 Windows `ConnectionAborted` 当作意外 panic；实际写入超时分类及重连断言已通过。替身现在仅将 TCP reset/aborted 视为预期关闭，其他读取错误仍失败。原失败日志保留；修正后的完整工作区重新通过，不归类为服务端数据故障。
+
+## v0.7.6 -> v0.7.7 升级与回滚步骤
+
+### 1. Backlog 幂等去重升级流程（禁止混版本并发写入）
+
+v0.7.7 在 Redis backlog 引入按 `request_id` 维护的去重标记（`dbproxy:snapshot-backlog:request:<len>:<id>`）与启动时 PostgreSQL 幂等回填：启动时按 `(recorded_at, request_id)` 游标以每页 4 MiB 字节预算完整扫描整个 `request_retention` 窗口（无静默条数截断），仅计算并向 Redis 写入 40 字符 SHA-1 指纹（`C:<fp>:0`），不向 Redis 传输快照载荷。
+
+升级必须遵循受控切换，**禁止 v0.7.6 与 v0.7.7 写入节点针对同一 backlog 队列混跑**：
+
+1. 先停止所有 v0.7.6 入口流量，并等待 v0.7.6 backlog worker 排空（或停止 v0.7.6 worker），确保 v0.7.7 启动执行 PostgreSQL 幂等回填扫描后，不再有旧版节点继续 ACK backlog 条目。
+2. **仅排空服务端 backlog 不足以消除合并旧请求的重放风险**：若 v0.7.6 在请求 `A` 刷入 PostgreSQL 之前已将其合并覆盖在同一 `RecordKey` 的更新请求 `B` 之下（最终仅 `B` 落库并生成回执），则 Redis 与 PostgreSQL `dbproxy_idempotency` 中均无 `A` 的记录，启动回填也无法重建 `A` 的去重标记。排空服务端 backlog 只能清空服务端已入队条目，不能阻止客户端/调用方在 v0.7.7 开放入口后再次重放 `A`；一旦调用方重放 `A`，v0.7.7 会将 `A` 当作全新的无条件写入处理并覆盖 `B`。
+3. **开放 v0.7.7 入口流量前，必须按调用方重试语义完成两类切流隔离要求**：
+   - **有界重试调用方**（如 `DbProxyClient` 在单次 `request_timeout` 内最多重连/重试一次，默认 5 秒；或带有限截止时间的 `WithRequestBudget` 调用方）：停止 v0.7.6 入口并排空服务端 backlog 后，在开放 v0.7.7 入口前必须保持严格大于全部调用方最大 `request_timeout` / 重试截止时间的静默等待窗口（并留出时钟与网络余量，例如最大 `request_timeout` 为 5 秒时静默等待 `>= 30s`），确保所有切流前在途的 `A` 尝试均已失败并彻底终止。
+   - **无界或持久化调用方重试队列**（如无限期重试失败刷盘的 `SnapshotFlushQueue`，或自定义 TS SDK 持久/无限重试循环）：仅靠时间静默等待**不会**使待重试的 `A` 过期；运维必须在切流前排空或停止调用方侧 flush/重试队列，或跨切流隔离旧会话（例如轮换 `server.authTokenEnv` 对应的认证令牌，并从权威状态重启/重新加载调用方），确保切流前无回执的 `A` 写入无法被重放进 v0.7.7。
+4. 确认无旧版写入端、无旧版 worker 存活且上述调用方重试隔离已完成，再启动 v0.7.7 节点完成启动幂等回填并开放入口流量。
+
+### 2. `storage.cacheEmbeddedRevision` 配置切换与回滚要求
+
+- **过渡版本默认值**：v0.7.7 中 `storage.cacheEmbeddedRevision` 默认为 `false`，以保持缓存值编码与 v0.7.6 读取端兼容。
+- **启用方式**：待所有 DBProxy 节点全部升级至 v0.7.7+ 后，再将 `storage.cacheEmbeddedRevision` 设为 `true` 并滚动生效；启用后快照缓存值内嵌 revision 前缀，即使 Redis 独立淘汰了旁路 `:revision` 键，仍可保留版本防护。
+- **回滚要求**：若需要把任意节点降级回 v0.7.6，必须先在所有 v0.7.7 节点将 `storage.cacheEmbeddedRevision` 改回 `false`，并等待缓存 TTL 自然过期或主动清理 `dbproxy:snapshot-cache:*` 后，再启动 v0.7.6 节点（否则 v0.7.6 节点无法解析带内嵌 revision 前缀的缓存值）。

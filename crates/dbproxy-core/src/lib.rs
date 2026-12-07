@@ -17,7 +17,9 @@ mod trade;
 mod transaction;
 
 pub use commit::{AppendRecord, CommitEffects, OutboxEvent};
-pub use flush::{SnapshotFlushError, SnapshotFlushQueue, SnapshotFlushReport};
+pub use flush::{
+    DEFAULT_MAX_QUEUED_SNAPSHOTS, SnapshotFlushError, SnapshotFlushQueue, SnapshotFlushReport,
+};
 pub use multi_transaction::{
     AsyncMultiRecordTransactionStore, InMemoryMultiRecordTransactionStore,
     MultiRecordTransactionReceipt, MultiRecordTransactionalWrite,
@@ -49,14 +51,49 @@ impl RecordKey {
             namespace: namespace.into(),
             key: key.into(),
         };
-        if address.namespace.trim().is_empty() {
-            return Err(StoreError::InvalidKey("namespace is empty"));
-        }
-        if address.key.trim().is_empty() {
-            return Err(StoreError::InvalidKey("key is empty"));
-        }
+        address.validate()?;
         Ok(address)
     }
+
+    /// 校验已构造的记录地址满足持久化文本约束（非空且不含 NUL）。
+    /// Validates that a record address is non-empty and free of NUL bytes.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.namespace.trim().is_empty() {
+            return Err(StoreError::InvalidKey("namespace is empty"));
+        }
+        if self.namespace.contains('\0') {
+            return Err(StoreError::InvalidKey("namespace contains NUL"));
+        }
+        if self.key.trim().is_empty() {
+            return Err(StoreError::InvalidKey("key is empty"));
+        }
+        if self.key.contains('\0') {
+            return Err(StoreError::InvalidKey("key contains NUL"));
+        }
+        Ok(())
+    }
+}
+
+/// 校验写入 PostgreSQL `TEXT` 的字符串字段：非空且不含 NUL。
+/// Validates a string persisted into PostgreSQL `TEXT`: non-empty and free of NUL.
+pub fn validate_persisted_text(
+    value: &str,
+    empty_error: StoreError,
+    nul_field: &'static str,
+) -> Result<(), StoreError> {
+    if value.trim().is_empty() {
+        return Err(empty_error);
+    }
+    if value.contains('\0') {
+        return Err(StoreError::InvalidField(nul_field));
+    }
+    Ok(())
+}
+
+/// 校验映射到 PostgreSQL `BIGINT` 的 `u64` 字段不超过 `i64::MAX`。
+/// Validates that a `u64` persisted into PostgreSQL `BIGINT` fits within `0..=i64::MAX`.
+pub fn validate_persisted_i64(value: u64, field: &'static str) -> Result<i64, StoreError> {
+    i64::try_from(value).map_err(|_| StoreError::InvalidField(field))
 }
 
 /// 单调递增的持久化版本号；Revision 只由 DBProxy 生成。
@@ -97,6 +134,32 @@ pub struct SnapshotWrite {
     pub updated_at_unix_ms: u64,
 }
 
+impl SnapshotWrite {
+    /// 校验普通快照写入满足 PostgreSQL 持久化文本与数值上界约束；二进制 `payload` 允许零字节。
+    /// Validates persisted text and `BIGINT` bounds for a snapshot write; binary `payload` may contain zero bytes.
+    pub fn validate_persisted(&self) -> Result<(), StoreError> {
+        validate_persisted_text(
+            &self.request_id,
+            StoreError::EmptyRequestId,
+            "request_id contains NUL",
+        )?;
+        self.record.validate()?;
+        validate_persisted_text(
+            &self.schema,
+            StoreError::InvalidField("schema is empty"),
+            "schema contains NUL",
+        )?;
+        if let Some(expected) = self.expected_revision {
+            validate_persisted_i64(expected.0, "expected_revision exceeds i64::MAX")?;
+        }
+        validate_persisted_i64(
+            self.updated_at_unix_ms,
+            "updated_at_unix_ms exceeds i64::MAX",
+        )?;
+        Ok(())
+    }
+}
+
 /// 写入结果；Duplicate 不会再次修改记录版本。
 /// Write result; Duplicate never applies the record a second time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,6 +174,8 @@ pub enum StoreError {
     AppendRecordConflict { record: RecordKey },
     #[error("invalid record key: {0}")]
     InvalidKey(&'static str),
+    #[error("invalid persisted field: {0}")]
+    InvalidField(&'static str),
     #[error("idempotency request is empty")]
     EmptyRequestId,
     #[error("transaction operation id is empty")]
@@ -127,6 +192,8 @@ pub enum StoreError {
     OperationExpired { operation_id: String },
     #[error("queued snapshot {record:?} must not carry an expected revision")]
     QueuedSnapshotRequiresUnconditionalWrite { record: RecordKey },
+    #[error("snapshot flush queue is full (capacity {capacity})")]
+    FlushQueueFull { capacity: usize },
     #[error("revision conflict for {record:?}: expected {expected:?}, actual {actual:?}")]
     RevisionConflict {
         record: RecordKey,
@@ -248,9 +315,7 @@ impl SnapshotStore for InMemorySnapshotStore {
     }
 
     fn save(&mut self, request: SnapshotWrite) -> Result<SnapshotWriteOutcome, StoreError> {
-        if request.request_id.trim().is_empty() {
-            return Err(StoreError::EmptyRequestId);
-        }
+        request.validate_persisted()?;
 
         if let Some(receipt) = self.receipts.get(&request.request_id) {
             if receipt.record != request.record
@@ -410,5 +475,45 @@ mod tests {
             Err(StoreError::IdempotencyConflict { .. })
         ));
         assert_eq!(store.load(&key()).unwrap().unwrap().payload, b"v1");
+    }
+
+    #[test]
+    fn persisted_validation_rejects_nul_text_and_overflow_timestamps_while_allowing_binary_zeroes()
+    {
+        assert!(RecordKey::new("player\0bad", "1001").is_err());
+        assert!(RecordKey::new("player", "1001\0bad").is_err());
+
+        let mut store = InMemorySnapshotStore::new();
+        let mut with_zero_payload = write("req-bin-0", Some(Revision::ZERO), &[0, 1, 0, 255]);
+        assert!(store.save(with_zero_payload.clone()).is_ok());
+
+        with_zero_payload.request_id = "req\0nul".to_string();
+        assert!(matches!(
+            store.save(with_zero_payload),
+            Err(StoreError::InvalidField("request_id contains NUL"))
+        ));
+
+        let mut empty_schema = write("req-empty-schema", None, b"v");
+        empty_schema.schema = "   ".to_string();
+        assert!(matches!(
+            store.save(empty_schema),
+            Err(StoreError::InvalidField("schema is empty"))
+        ));
+
+        let mut nul_schema = write("req-nul-schema", None, b"v");
+        nul_schema.schema = "player\0snapshot".to_string();
+        assert!(matches!(
+            store.save(nul_schema),
+            Err(StoreError::InvalidField("schema contains NUL"))
+        ));
+
+        let mut overflow_ts = write("req-overflow-ts", None, b"v");
+        overflow_ts.updated_at_unix_ms = (i64::MAX as u64) + 1;
+        assert!(matches!(
+            store.save(overflow_ts),
+            Err(StoreError::InvalidField(
+                "updated_at_unix_ms exceeds i64::MAX"
+            ))
+        ));
     }
 }

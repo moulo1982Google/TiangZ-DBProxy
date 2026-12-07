@@ -45,17 +45,50 @@ impl<E: Display> Display for SnapshotFlushError<E> {
 
 impl<E: Error + 'static> Error for SnapshotFlushError<E> {}
 
+/// 普通快照合并队列的默认最大待刷记录数。
+/// Default maximum number of distinct pending records in `SnapshotFlushQueue`.
+pub const DEFAULT_MAX_QUEUED_SNAPSHOTS: usize = 65_536;
+
 /// 普通快照的有界合并队列。
 /// Bounded coalescing queue for ordinary snapshots.
-#[derive(Default)]
 pub struct SnapshotFlushQueue {
     order: VecDeque<RecordKey>,
     pending: HashMap<RecordKey, SnapshotWrite>,
+    max_entries: usize,
+}
+
+impl Default for SnapshotFlushQueue {
+    fn default() -> Self {
+        Self {
+            order: VecDeque::new(),
+            pending: HashMap::new(),
+            max_entries: DEFAULT_MAX_QUEUED_SNAPSHOTS,
+        }
+    }
 }
 
 impl SnapshotFlushQueue {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 创建指定容量的有界合并队列；`max_entries` 为零时返回错误。
+    /// Creates a bounded coalescing queue with `max_entries` distinct record slots; zero is rejected.
+    pub fn with_capacity(max_entries: usize) -> Result<Self, StoreError> {
+        if max_entries == 0 {
+            return Err(StoreError::InvalidField(
+                "flush queue capacity must be greater than zero",
+            ));
+        }
+        Ok(Self {
+            order: VecDeque::new(),
+            pending: HashMap::new(),
+            max_entries,
+        })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.max_entries
     }
 
     /// 加入一条允许无条件覆盖的最新快照；同一记录只保留最后一条。
@@ -64,27 +97,26 @@ impl SnapshotFlushQueue {
     /// 事务或带CAS版本的请求必须走`AsyncTransactionalStore`，不能放入这个队列。
     /// Transactional or CAS-bound requests must use `AsyncTransactionalStore` instead.
     pub fn enqueue(&mut self, request: SnapshotWrite) -> Result<bool, StoreError> {
-        if request.request_id.trim().is_empty() {
-            return Err(StoreError::EmptyRequestId);
-        }
-        if request.record.namespace.trim().is_empty() {
-            return Err(StoreError::InvalidKey("namespace is empty"));
-        }
-        if request.record.key.trim().is_empty() {
-            return Err(StoreError::InvalidKey("key is empty"));
-        }
         if request.expected_revision.is_some() {
             return Err(StoreError::QueuedSnapshotRequiresUnconditionalWrite {
                 record: request.record,
             });
         }
+        request.validate_persisted()?;
 
         let record = request.record.clone();
-        let replaced = self.pending.insert(record.clone(), request).is_some();
-        if !replaced {
-            self.order.push_back(record);
+        if let Some(existing) = self.pending.get_mut(&record) {
+            *existing = request;
+            return Ok(true);
         }
-        Ok(replaced)
+        if self.pending.len() >= self.max_entries {
+            return Err(StoreError::FlushQueueFull {
+                capacity: self.max_entries,
+            });
+        }
+        self.pending.insert(record.clone(), request);
+        self.order.push_back(record);
+        Ok(false)
     }
 
     pub fn len(&self) -> usize {
@@ -95,8 +127,8 @@ impl SnapshotFlushQueue {
         self.pending.is_empty()
     }
 
-    /// 最多排空`max_items`条；失败请求会放回队首，等待下一轮重试。
-    /// Flush at most `max_items`; a failed request returns to the front for retry.
+    /// 最多排空`max_items`条；取消安全：仅在`store.save`确认成功后才移出队列，失败或取消时请求仍留在队首。
+    /// Flush at most `max_items`; cancel-safe because entries stay at the front until `store.save` succeeds.
     pub async fn flush<S>(
         &mut self,
         store: &mut S,
@@ -107,20 +139,27 @@ impl SnapshotFlushQueue {
     {
         let mut report = SnapshotFlushReport::default();
         while report.attempted < max_items {
-            let Some(record) = self.order.pop_front() else {
+            let Some(record) = self.order.front().cloned() else {
                 break;
             };
             let request = self
                 .pending
-                .remove(&record)
-                .expect("flush order and pending map must stay in sync");
+                .get(&record)
+                .expect("flush order and pending map must stay in sync")
+                .clone();
             report.attempted += 1;
-            match store.save(request.clone()).await {
-                Ok(SnapshotWriteOutcome::Applied { .. }) => report.applied += 1,
-                Ok(SnapshotWriteOutcome::Duplicate { .. }) => report.duplicate += 1,
+            match store.save(request).await {
+                Ok(SnapshotWriteOutcome::Applied { .. }) => {
+                    self.order.pop_front();
+                    self.pending.remove(&record);
+                    report.applied += 1;
+                }
+                Ok(SnapshotWriteOutcome::Duplicate { .. }) => {
+                    self.order.pop_front();
+                    self.pending.remove(&record);
+                    report.duplicate += 1;
+                }
                 Err(error) => {
-                    self.pending.insert(record.clone(), request);
-                    self.order.push_front(record);
                     report.remaining = self.len();
                     return Err(SnapshotFlushError { error, report });
                 }
@@ -298,5 +337,86 @@ mod tests {
             queue.enqueue(request),
             Err(StoreError::QueuedSnapshotRequiresUnconditionalWrite { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn flush_is_cancel_safe_when_dropped_during_save() {
+        struct PendingStore {
+            entered: std::sync::Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncSnapshotStore for PendingStore {
+            type Error = StoreError;
+
+            async fn load(
+                &self,
+                _record: &RecordKey,
+            ) -> Result<Option<SnapshotEnvelope>, Self::Error> {
+                Ok(None)
+            }
+
+            async fn save(
+                &mut self,
+                _request: SnapshotWrite,
+            ) -> Result<SnapshotWriteOutcome, Self::Error> {
+                self.entered.notify_one();
+                std::future::pending::<Result<SnapshotWriteOutcome, Self::Error>>().await
+            }
+        }
+
+        let mut queue = SnapshotFlushQueue::new();
+        queue
+            .enqueue(request(key("1001"), "req-cancel", b"v-cancel"))
+            .unwrap();
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut pending = PendingStore {
+            entered: entered.clone(),
+        };
+        tokio::select! {
+            _ = queue.flush(&mut pending, 1) => panic!("pending store must never complete"),
+            _ = entered.notified() => {}
+        }
+        // Dropping the in-flight flush future must keep the record queued at the front.
+        assert_eq!(queue.len(), 1);
+        let mut store = AsyncInMemoryStore::default();
+        let report = queue.flush(&mut store, 1).await.unwrap();
+        assert_eq!(report.applied, 1);
+        assert!(queue.is_empty());
+        assert_eq!(
+            SnapshotStore::load(&store.0, &key("1001"))
+                .unwrap()
+                .unwrap()
+                .payload,
+            b"v-cancel"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_enforces_capacity_bound_while_allowing_coalescing_existing_keys() {
+        assert!(matches!(
+            SnapshotFlushQueue::with_capacity(0),
+            Err(StoreError::InvalidField(_))
+        ));
+        let mut queue = SnapshotFlushQueue::with_capacity(2).unwrap();
+        assert_eq!(queue.capacity(), 2);
+        assert!(!queue.enqueue(request(key("1001"), "req-1", b"a")).unwrap());
+        assert!(!queue.enqueue(request(key("1002"), "req-2", b"b")).unwrap());
+        // Updating an already-queued record succeeds even at capacity.
+        assert!(
+            queue
+                .enqueue(request(key("1001"), "req-1b", b"a2"))
+                .unwrap()
+        );
+        // A new distinct record beyond capacity is rejected.
+        assert!(matches!(
+            queue.enqueue(request(key("1003"), "req-3", b"c")),
+            Err(StoreError::FlushQueueFull { capacity: 2 })
+        ));
+        let mut store = AsyncInMemoryStore::default();
+        let report = queue.flush(&mut store, 1).await.unwrap();
+        assert_eq!(report.applied, 1);
+        assert_eq!(queue.len(), 1);
+        assert!(!queue.enqueue(request(key("1003"), "req-3", b"c")).unwrap());
     }
 }
