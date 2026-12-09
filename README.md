@@ -1,4 +1,4 @@
-> 本轮发布：`v0.7.7`（DBProxy 单独发布，2026-12-06）。收口 v0.7.6 全仓审计 P0/P1/P2 修复与多轮复审改动，覆盖服务端、存储、Rust 客户端与 TypeScript SDK；wire 协议格式、协议指纹与数据库迁移均不变。见 [RELEASE-v0.7.7.md](RELEASE-v0.7.7.md)。
+> 本轮发布：`v0.7.8`（DBProxy 单独发布，2026-12-08）。将 `Cargo.lock` 中的 `serde_json` 从 `1.0.151` 升级至 `1.0.157`，修复 `RUSTSEC-2026-0649` 与 `RUSTSEC-2026-0650` 安全公告；服务端、存储、Rust 客户端、TypeScript SDK、wire 协议格式、协议指纹与数据库迁移均无代码改动。见 [RELEASE-v0.7.8.md](RELEASE-v0.7.8.md)。
 
 # TiangZ DBProxy
 
@@ -9,7 +9,7 @@
 [![tag](https://img.shields.io/github/v/tag/moulo1982Google/TiangZ-DBProxy?label=tag&sort=semver)](https://github.com/moulo1982Google/TiangZ-DBProxy/tags)
 [![license](https://img.shields.io/github/license/moulo1982Google/TiangZ-DBProxy?label=license)](LICENSE)
 
-当前版本为 `0.7.7`（正式版），服务与 Rust/TypeScript SDK 使用相同版本；相对 0.7.6 收口全仓审计 P0/P1/P2 修复与多轮复审改动（见 [RELEASE-v0.7.7.md](RELEASE-v0.7.7.md)），协议与迁移不变；0.7.6 相对 0.7.5 新增退休标记的第二级保留期与迁移 017（见 [RELEASE-v0.7.6.md](RELEASE-v0.7.6.md)），协议与 SDK 不变；0.7.5 相对 0.7.4 修复缓存修复队列死锁与重复请求比对的排序规则（见 [RELEASE-v0.7.5.md](RELEASE-v0.7.5.md)），协议、SDK 与迁移不变；0.7.4 相对 0.7.3 新增崩溃诊断（默认关闭，见 [崩溃诊断](docs/crash-diagnostics.md)），协议、SDK 与迁移不变；0.7.3 相对 0.7.2 新增多记录事务回执退休、迁移 016 与错误码 `OPERATION_EXPIRED`（协议指纹改变，服务端仍接受 0.7.0–0.7.2 客户端）；0.7.1 引入迁移 013–015。此前候选（0.7.0-rc.2、v0.7.0-rc1、v0.7.0-rc2）的标签与验收历史保留在下文。0.7 的预算、租户与容量/恢复改进见现有专题。
+当前版本为 `0.7.8`（正式版），服务与 Rust/TypeScript SDK 使用相同版本；相对 0.7.7 仅更新 `Cargo.lock` 中的 `serde_json` 至 `1.0.157` 以修复安全公告（见 [RELEASE-v0.7.8.md](RELEASE-v0.7.8.md)），代码、协议与迁移不变；0.7.7 相对 0.7.6 收口全仓审计 P0/P1/P2 修复与多轮复审改动（见 [RELEASE-v0.7.7.md](RELEASE-v0.7.7.md)），协议与迁移不变；0.7.6 相对 0.7.5 新增退休标记的第二级保留期与迁移 017（见 [RELEASE-v0.7.6.md](RELEASE-v0.7.6.md)），协议与 SDK 不变；0.7.5 相对 0.7.4 修复缓存修复队列死锁与重复请求比对的排序规则（见 [RELEASE-v0.7.5.md](RELEASE-v0.7.5.md)），协议、SDK 与迁移不变；0.7.4 相对 0.7.3 新增崩溃诊断（默认关闭，见 [崩溃诊断](docs/crash-diagnostics.md)），协议、SDK 与迁移不变；0.7.3 相对 0.7.2 新增多记录事务回执退休、迁移 016 与错误码 `OPERATION_EXPIRED`（协议指纹改变，服务端仍接受 0.7.0–0.7.2 客户端）；0.7.1 引入迁移 013–015。此前候选（0.7.0-rc.2、v0.7.0-rc1、v0.7.0-rc2）的标签与验收历史保留在下文。0.7 的预算、租户与容量/恢复改进见现有专题。
 
 > 验收进度请先读[当前剩余清单（2026-09-29）](docs/acceptance-remaining-20260929.md)，历史证据见[索引与验收交接](docs/handoff-index-acceptance-20260922.md)。两小时测试及多项补测已完成；综合验收仍有缺口，不能把历史交接的未完成状态当作当前结论。
 
