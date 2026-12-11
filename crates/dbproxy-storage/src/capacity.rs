@@ -56,6 +56,12 @@ const TABLES: &[(&str, &str, Option<&str>)] = &[
         "audit_fact",
         Some("created_at"),
     ),
+    ("dbproxy_producer_streams", "producer_watermark_state", None),
+    (
+        "dbproxy_producer_results",
+        "producer_watermark_receipt",
+        Some("created_at"),
+    ),
     (
         "dbproxy_schema_migrations",
         "schema_metadata",

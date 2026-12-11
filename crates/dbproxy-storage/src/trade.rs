@@ -264,6 +264,7 @@ impl AsyncTradeStore for PostgresSnapshotStore {
             StoreError::EmptyOperationId,
             "operation_id contains NUL",
         )?;
+        tiangz_dbproxy_core::reject_reserved_producer_operation_id(operation_id)?;
         tiangz_dbproxy_core::validate_persisted_text(
             trade_id,
             StoreError::EmptyTradeId,
@@ -304,6 +305,7 @@ impl AsyncTradeStore for PostgresSnapshotStore {
         request: TradeTransaction,
     ) -> Result<TradeTransactionOutcome, Self::Error> {
         let request = normalize_trade_transaction(request)?;
+        tiangz_dbproxy_core::reject_reserved_producer_operation_id(&request.operation_id)?;
         let trade_id = request.transition.trade_id.clone();
         let operation_id = request.operation_id.clone();
         let expected_version =

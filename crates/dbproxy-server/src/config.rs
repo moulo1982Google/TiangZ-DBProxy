@@ -198,6 +198,13 @@ pub enum StorageSection {
         cache_stale_while_revalidate_ms: u64,
         #[serde(rename = "cacheEmbeddedRevision", default)]
         cache_embedded_revision: bool,
+        /// 是否启用已退休生产者回执物理清扫；关闭只停物理删除，绝不停止 `<= W` / 已封代次拒绝。
+        /// Enables physical purging of retired producer results; disabling stops deletion only, never enforcement.
+        #[serde(
+            rename = "producerWatermarkPurgeEnabled",
+            default = "default_producer_watermark_purge_enabled"
+        )]
+        producer_watermark_purge_enabled: bool,
     },
     Memory {
         #[serde(default = "default_storage_shards")]
@@ -434,6 +441,7 @@ pub enum ResolvedStorage {
         cache_negative_ttl_ms: u64,
         cache_stale_while_revalidate_ms: u64,
         cache_embedded_revision: bool,
+        producer_watermark_purge_enabled: bool,
     },
     Memory {
         shards: usize,
@@ -477,6 +485,18 @@ impl ResolvedStorage {
                 u64::from(*operation_receipt_retention_days) * 86_400,
             )),
             Self::Memory { .. } => None,
+        }
+    }
+
+    /// 是否允许后台分批物理清理已提交水位线之后的生产者回执；不影响拒绝语义。
+    /// Whether background physical purge of retired producer results is enabled; never affects rejection.
+    pub const fn producer_watermark_purge_enabled(&self) -> bool {
+        match self {
+            Self::PostgresRedis {
+                producer_watermark_purge_enabled,
+                ..
+            } => *producer_watermark_purge_enabled,
+            Self::Memory { .. } => false,
         }
     }
 }
@@ -717,6 +737,7 @@ impl DbProxyConfig {
                 cache_negative_ttl_ms,
                 cache_stale_while_revalidate_ms,
                 cache_embedded_revision,
+                producer_watermark_purge_enabled,
             } => {
                 let retention_hours_max =
                     tiangz_dbproxy_storage::MAX_RECEIPT_RETENTION.as_secs() / 3600;
@@ -832,6 +853,7 @@ impl DbProxyConfig {
                     cache_negative_ttl_ms,
                     cache_stale_while_revalidate_ms,
                     cache_embedded_revision,
+                    producer_watermark_purge_enabled,
                 }
             }
             StorageSection::Memory { shards } => {
@@ -955,6 +977,10 @@ const fn default_operation_receipt_retention_days() -> u16 {
 
 const fn default_retired_operation_retention_days() -> u16 {
     (tiangz_dbproxy_storage::DEFAULT_RETIRED_OPERATION_RETENTION.as_secs() / 86_400) as u16
+}
+
+const fn default_producer_watermark_purge_enabled() -> bool {
+    true
 }
 
 const fn default_storage_shards() -> usize {

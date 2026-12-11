@@ -55,6 +55,7 @@ async fn fixture(
                     supports_outbox_relay: true,
                     accepted: true,
                     error: None,
+                    capabilities: Vec::new(),
                 })),
             },
             DEFAULT_MAX_FRAME_BYTES,

@@ -47,6 +47,7 @@ mod postgres_request;
 pub use postgres_diagnostics::fingerprint as postgres_operation_fingerprint;
 pub use postgres_read_pool::{PostgresReadPool, ReadPoolUsage};
 mod operation_retirement;
+mod producer_watermark;
 mod receipt_retention;
 mod redis_durability;
 #[cfg(test)]
@@ -62,6 +63,10 @@ pub use operation_retirement::{
 pub use postgres_request::{
     DEFAULT_POSTGRES_CONNECTION_WAIT_TIMEOUT_MS, DEFAULT_POSTGRES_RECONNECT_COOLDOWN_MS,
     PostgresRequestConfig,
+};
+pub use producer_watermark::{
+    DEFAULT_PRODUCER_RESULT_PURGE_BATCH_SIZE, MAX_PRODUCER_RESULT_PURGE_BATCH_SIZE,
+    ProducerStreamObservation, validate_producer_purge_batch_size,
 };
 pub use receipt_retention::{
     DEFAULT_RECEIPT_RETENTION, MAX_RECEIPT_RETENTION, MIN_RECEIPT_RETENTION,
@@ -506,6 +511,8 @@ pub enum StorageError {
         "retired operation marker retention must be between 1 and 3650 days; got {seconds} seconds"
     )]
     InvalidRetiredOperationRetention { seconds: u64 },
+    #[error("producer result purge batch size must be between 1 and 10000; got {limit}")]
+    InvalidProducerPurgeBatchSize { limit: u64 },
     #[error("PostgreSQL reconnect cooldown must be representable and at least one millisecond")]
     InvalidPostgresReconnectCooldown,
     #[error(
@@ -925,6 +932,7 @@ fn validate_request(request: &SnapshotWrite) -> Result<(), StorageError> {
 
 fn validate_transaction_request(request: &TransactionalWrite) -> Result<(), StorageError> {
     request.validate_persisted()?;
+    tiangz_dbproxy_core::reject_reserved_producer_operation_id(&request.operation_id)?;
     Ok(())
 }
 
@@ -934,6 +942,7 @@ fn validate_receipt_lookup(operation_id: &str, record: &RecordKey) -> Result<(),
         StoreError::EmptyOperationId,
         "operation_id contains NUL",
     )?;
+    tiangz_dbproxy_core::reject_reserved_producer_operation_id(operation_id)?;
     record.validate()?;
     Ok(())
 }
@@ -942,6 +951,7 @@ fn validate_multi_transaction_request(
     request: &MultiRecordTransactionalWrite,
 ) -> Result<(), StorageError> {
     request.validate_persisted()?;
+    tiangz_dbproxy_core::reject_reserved_producer_operation_id(&request.operation_id)?;
     let mut records = request
         .writes
         .iter()
@@ -1877,6 +1887,13 @@ impl PostgresSnapshotStore {
             include_str!("../migrations/017_retired_operation_purge.sql"),
         )
         .await?;
+        apply_schema_migration(
+            &transaction,
+            18,
+            "producer-watermarks",
+            include_str!("../migrations/018_producer_watermarks.sql"),
+        )
+        .await?;
         schema_indexes::validate(&transaction).await?;
         transaction.commit().await?;
         Ok(())
@@ -2776,6 +2793,7 @@ impl AsyncMultiRecordTransactionStore for PostgresSnapshotStore {
             StoreError::EmptyOperationId,
             "operation_id contains NUL",
         )?;
+        tiangz_dbproxy_core::reject_reserved_producer_operation_id(operation_id)?;
         if records.is_empty() {
             return Err(StoreError::EmptyTransactionRecords.into());
         }

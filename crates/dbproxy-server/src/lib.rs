@@ -22,7 +22,7 @@ pub use request_timing::RequestStageSnapshot;
 pub mod relay_config;
 pub mod relay_metrics;
 
-pub use memory_backend::MemoryBackend;
+pub use memory_backend::{MemoryBackend, MemoryDurableSnapshot};
 pub use observability::{DbProxyMetrics, ObservabilityServer};
 
 use std::{
@@ -39,25 +39,33 @@ use async_trait::async_trait;
 use thiserror::Error;
 use tiangz_dbproxy_core::CommitEffects;
 use tiangz_dbproxy_core::{
-    AsyncMultiRecordTransactionStore, AsyncSnapshotStore, AsyncTradeStore, AsyncTransactionalStore,
-    MultiRecordTransactionalWrite, MultiRecordTransactionalWriteOutcome, RecordKey, Revision,
+    AdvanceProducerWatermarkRequest, AsyncMultiRecordTransactionStore, AsyncSnapshotStore,
+    AsyncTradeStore, AsyncTransactionalStore, GetProducerStreamResultRequest,
+    MultiRecordTransactionalWrite, MultiRecordTransactionalWriteOutcome, OpenProducerStreamRequest,
+    PRODUCER_WATERMARK_CAPABILITY, ProducerEpochSealOutcome, ProducerMultiTransactionOutcome,
+    ProducerMultiTransactionalWrite, ProducerStreamResultRecord, ProducerStreamState,
+    ProducerWatermarkAdvanceOutcome, ProducerWatermarkStats, RecordKey, Revision,
+    SealProducerEpochRequest, SkipProducerSeqOutcome, SkipProducerStreamSeqRequest,
     SnapshotEnvelope, SnapshotWrite, SnapshotWriteOutcome, StoreError, TradeEnvelope, TradeReceipt,
     TradeTransaction, TradeTransactionOutcome, TransactionReceipt, TransactionalRecordWrite,
-    TransactionalWrite, TransactionalWriteOutcome,
+    TransactionalWrite, TransactionalWriteOutcome, format_producer_operation_id,
+    reject_reserved_producer_operation_id,
 };
 use tiangz_dbproxy_protocol::{
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_PAYLOAD_BYTES, MAX_AUTH_TOKEN_BYTES,
     MAX_BATCH_LOAD_RECORDS, MAX_BATCH_SNAPSHOT_WRITES, MAX_CLIENT_NAME_BYTES,
     MAX_HANDSHAKE_FRAME_BYTES, MAX_LEDGER_POSTINGS, MAX_OUTBOX_EVENTS, MAX_TRANSACTION_RECORDS,
     PROTOCOL_FINGERPRINT, PROTOCOL_VERSION, ProtocolError, encoded_frame_len,
-    is_compatible_protocol_fingerprint, read_message, wire, write_message,
+    is_compatible_protocol_fingerprint, read_message, validate_capability_list, wire,
+    write_message,
 };
 use tiangz_dbproxy_storage::{
     CacheRepairAcknowledgements, CacheRepairStats, DEFAULT_OUTBOX_STREAM_PREFIX,
-    EnqueueBatchConfig, OutboxStats, PostgresCacheRepairQueue, PostgresOutboxQueue,
-    PostgresSnapshotStore, RedisOutboxPublisher, RedisSnapshotBacklog, RedisSnapshotBacklogStats,
-    SnapshotBacklogAck, StorageError, StorageMetrics, TieredSnapshotStore,
-    TieredSnapshotStoreConfig,
+    DEFAULT_PRODUCER_RESULT_PURGE_BATCH_SIZE, EnqueueBatchConfig, OutboxStats,
+    PostgresCacheRepairQueue, PostgresOutboxQueue, PostgresSnapshotStore,
+    ProducerStreamObservation, RedisOutboxPublisher, RedisSnapshotBacklog,
+    RedisSnapshotBacklogStats, SnapshotBacklogAck, StorageError, StorageMetrics,
+    TieredSnapshotStore, TieredSnapshotStoreConfig,
 };
 use tokio::{
     net::{
@@ -81,6 +89,8 @@ const BACKLOG_FLUSH_BATCH_SIZE: usize = 64;
 pub enum BackendError {
     #[error("invalid backend configuration: {0}")]
     InvalidConfig(&'static str),
+    #[error("capability {0} is not supported by this backend")]
+    UnsupportedCapability(&'static str),
     #[error(transparent)]
     Core(#[from] StoreError),
     #[error(transparent)]
@@ -220,6 +230,80 @@ pub trait DbProxyBackend: Send + Sync + 'static {
             "trade transactions are not supported by this backend",
         ))
     }
+    /// 声明当前后端是否支持 `producer_watermark_v1` 能力；默认关闭以保证旧后端或未升级适配器安全拒收。
+    /// Returns true when this backend supports `producer_watermark_v1`; defaults to false for fail-closed negotiation.
+    fn supports_producer_watermark(&self) -> bool {
+        false
+    }
+    async fn open_producer_stream(
+        &self,
+        tenant_id: &str,
+        request: OpenProducerStreamRequest,
+    ) -> Result<ProducerStreamState, BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            PRODUCER_WATERMARK_CAPABILITY,
+        ))
+    }
+    async fn write_producer_multi_transaction(
+        &self,
+        tenant_id: &str,
+        request: ProducerMultiTransactionalWrite,
+    ) -> Result<(ProducerMultiTransactionOutcome, ProducerStreamObservation), BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            PRODUCER_WATERMARK_CAPABILITY,
+        ))
+    }
+    async fn get_producer_stream_result(
+        &self,
+        tenant_id: &str,
+        request: GetProducerStreamResultRequest,
+    ) -> Result<
+        (
+            Option<ProducerStreamResultRecord>,
+            ProducerStreamObservation,
+        ),
+        BackendError,
+    > {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            PRODUCER_WATERMARK_CAPABILITY,
+        ))
+    }
+    async fn skip_producer_stream_seq(
+        &self,
+        tenant_id: &str,
+        request: SkipProducerStreamSeqRequest,
+    ) -> Result<SkipProducerSeqOutcome, BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            PRODUCER_WATERMARK_CAPABILITY,
+        ))
+    }
+    async fn advance_producer_watermark(
+        &self,
+        tenant_id: &str,
+        request: AdvanceProducerWatermarkRequest,
+    ) -> Result<ProducerWatermarkAdvanceOutcome, BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            PRODUCER_WATERMARK_CAPABILITY,
+        ))
+    }
+    async fn seal_producer_epoch(
+        &self,
+        tenant_id: &str,
+        request: SealProducerEpochRequest,
+    ) -> Result<ProducerEpochSealOutcome, BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            PRODUCER_WATERMARK_CAPABILITY,
+        ))
+    }
+    async fn producer_watermark_stats(&self) -> Result<ProducerWatermarkStats, BackendError> {
+        Ok(ProducerWatermarkStats::default())
+    }
 }
 
 /// 真实 PostgreSQL/Redis 后端。每个 shard 使用独立数据库连接，并按 RecordKey 稳定路由，
@@ -239,6 +323,7 @@ pub struct StorageBackend {
     outbox_publish_timeout: Duration,
     pub outbox_relay_metrics: Arc<relay_metrics::RelayMetrics>,
     metrics: Arc<StorageMetrics>,
+    producer_watermark_enabled: bool,
 }
 
 /// Dedicated PostgreSQL connections per tenant per process beyond shards and the read pool:
@@ -437,7 +522,24 @@ impl StorageBackend {
             outbox_publish_timeout: Duration::from_millis(relay.publish_timeout_ms),
             outbox_relay_metrics: Arc::new(relay_metrics::RelayMetrics::new(&relay.routes)),
             metrics,
+            producer_watermark_enabled: true,
         })
+    }
+
+    /// 启动前显式开关 `producer_watermark_v1` 能力；关闭后握手与流请求均明确拒绝。
+    /// Explicitly toggles `producer_watermark_v1` capability before serving traffic.
+    pub fn with_producer_watermark_enabled(mut self, enabled: bool) -> Self {
+        self.producer_watermark_enabled = enabled;
+        self
+    }
+
+    /// 在维护连接上执行一批有界已退休生产者回执清理。
+    /// Runs one bounded batch purge of retired producer results on the maintenance connection.
+    pub async fn purge_retired_producer_results(&self, limit: u64) -> Result<u64, BackendError> {
+        Ok(self
+            .receipt_cleanup
+            .purge_retired_producer_results(limit)
+            .await?)
     }
 
     /// 启动前配置精确命名空间匹配；不使用通配符，也不运行时切换。
@@ -974,6 +1076,106 @@ impl DbProxyBackend for StorageBackend {
             .load_trade_receipt(operation_id, trade_id)
             .await?)
     }
+
+    fn supports_producer_watermark(&self) -> bool {
+        self.producer_watermark_enabled
+    }
+
+    async fn open_producer_stream(
+        &self,
+        tenant_id: &str,
+        request: OpenProducerStreamRequest,
+    ) -> Result<ProducerStreamState, BackendError> {
+        if !self.producer_watermark_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                PRODUCER_WATERMARK_CAPABILITY,
+            ));
+        }
+        let store = self.shard_for_operation(&request.producer_id);
+        Ok(store.open_producer_stream(tenant_id, request).await?)
+    }
+
+    async fn write_producer_multi_transaction(
+        &self,
+        tenant_id: &str,
+        request: ProducerMultiTransactionalWrite,
+    ) -> Result<(ProducerMultiTransactionOutcome, ProducerStreamObservation), BackendError> {
+        if !self.producer_watermark_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                PRODUCER_WATERMARK_CAPABILITY,
+            ));
+        }
+        let mut store = self.shard_for_operation(&request.producer_id);
+        Ok(store
+            .write_producer_multi_transaction(tenant_id, request)
+            .await?)
+    }
+
+    async fn get_producer_stream_result(
+        &self,
+        tenant_id: &str,
+        request: GetProducerStreamResultRequest,
+    ) -> Result<
+        (
+            Option<ProducerStreamResultRecord>,
+            ProducerStreamObservation,
+        ),
+        BackendError,
+    > {
+        if !self.producer_watermark_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                PRODUCER_WATERMARK_CAPABILITY,
+            ));
+        }
+        let store = self.shard_for_operation(&request.producer_id);
+        Ok(store.get_producer_stream_result(tenant_id, request).await?)
+    }
+
+    async fn skip_producer_stream_seq(
+        &self,
+        tenant_id: &str,
+        request: SkipProducerStreamSeqRequest,
+    ) -> Result<SkipProducerSeqOutcome, BackendError> {
+        if !self.producer_watermark_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                PRODUCER_WATERMARK_CAPABILITY,
+            ));
+        }
+        let mut store = self.shard_for_operation(&request.producer_id);
+        Ok(store.skip_producer_stream_seq(tenant_id, request).await?)
+    }
+
+    async fn advance_producer_watermark(
+        &self,
+        tenant_id: &str,
+        request: AdvanceProducerWatermarkRequest,
+    ) -> Result<ProducerWatermarkAdvanceOutcome, BackendError> {
+        if !self.producer_watermark_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                PRODUCER_WATERMARK_CAPABILITY,
+            ));
+        }
+        let mut store = self.shard_for_operation(&request.producer_id);
+        Ok(store.advance_producer_watermark(tenant_id, request).await?)
+    }
+
+    async fn seal_producer_epoch(
+        &self,
+        tenant_id: &str,
+        request: SealProducerEpochRequest,
+    ) -> Result<ProducerEpochSealOutcome, BackendError> {
+        if !self.producer_watermark_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                PRODUCER_WATERMARK_CAPABILITY,
+            ));
+        }
+        let mut store = self.shard_for_operation(&request.producer_id);
+        Ok(store.seal_producer_epoch(tenant_id, request).await?)
+    }
+
+    async fn producer_watermark_stats(&self) -> Result<ProducerWatermarkStats, BackendError> {
+        Ok(self.receipt_cleanup.producer_watermark_stats().await?)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1348,6 +1550,14 @@ pub async fn run_storage_metrics_poller(
             match backend.outbox.source_stats().await {
                 Ok(stats) => backend.outbox_relay_metrics.depths(stats),
                 Err(error) => tracing::warn!(%error,"failed to sample outbox source metrics"),
+            }
+            if backend.supports_producer_watermark() {
+                match backend.producer_watermark_stats().await {
+                    Ok(stats) => metrics.producer_watermark_stats_updated(stats),
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to sample producer watermark metrics")
+                    }
+                }
             }
         }
         tokio::select! {
@@ -1834,8 +2044,27 @@ async fn handle_connection(
         .await?;
         return Ok(());
     }
+    if validate_capability_list(&hello.capabilities, "hello.capabilities").is_err()
+        || validate_capability_list(&hello.required_capabilities, "hello.required_capabilities")
+            .is_err()
+    {
+        config
+            .metrics
+            .handshake_rejected(HandshakeRejection::InvalidClient);
+        write_hello_rejection(
+            &mut stream,
+            config.max_frame_bytes,
+            wire::ErrorCode::InvalidRequest,
+            "DBProxy client capability declaration is invalid",
+        )
+        .await?;
+        return Ok(());
+    }
 
     let mut tenant_slot = None;
+    let tenant_id: Arc<str> = selected
+        .map(|tenant| Arc::from(tenant.id.as_str()))
+        .unwrap_or_else(|| Arc::from("default"));
     let (backend, request_metrics) = if let Some(tenant) = selected {
         let Ok(permit) = Arc::clone(&tenant.slots).try_acquire_owned() else {
             tenant.metrics.connection_rejected();
@@ -1858,6 +2087,25 @@ async fn handle_connection(
         (backend, Arc::clone(&config.metrics))
     };
     let _tenant_slot = tenant_slot;
+    let mut server_capabilities = Vec::new();
+    if backend.supports_producer_watermark() {
+        server_capabilities.push(PRODUCER_WATERMARK_CAPABILITY.to_string());
+    }
+    if let Some(missing) = hello
+        .required_capabilities
+        .iter()
+        .find(|required| !server_capabilities.iter().any(|cap| cap == *required))
+    {
+        request_metrics.handshake_rejected(HandshakeRejection::UnsupportedCapability);
+        write_hello_rejection(
+            &mut stream,
+            config.max_frame_bytes,
+            wire::ErrorCode::UnsupportedCapability,
+            &format!("DBProxy backend does not support required capability: {missing}"),
+        )
+        .await?;
+        return Ok(());
+    }
     let span = tenant_span(selected.map(|tenant| tenant.id.as_str()));
     let accepted = wire::ServerFrame {
         body: Some(wire::server_frame::Body::Hello(wire::ServerHello {
@@ -1866,15 +2114,24 @@ async fn handle_connection(
             protocol_fingerprint: hello.protocol_fingerprint.clone(),
             accepted: true,
             error: None,
+            capabilities: server_capabilities,
         })),
     };
     write_message(&mut stream, &accepted, config.max_frame_bytes).await?;
     tracing::debug!(client_name = %hello.client_name, "DBProxy client authenticated");
 
     let (reader, writer) = stream.into_split();
-    serve_requests(reader, writer, config, backend, request_metrics, shutdown)
-        .instrument(span)
-        .await
+    serve_requests(
+        reader,
+        writer,
+        config,
+        backend,
+        tenant_id,
+        request_metrics,
+        shutdown,
+    )
+    .instrument(span)
+    .await
 }
 
 /// 多租户时给请求处理与后台任务的日志加上租户名；单租户不加。
@@ -1930,6 +2187,7 @@ async fn serve_requests(
     writer: OwnedWriteHalf,
     config: Arc<ServerConfig>,
     backend: Arc<dyn DbProxyBackend>,
+    tenant_id: Arc<str>,
     metrics: Arc<DbProxyMetrics>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), ConnectionError> {
@@ -2020,6 +2278,7 @@ async fn serve_requests(
             (preds, Some(done))
         };
         let backend = Arc::clone(&backend);
+        let tenant_id = Arc::clone(&tenant_id);
         let metrics = Arc::clone(&metrics);
         let responses = responses.clone();
         let max_payload_bytes = config.max_payload_bytes;
@@ -2043,8 +2302,14 @@ async fn serve_requests(
                     ordered_at.elapsed(),
                 );
                 let handler_at = std::time::Instant::now();
-                let response =
-                    dispatch_isolated(request, backend.as_ref(), &metrics, max_payload_bytes).await;
+                let response = dispatch_isolated(
+                    request,
+                    backend.as_ref(),
+                    tenant_id.as_ref(),
+                    &metrics,
+                    max_payload_bytes,
+                )
+                .await;
                 metrics.request_timings.record(
                     operation,
                     request_timing::RequestStage::Handler,
@@ -2093,11 +2358,18 @@ async fn serve_requests(
 async fn dispatch_isolated(
     request: wire::RequestEnvelope,
     backend: &dyn DbProxyBackend,
+    tenant_id: &str,
     metrics: &DbProxyMetrics,
     max_payload_bytes: usize,
 ) -> wire::ServerFrame {
     let rpc_id = request.rpc_id;
-    let mut dispatched = std::pin::pin!(dispatch(request, backend, metrics, max_payload_bytes));
+    let mut dispatched = std::pin::pin!(dispatch(
+        request,
+        backend,
+        tenant_id,
+        metrics,
+        max_payload_bytes
+    ));
     let outcome = std::future::poll_fn(|context| {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             dispatched.as_mut().poll(context)
@@ -2144,7 +2416,8 @@ fn is_read_only_response_body(body: &wire::response_envelope::Body) -> bool {
         | Body::LoadTransaction(_)
         | Body::LoadMultiTransaction(_)
         | Body::LoadTrade(_)
-        | Body::LoadTradeTransaction(_) => true,
+        | Body::LoadTradeTransaction(_)
+        | Body::GetProducerStreamResult(_) => true,
         Body::SaveSnapshot(_)
         | Body::SaveMultiSnapshot(_)
         | Body::EnqueueSnapshot(_)
@@ -2152,7 +2425,12 @@ fn is_read_only_response_body(body: &wire::response_envelope::Body) -> bool {
         | Body::ApplyTransaction(_)
         | Body::ApplyMultiTransaction(_)
         | Body::CommitRecords(_)
-        | Body::ApplyTradeTransaction(_) => false,
+        | Body::ApplyTradeTransaction(_)
+        | Body::OpenProducerStream(_)
+        | Body::WriteProducerMultiTransaction(_)
+        | Body::SkipProducerStreamSeq(_)
+        | Body::AdvanceProducerWatermark(_)
+        | Body::SealProducerEpoch(_) => false,
     }
 }
 
@@ -2280,6 +2558,9 @@ fn request_exceeds_ordering_limits(body: Option<&wire::request_envelope::Body>) 
                 || r.ledger_postings.len() > MAX_LEDGER_POSTINGS
                 || r.outbox_events.len() > MAX_OUTBOX_EVENTS
         }
+        Some(Body::WriteProducerMultiTransaction(r)) => {
+            r.writes.is_empty() || r.writes.len() > MAX_TRANSACTION_RECORDS
+        }
         _ => false,
     }
 }
@@ -2297,6 +2578,7 @@ enum OrderKey {
     Record(String, String),
     Operation(String),
     Trade(String),
+    Producer(String),
 }
 
 fn order_keys(body: Option<&wire::request_envelope::Body>) -> HashSet<OrderKey> {
@@ -2383,6 +2665,32 @@ fn order_keys(body: Option<&wire::request_envelope::Body>) -> HashSet<OrderKey> 
             operation(&mut keys, &request.operation_id);
             keys.insert(OrderKey::Trade(request.trade_id.clone()));
         }
+        Some(Body::OpenProducerStream(request)) => {
+            keys.insert(OrderKey::Producer(request.producer_id.clone()));
+        }
+        Some(Body::WriteProducerMultiTransaction(request)) => {
+            keys.insert(OrderKey::Producer(request.producer_id.clone()));
+            if let Ok(op_id) =
+                format_producer_operation_id(&request.producer_id, request.epoch, request.seq)
+            {
+                operation(&mut keys, &op_id);
+            }
+            for write in &request.writes {
+                record(&mut keys, write.record.as_ref());
+            }
+        }
+        Some(Body::GetProducerStreamResult(request)) => {
+            keys.insert(OrderKey::Producer(request.producer_id.clone()));
+        }
+        Some(Body::SkipProducerStreamSeq(request)) => {
+            keys.insert(OrderKey::Producer(request.producer_id.clone()));
+        }
+        Some(Body::AdvanceProducerWatermark(request)) => {
+            keys.insert(OrderKey::Producer(request.producer_id.clone()));
+        }
+        Some(Body::SealProducerEpoch(request)) => {
+            keys.insert(OrderKey::Producer(request.producer_id.clone()));
+        }
     }
     keys
 }
@@ -2444,6 +2752,7 @@ async fn write_hello_rejection(
                 protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
                 accepted: false,
                 error: Some(wire_error(code, message, None)),
+                capabilities: Vec::new(),
             })),
         },
         maximum,
@@ -2463,6 +2772,7 @@ impl Drop for InFlightRequest<'_> {
 async fn dispatch(
     request: wire::RequestEnvelope,
     backend: &dyn DbProxyBackend,
+    tenant_id: &str,
     metrics: &DbProxyMetrics,
     max_payload_bytes: usize,
 ) -> wire::ServerFrame {
@@ -2473,7 +2783,7 @@ async fn dispatch(
     let started_at = Instant::now();
     metrics.request_started();
     let mut in_flight = InFlightRequest(Some(metrics));
-    let result = dispatch_body(request.body, backend, max_payload_bytes).await;
+    let result = dispatch_body(request.body, backend, tenant_id, metrics, max_payload_bytes).await;
     let error_code = result.as_ref().err().map(|failure| failure.code);
     metrics.request_finished(
         operation,
@@ -2533,6 +2843,8 @@ fn require_read_fence(snapshot: &Option<SnapshotEnvelope>, minimum: u64) -> Resu
 async fn dispatch_body(
     body: Option<wire::request_envelope::Body>,
     backend: &dyn DbProxyBackend,
+    tenant_id: &str,
+    metrics: &DbProxyMetrics,
     max_payload_bytes: usize,
 ) -> Result<wire::response_envelope::Body, RpcFailure> {
     match body.ok_or_else(|| RpcFailure::invalid("request body is missing"))? {
@@ -2765,6 +3077,8 @@ async fn dispatch_body(
             ))
         }
         wire::request_envelope::Body::ApplyTransaction(request) => {
+            reject_reserved_producer_operation_id(&request.operation_id)
+                .map_err(RpcFailure::from_store)?;
             validate_payload_size(
                 "apply_transaction.payload",
                 request.payload.len(),
@@ -2795,6 +3109,8 @@ async fn dispatch_body(
                 &request.operation_id,
                 tiangz_dbproxy_protocol::MAX_IDEMPOTENCY_KEY_BYTES,
             )?;
+            reject_reserved_producer_operation_id(&request.operation_id)
+                .map_err(RpcFailure::from_store)?;
             let record = request
                 .record
                 .ok_or_else(|| RpcFailure::invalid("load_transaction.record is missing"))?
@@ -2816,6 +3132,8 @@ async fn dispatch_body(
                 &request.operation_id,
                 tiangz_dbproxy_protocol::MAX_IDEMPOTENCY_KEY_BYTES,
             )?;
+            reject_reserved_producer_operation_id(&request.operation_id)
+                .map_err(RpcFailure::from_store)?;
             if request.writes.is_empty()
                 || request.writes.len() > tiangz_dbproxy_protocol::MAX_TRANSACTION_RECORDS
                 || request.appends.len() > tiangz_dbproxy_protocol::MAX_TRANSACTION_RECORDS
@@ -2873,6 +3191,8 @@ async fn dispatch_body(
                 &request.operation_id,
                 tiangz_dbproxy_protocol::MAX_IDEMPOTENCY_KEY_BYTES,
             )?;
+            reject_reserved_producer_operation_id(&request.operation_id)
+                .map_err(RpcFailure::from_store)?;
             if request.writes.is_empty() {
                 return Err(RpcFailure::invalid(
                     "apply_multi_transaction.writes is empty",
@@ -2913,6 +3233,8 @@ async fn dispatch_body(
                 &request.operation_id,
                 tiangz_dbproxy_protocol::MAX_IDEMPOTENCY_KEY_BYTES,
             )?;
+            reject_reserved_producer_operation_id(&request.operation_id)
+                .map_err(RpcFailure::from_store)?;
             if request.records.is_empty() {
                 return Err(RpcFailure::invalid(
                     "load_multi_transaction.records is empty",
@@ -2940,6 +3262,8 @@ async fn dispatch_body(
             ))
         }
         wire::request_envelope::Body::ApplyTradeTransaction(request) => {
+            reject_reserved_producer_operation_id(&request.operation_id)
+                .map_err(RpcFailure::from_store)?;
             if let Some(transition) = &request.transition {
                 validate_payload_size(
                     "apply_trade_transaction.transition.payload",
@@ -3005,6 +3329,8 @@ async fn dispatch_body(
                 &request.operation_id,
                 tiangz_dbproxy_protocol::MAX_IDEMPOTENCY_KEY_BYTES,
             )?;
+            reject_reserved_producer_operation_id(&request.operation_id)
+                .map_err(RpcFailure::from_store)?;
             validate_text_field(
                 "load_trade_transaction.trade_id",
                 &request.trade_id,
@@ -3020,7 +3346,131 @@ async fn dispatch_body(
                 },
             ))
         }
+        wire::request_envelope::Body::OpenProducerStream(request) => {
+            require_producer_watermark_capability(backend)?;
+            let request: OpenProducerStreamRequest =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let stream = backend
+                .open_producer_stream(tenant_id, request)
+                .await
+                .map_err(|error| record_producer_error(metrics, error))?;
+            Ok(wire::response_envelope::Body::OpenProducerStream(
+                wire::OpenProducerStreamResponse {
+                    stream: Some((&stream).into()),
+                },
+            ))
+        }
+        wire::request_envelope::Body::WriteProducerMultiTransaction(request) => {
+            require_producer_watermark_capability(backend)?;
+            if request.writes.is_empty()
+                || request.writes.len() > tiangz_dbproxy_protocol::MAX_TRANSACTION_RECORDS
+            {
+                return Err(RpcFailure::invalid(
+                    "write_producer_multi_transaction.writes count is outside limits",
+                ));
+            }
+            for write in &request.writes {
+                validate_payload_size(
+                    "write_producer_multi_transaction.payload",
+                    write.payload.len(),
+                    max_payload_bytes,
+                )?;
+            }
+            validate_payload_size(
+                "write_producer_multi_transaction.result",
+                request.result.len(),
+                max_payload_bytes,
+            )?;
+            let request: ProducerMultiTransactionalWrite =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let (outcome, observation) = backend
+                .write_producer_multi_transaction(tenant_id, request)
+                .await
+                .map_err(|error| record_producer_error(metrics, error))?;
+            if observation.observed_expired_prediction {
+                metrics.producer_observed_expired_predicted();
+            }
+            Ok(wire::response_envelope::Body::WriteProducerMultiTransaction((&outcome).into()))
+        }
+        wire::request_envelope::Body::GetProducerStreamResult(request) => {
+            require_producer_watermark_capability(backend)?;
+            let request: GetProducerStreamResultRequest =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let (result, observation) = backend
+                .get_producer_stream_result(tenant_id, request)
+                .await
+                .map_err(|error| record_producer_error(metrics, error))?;
+            if observation.observed_expired_prediction {
+                metrics.producer_observed_expired_predicted();
+            }
+            Ok(wire::response_envelope::Body::GetProducerStreamResult(
+                wire::GetProducerStreamResultResponse {
+                    result: result.as_ref().map(Into::into),
+                },
+            ))
+        }
+        wire::request_envelope::Body::SkipProducerStreamSeq(request) => {
+            require_producer_watermark_capability(backend)?;
+            let request: SkipProducerStreamSeqRequest =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let outcome = backend
+                .skip_producer_stream_seq(tenant_id, request)
+                .await
+                .map_err(|error| record_producer_error(metrics, error))?;
+            Ok(wire::response_envelope::Body::SkipProducerStreamSeq(
+                (&outcome).into(),
+            ))
+        }
+        wire::request_envelope::Body::AdvanceProducerWatermark(request) => {
+            require_producer_watermark_capability(backend)?;
+            let request: AdvanceProducerWatermarkRequest =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let outcome = backend
+                .advance_producer_watermark(tenant_id, request)
+                .await
+                .map_err(|error| record_producer_error(metrics, error))?;
+            Ok(wire::response_envelope::Body::AdvanceProducerWatermark(
+                outcome.into(),
+            ))
+        }
+        wire::request_envelope::Body::SealProducerEpoch(request) => {
+            require_producer_watermark_capability(backend)?;
+            let request: SealProducerEpochRequest =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let outcome = backend
+                .seal_producer_epoch(tenant_id, request)
+                .await
+                .map_err(|error| record_producer_error(metrics, error))?;
+            Ok(wire::response_envelope::Body::SealProducerEpoch(
+                outcome.into(),
+            ))
+        }
     }
+}
+
+fn require_producer_watermark_capability(backend: &dyn DbProxyBackend) -> Result<(), RpcFailure> {
+    if !backend.supports_producer_watermark() {
+        return Err(RpcFailure {
+            code: wire::ErrorCode::UnsupportedCapability,
+            public_message: format!(
+                "DBProxy backend does not support capability {PRODUCER_WATERMARK_CAPABILITY}"
+            ),
+            actual_revision: None,
+        });
+    }
+    Ok(())
+}
+
+fn record_producer_error(metrics: &DbProxyMetrics, error: BackendError) -> RpcFailure {
+    let failure = RpcFailure::from_backend(error);
+    match failure.code {
+        wire::ErrorCode::OperationExpired => metrics.producer_expired_rejected(),
+        wire::ErrorCode::OperationConflict => metrics.producer_digest_conflict(),
+        wire::ErrorCode::ProducerFenced => metrics.producer_fenced_rejected(),
+        wire::ErrorCode::ProducerWindowExceeded => metrics.producer_window_rejected(),
+        _ => {}
+    }
+    failure
 }
 
 fn trade_transaction_outcome(
@@ -3234,6 +3684,11 @@ impl RpcFailure {
                     actual_revision: None,
                 }
             }
+            BackendError::UnsupportedCapability(capability) => Self {
+                code: wire::ErrorCode::UnsupportedCapability,
+                public_message: format!("DBProxy backend does not support capability {capability}"),
+                actual_revision: None,
+            },
             BackendError::Core(error) | BackendError::Storage(StorageError::Core(error)) => {
                 Self::from_store(error)
             }
@@ -3275,9 +3730,28 @@ impl RpcFailure {
             | StoreError::UnbalancedLedger { .. }
             | StoreError::InvalidOutboxEvent(_)
             | StoreError::DuplicateOutboxEvent { .. }
-            | StoreError::QueuedSnapshotRequiresUnconditionalWrite { .. } => {
-                Self::invalid(error.to_string())
-            }
+            | StoreError::QueuedSnapshotRequiresUnconditionalWrite { .. }
+            | StoreError::ReservedOperationIdNamespace { .. }
+            | StoreError::ProducerStreamNotFound { .. }
+            | StoreError::ProducerEnforcementDowngrade { .. } => Self::invalid(error.to_string()),
+            StoreError::ProducerOwnerEpochStale { .. } => Self {
+                code: wire::ErrorCode::ProducerFenced,
+                public_message: error.to_string(),
+                actual_revision: None,
+            },
+            StoreError::ProducerWatermarkConflict { .. }
+            | StoreError::ProducerWatermarkGap { .. }
+            | StoreError::ProducerSealExceedsLastSeq { .. } => Self {
+                code: wire::ErrorCode::ProducerWatermarkConflict,
+                public_message: error.to_string(),
+                actual_revision: None,
+            },
+            StoreError::ProducerEpochNotAllocated { .. }
+            | StoreError::ProducerWindowExceeded { .. } => Self {
+                code: wire::ErrorCode::ProducerWindowExceeded,
+                public_message: error.to_string(),
+                actual_revision: None,
+            },
             StoreError::IdempotencyConflict { .. } => Self {
                 code: wire::ErrorCode::IdempotencyConflict,
                 public_message: error.to_string(),
@@ -3507,6 +3981,72 @@ pub async fn run_operation_retirement_worker(
     }
 }
 
+/// 生产者水位线合格回执分批清理后台任务：仅删除已持久提交的 `seq <= W` 或 `epoch <= sealed_max_epoch`
+/// 回执；关闭本任务只停止后续物理删除，绝不影响服务端拒绝 `<= W` 或已封代次。
+/// Bounded background purge worker for retired producer stream results; disabling it only stops
+/// physical deletions and never stops enforcing committed watermarks or sealed epochs.
+pub async fn run_producer_result_purge_worker(
+    backend: Arc<StorageBackend>,
+    tenant: String,
+    batch_size: u64,
+    metrics: Arc<DbProxyMetrics>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let batch_size = batch_size.clamp(
+        1,
+        tiangz_dbproxy_storage::MAX_PRODUCER_RESULT_PURGE_BATCH_SIZE,
+    );
+    tracing::info!(
+        %tenant,
+        batch_size,
+        "producer watermark retired result purge worker started"
+    );
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let delay = match backend.purge_retired_producer_results(batch_size).await {
+            Ok(deleted) => {
+                metrics.producer_result_purge_completed(Some(deleted));
+                if deleted > 0 {
+                    tracing::info!(
+                        %tenant,
+                        deleted,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "retired producer results purged"
+                    );
+                }
+                if deleted == batch_size {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(30)
+                }
+            }
+            Err(error) => {
+                metrics.producer_result_purge_completed(None);
+                tracing::warn!(
+                    %tenant,
+                    %error,
+                    "retired producer result purge failed; retry in 60 seconds"
+                );
+                Duration::from_secs(60)
+            }
+        };
+        if let Ok(stats) = backend.producer_watermark_stats().await {
+            metrics.producer_watermark_stats_updated(stats);
+        }
+        tokio::select! {
+            _ = sleep(delay) => {},
+            _ = shutdown.changed() => { if *shutdown.borrow() || shutdown.has_changed().is_err() { return; } }
+        }
+    }
+}
+
+/// 生产默认使用的分批清理条数，便于启动装配直接引用。
+/// Default producer result purge batch size re-exported for server bootstrap.
+pub const DEFAULT_PRODUCER_PURGE_BATCH_SIZE: u64 = DEFAULT_PRODUCER_RESULT_PURGE_BATCH_SIZE;
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -3670,6 +4210,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_rejects_oversized_snapshot_payload() {
         let backend = MemoryBackend::new(1).unwrap();
+        let metrics = DbProxyMetrics::default();
         let result = dispatch_body(
             Some(wire::request_envelope::Body::SaveSnapshot(
                 wire::SaveSnapshotRequest {
@@ -3683,6 +4224,8 @@ mod tests {
                 },
             )),
             &backend,
+            "default",
+            &metrics,
             3,
         )
         .await;
@@ -3726,6 +4269,8 @@ mod tests {
                 protocol_fingerprint: tiangz_dbproxy_protocol::PROTOCOL_FINGERPRINT.to_string(),
                 auth_token: token.to_string(),
                 client_name: "h4-test".to_string(),
+                capabilities: Vec::new(),
+                required_capabilities: Vec::new(),
             })),
         };
         write_message(client, &hello, DEFAULT_MAX_FRAME_BYTES)
@@ -4170,6 +4715,8 @@ mod tests {
                 protocol_fingerprint: tiangz_dbproxy_protocol::PROTOCOL_FINGERPRINT.to_string(),
                 auth_token: token.to_string(),
                 client_name: "a".repeat(MAX_HANDSHAKE_FRAME_BYTES + 256),
+                capabilities: Vec::new(),
+                required_capabilities: Vec::new(),
             })),
         };
         write_message(&mut client, &oversized_hello, DEFAULT_MAX_FRAME_BYTES)

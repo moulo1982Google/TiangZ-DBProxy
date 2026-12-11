@@ -38,6 +38,11 @@ const PRIMARY_KEYS: &[(&str, &[&str])] = &[
     ("dbproxy_outbox_publishers", &["publisher_id"]),
     ("dbproxy_outbox_routes", &["route_key"]),
     ("dbproxy_outbox_admin_audit", &["id"]),
+    ("dbproxy_producer_streams", &["tenant_id", "producer_id"]),
+    (
+        "dbproxy_producer_results",
+        &["tenant_id", "producer_id", "epoch", "seq"],
+    ),
 ];
 
 // 名称属于迁移契约；主键名称由 PG 决定，只校验结构。
@@ -169,6 +174,25 @@ const SECONDARY: &[RequiredIndex] = &[
         unique: true,
         predicate: "",
     },
+    RequiredIndex {
+        table: "dbproxy_producer_results",
+        name: Some("dbproxy_producer_results_tenant_operation_id_key"),
+        columns: &["tenant_id", "operation_id"],
+        unique: true,
+        predicate: "",
+    },
+    index(
+        "dbproxy_producer_results",
+        "dbproxy_producer_results_operation_id",
+        &["operation_id", "tenant_id"],
+        "",
+    ),
+    index(
+        "dbproxy_producer_results",
+        "dbproxy_producer_results_purge_scan",
+        &["created_at", "tenant_id", "producer_id", "epoch", "seq"],
+        "",
+    ),
 ];
 
 const fn index(

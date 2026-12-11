@@ -33,6 +33,7 @@ pub(super) async fn scripted_server() -> (
                     supports_outbox_relay: true,
                     accepted: true,
                     error: None,
+                    capabilities: Vec::new(),
                 })),
             },
             DEFAULT_MAX_FRAME_BYTES,

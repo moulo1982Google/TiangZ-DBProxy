@@ -9,6 +9,70 @@
 
 import { RequestBudget, type DbProxyRequestOptions } from "./request-budget.js";
 export type { DbProxyRequestOptions } from "./request-budget.js";
+import {
+  ComputeProducerMultiTransactionDigest,
+  DBPROXY_MAX_PRODUCER_ID_BYTES,
+  DBPROXY_PRODUCER_DIGEST_BYTES,
+  DBPROXY_PRODUCER_WATERMARK_CAPABILITY,
+  FormatProducerOperationId,
+  IsReservedProducerOperationId,
+  ValidateProducerId,
+  digestsEqual,
+  requireDigestBytes,
+  requireEnforcementMode,
+  requireMaxUnackedWindow,
+  requireNonNegativePersistedInt64,
+  requirePositivePersistedInt64,
+  requireSkipReason,
+  type DbProxyAdvanceProducerWatermarkRequest,
+  type DbProxyAdvanceProducerWatermarkResult,
+  type DbProxyGetProducerStreamResultRequest,
+  type DbProxyOpenProducerStreamRequest,
+  type DbProxyProducerMultiTransactionResult,
+  type DbProxyProducerMultiTransactionalWrite,
+  type DbProxyProducerStreamResult,
+  type DbProxyProducerStreamState,
+  type DbProxyResolvedProducerMultiTransactionalWrite,
+  type DbProxySealProducerEpochRequest,
+  type DbProxySealProducerEpochResult,
+  type DbProxySkipProducerStreamSeqRequest,
+  type DbProxySkipProducerStreamSeqResult,
+} from "./producer-watermark.js";
+export {
+  ComputeProducerMultiTransactionDigest,
+  ComputeProducerSkipDigest,
+  DBPROXY_DEFAULT_MAX_UNACKED_WINDOW,
+  DBPROXY_MAX_CONFIGURED_UNACKED_WINDOW,
+  DBPROXY_MAX_PRODUCER_ID_BYTES,
+  DBPROXY_MAX_PRODUCER_SKIP_REASON_BYTES,
+  DBPROXY_PRODUCER_DIGEST_BYTES,
+  DBPROXY_PRODUCER_MULTI_TRANSACTION_OP_KIND,
+  DBPROXY_PRODUCER_OPERATION_ID_PREFIX,
+  DBPROXY_PRODUCER_SKIP_OP_KIND,
+  DBPROXY_PRODUCER_WATERMARK_CAPABILITY,
+  FormatDigestHex,
+  FormatProducerOperationId,
+  IsReservedProducerOperationId,
+  ParseDigestHex,
+  ParseProducerOperationId,
+  ValidateProducerId,
+  type DbProxyAdvanceProducerWatermarkRequest,
+  type DbProxyAdvanceProducerWatermarkResult,
+  type DbProxyCanonicalDigest,
+  type DbProxyGetProducerStreamResultRequest,
+  type DbProxyOpenProducerStreamRequest,
+  type DbProxyProducerEnforcementMode,
+  type DbProxyProducerMultiTransactionResult,
+  type DbProxyProducerMultiTransactionalWrite,
+  type DbProxyProducerResultStatus,
+  type DbProxyProducerStreamResult,
+  type DbProxyProducerStreamState,
+  type DbProxyResolvedProducerMultiTransactionalWrite,
+  type DbProxySealProducerEpochRequest,
+  type DbProxySealProducerEpochResult,
+  type DbProxySkipProducerStreamSeqRequest,
+  type DbProxySkipProducerStreamSeqResult,
+} from "./producer-watermark.js";
 
 export {
   DBPROXY_PROTOCOL_FINGERPRINT,
@@ -36,6 +100,8 @@ export enum DbProxyErrorCode {
   InvalidRequest = 1001,
   Unauthorized = 1002,
   ProtocolMismatch = 1003,
+  /** 服务端或当前租户后端不支持客户端请求的可选能力（如 producer_watermark_v1）。 */
+  UnsupportedCapability = 1004,
   RevisionConflict = 2001,
   IdempotencyConflict = 2002,
   OperationConflict = 2003,
@@ -44,6 +110,12 @@ export enum DbProxyErrorCode {
   OutboxConflict = 2006,
   /** 操作号用过，但回执已过保留期被回收：结果未知，不能当成“没执行过”。 / Receipt retired; outcome unknown, not "never executed". */
   OperationExpired = 2007,
+  /** 生产者所有者代次已过期或未授权，旧实例被栅栏阻断。 */
+  ProducerFenced = 2008,
+  /** 水位线 CAS 冲突、连续前缀存在缺号或封代 lastSeq 小于已落盘最大序号。 */
+  ProducerWatermarkConflict = 2009,
+  /** 写入序号超出未确认准入窗口或指向未分配的未来 epoch。 */
+  ProducerWindowExceeded = 2010,
   StorageUnavailable = 3001,
   Internal = 9000,
 }
@@ -283,7 +355,33 @@ export interface DbProxyTransport {
   monotonicNowMs?(): number;
   /** 仅在宿主/服务端确认新版 Relay 契约后设为 true。 / True only after host/server relay capability verification. */
   readonly supportsOutboxRelay?: boolean;
+  /** 仅在宿主/服务端握手协商确认 `producer_watermark_v1` 能力后设为 true。 / True only after verifying `producer_watermark_v1`. */
+  readonly supportsProducerWatermark?: boolean;
   commitRecords?(write: DbProxyRecordCommit, options?: DbProxyRequestOptions): Promise<DbProxyMultiTransactionalWriteResult>;
+  openProducerStream?(
+    request: DbProxyOpenProducerStreamRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxyProducerStreamState>;
+  writeProducerMultiTransaction?(
+    request: DbProxyResolvedProducerMultiTransactionalWrite,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxyProducerMultiTransactionResult>;
+  getProducerStreamResult?(
+    request: DbProxyGetProducerStreamResultRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxyProducerStreamResult | undefined>;
+  skipProducerStreamSeq?(
+    request: DbProxySkipProducerStreamSeqRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxySkipProducerStreamSeqResult>;
+  advanceProducerWatermark?(
+    request: DbProxyAdvanceProducerWatermarkRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxyAdvanceProducerWatermarkResult>;
+  sealProducerEpoch?(
+    request: DbProxySealProducerEpochRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxySealProducerEpochResult>;
   load(record: DbProxyRecordKey, options?: DbProxyRequestOptions): Promise<DbProxySnapshotEnvelope | undefined>;
   loadMulti(
     records: readonly DbProxyRecordKey[],
@@ -386,6 +484,7 @@ export class DbProxyClient {
   /** 原子提交快照、不可变事实与事件；旧宿主必须拒绝，不能丢弃效果降级。 / Atomically commits all effects; older hosts must fail closed. */
   CommitRecords(write: DbProxyRecordCommit): Promise<DbProxyMultiTransactionalWriteResult> {
     const stable = { ...cloneMultiTransactionalWrite(write), ...CloneDbProxyCommitEffects(write) };
+    rejectReservedLegacyOperationId(stable.operationId);
     if (stable.outboxEvents.some(event => event.topic.startsWith("dbproxy.relay.v1.")) && this.transport.supportsOutboxRelay !== true) {
       throw new Error("DBProxy transport has not verified Outbox Relay support");
     }
@@ -503,6 +602,7 @@ export class DbProxyClient {
     write: DbProxyTransactionalWrite,
   ): Promise<DbProxyTransactionalWriteResult> {
     const stable = cloneTransactionalWrite(write);
+    rejectReservedLegacyOperationId(stable.operationId);
     return this.transport.applyTransaction(stable, ...this.requestOptions()).then((result) => {
       if (result.disposition !== "applied" && result.disposition !== "duplicate") {
         throw new TypeError("transaction returned an invalid disposition");
@@ -528,6 +628,7 @@ export class DbProxyClient {
       "transaction.operationId",
       MAX_IDEMPOTENCY_KEY_BYTES,
     );
+    rejectReservedLegacyOperationId(stableOperationId);
     const stableRecord = cloneRecordKey(record);
     return this.transport.loadTransaction(stableOperationId, stableRecord, ...this.requestOptions()).then((receipt) => {
       if (!receipt) return undefined;
@@ -546,6 +647,7 @@ export class DbProxyClient {
     write: DbProxyMultiTransactionalWrite,
   ): Promise<DbProxyMultiTransactionalWriteResult> {
     const stable = cloneMultiTransactionalWrite(write);
+    rejectReservedLegacyOperationId(stable.operationId);
     return this.transport.applyMultiTransaction(stable, ...this.requestOptions()).then((result) => {
       if (result.disposition !== "applied" && result.disposition !== "duplicate") {
         throw new TypeError("multiTransaction returned an invalid disposition");
@@ -577,6 +679,7 @@ export class DbProxyClient {
       "multiTransaction.operationId",
       MAX_IDEMPOTENCY_KEY_BYTES,
     );
+    rejectReservedLegacyOperationId(stableOperationId);
     const stableRecords = cloneMultiTransactionRecords(records);
     return this.transport
       .loadMultiTransaction(stableOperationId, stableRecords, ...this.requestOptions())
@@ -614,6 +717,7 @@ export class DbProxyClient {
   ): Promise<DbProxyTradeTransactionResult> {
     if (!this.transport.applyTradeTransaction) throw new Error("DBProxy transport does not support legacy trades");
     const stable = cloneTradeTransaction(transaction);
+    rejectReservedLegacyOperationId(stable.operationId);
     return this.transport.applyTradeTransaction(stable, ...this.requestOptions()).then((result) => {
       if (result.disposition !== "applied" && result.disposition !== "duplicate") {
         throw new TypeError("trade transaction returned an invalid disposition");
@@ -634,6 +738,7 @@ export class DbProxyClient {
       "tradeTransaction.operationId",
       MAX_IDEMPOTENCY_KEY_BYTES,
     );
+    rejectReservedLegacyOperationId(stableOperationId);
     const stableTradeId = requireText(tradeId, "trade.tradeId", MAX_TRADE_ID_BYTES);
     return this.transport
       .loadTradeTransaction(stableOperationId, stableTradeId, ...this.requestOptions())
@@ -646,7 +751,357 @@ export class DbProxyClient {
         return cloned;
       });
   }
+
+  /** 打开或接管生产者水位线流；服务端未协商启用 `producer_watermark_v1` 时明确拒绝。 */
+  OpenProducerStream(request: DbProxyOpenProducerStreamRequest): Promise<DbProxyProducerStreamState> {
+    if (this.transport.supportsProducerWatermark !== true || !this.transport.openProducerStream) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not verified ${DBPROXY_PRODUCER_WATERMARK_CAPABILITY} support`,
+      );
+    }
+    const stable: DbProxyOpenProducerStreamRequest = {
+      producerId: ValidateProducerId(request.producerId),
+      ownerEpoch: requirePositivePersistedInt64(request.ownerEpoch, "producer.ownerEpoch"),
+      maxUnackedWindow: request.maxUnackedWindow === undefined
+        ? undefined
+        : requireMaxUnackedWindow(request.maxUnackedWindow, "producer.maxUnackedWindow"),
+      enforcementMode: request.enforcementMode === undefined
+        ? undefined
+        : requireEnforcementMode(request.enforcementMode, "producer.enforcementMode"),
+    };
+    return this.transport.openProducerStream(stable, ...this.requestOptions()).then((state) => {
+      const cloned = cloneProducerStreamState(state);
+      if (cloned.producerId !== stable.producerId) {
+        throw new TypeError("openProducerStream producerId does not match request");
+      }
+      return cloned;
+    });
+  }
+
+  /** 在水位线流内提交多记录原子事务；自动校验/计算规范化 SHA-256 摘要并深拷贝所有缓冲区。 */
+  WriteProducerMultiTransaction(
+    request: DbProxyProducerMultiTransactionalWrite,
+  ): Promise<DbProxyProducerMultiTransactionResult> {
+    if (
+      this.transport.supportsProducerWatermark !== true
+      || !this.transport.writeProducerMultiTransaction
+    ) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not verified ${DBPROXY_PRODUCER_WATERMARK_CAPABILITY} support`,
+      );
+    }
+    const producerId = ValidateProducerId(request.producerId);
+    const ownerEpoch = requirePositivePersistedInt64(request.ownerEpoch, "producer.ownerEpoch");
+    const epoch = requirePositivePersistedInt64(request.epoch, "producer.epoch");
+    const seq = requirePositivePersistedInt64(request.seq, "producer.seq");
+    if (!Array.isArray(request.writes) || request.writes.length === 0 || request.writes.length > MAX_TRANSACTION_RECORDS) {
+      throw new RangeError(`producer.writes must contain 1..${MAX_TRANSACTION_RECORDS} records`);
+    }
+    const writes = request.writes.map(cloneMultiTransactionalRecordWrite);
+    const names = new Set(writes.map((item) => `${item.record.namespace}\u0000${item.record.key}`));
+    if (names.size !== writes.length) {
+      throw new TypeError("producer.writes cannot contain duplicate records");
+    }
+    const result = copyBytes(request.result);
+    const computed = ComputeProducerMultiTransactionDigest(writes, result).bytes;
+    const requestDigest = request.requestDigest === undefined
+      ? computed
+      : requireDigestBytes(request.requestDigest, "producer.requestDigest");
+    if (!digestsEqual(computed, requestDigest)) {
+      throw new TypeError("producer.requestDigest does not match canonical request body");
+    }
+    const expectedOperationId = FormatProducerOperationId(producerId, epoch, seq);
+    const stable: DbProxyResolvedProducerMultiTransactionalWrite = {
+      producerId,
+      ownerEpoch,
+      epoch,
+      seq,
+      requestDigest,
+      writes,
+      result,
+    };
+    return this.transport
+      .writeProducerMultiTransaction(stable, ...this.requestOptions())
+      .then((outcome) => {
+        if (!outcome || (outcome.status !== "applied" && outcome.status !== "duplicate" && outcome.status !== "skipped")) {
+          throw new TypeError("writeProducerMultiTransaction returned an invalid status");
+        }
+        const opId = requireText(outcome.operationId, "producerWrite.operationId", MAX_IDEMPOTENCY_KEY_BYTES);
+        if (opId !== expectedOperationId) {
+          throw new TypeError("writeProducerMultiTransaction operationId does not match request");
+        }
+        if (outcome.status === "skipped") {
+          return {
+            operationId: opId,
+            status: "skipped",
+            skipReason: requireSkipReason(outcome.skipReason, "producerWrite.skipReason"),
+          };
+        }
+        const records = outcome.records.map(cloneMultiTransactionRecordReceipt);
+        if (
+          records.length !== stable.writes.length
+          || new Set(records.map((item) => `${item.record.namespace}\u0000${item.record.key}`)).size !== records.length
+          || stable.writes.some((expected) => !records.some((actual) =>
+            actual.record.namespace === expected.record.namespace
+              && actual.record.key === expected.record.key
+              && actual.newRevision === expected.expectedRevision + 1n
+          ))
+        ) {
+          throw new TypeError("writeProducerMultiTransaction receipt does not match requested records");
+        }
+        return {
+          operationId: opId,
+          status: outcome.status,
+          records,
+          result: copyBytes(outcome.result),
+        };
+      });
+  }
+
+  /** 按 `(producerId, epoch, seq)` 查询同身份结果，遵循已封代次与水位线 `OPERATION_EXPIRED` 判定。 */
+  GetProducerStreamResult(
+    request: DbProxyGetProducerStreamResultRequest,
+  ): Promise<DbProxyProducerStreamResult | undefined> {
+    if (
+      this.transport.supportsProducerWatermark !== true
+      || !this.transport.getProducerStreamResult
+    ) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not verified ${DBPROXY_PRODUCER_WATERMARK_CAPABILITY} support`,
+      );
+    }
+    const stable: DbProxyGetProducerStreamResultRequest = {
+      producerId: ValidateProducerId(request.producerId),
+      epoch: requirePositivePersistedInt64(request.epoch, "producer.epoch"),
+      seq: requirePositivePersistedInt64(request.seq, "producer.seq"),
+      ownerEpoch: request.ownerEpoch === undefined
+        ? undefined
+        : requirePositivePersistedInt64(request.ownerEpoch, "producer.ownerEpoch"),
+    };
+    const expectedOperationId = FormatProducerOperationId(stable.producerId, stable.epoch, stable.seq);
+    return this.transport
+      .getProducerStreamResult(stable, ...this.requestOptions())
+      .then((record) => {
+        if (!record) return undefined;
+        const cloned = cloneProducerStreamResult(record);
+        if (
+          cloned.operationId !== expectedOperationId
+          || cloned.producerId !== stable.producerId
+          || cloned.epoch !== stable.epoch
+          || cloned.seq !== stable.seq
+        ) {
+          throw new TypeError("getProducerStreamResult identity does not match request");
+        }
+        return cloned;
+      });
+  }
+
+  /** 显式占位撤销未生效缺号；若已执行则返回原结果。 */
+  SkipProducerStreamSeq(
+    request: DbProxySkipProducerStreamSeqRequest,
+  ): Promise<DbProxySkipProducerStreamSeqResult> {
+    if (
+      this.transport.supportsProducerWatermark !== true
+      || !this.transport.skipProducerStreamSeq
+    ) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not verified ${DBPROXY_PRODUCER_WATERMARK_CAPABILITY} support`,
+      );
+    }
+    const stable: DbProxySkipProducerStreamSeqRequest = {
+      producerId: ValidateProducerId(request.producerId),
+      ownerEpoch: requirePositivePersistedInt64(request.ownerEpoch, "producer.ownerEpoch"),
+      epoch: requirePositivePersistedInt64(request.epoch, "producer.epoch"),
+      seq: requirePositivePersistedInt64(request.seq, "producer.seq"),
+      reason: requireSkipReason(request.reason, "skip.reason"),
+    };
+    const expectedOperationId = FormatProducerOperationId(stable.producerId, stable.epoch, stable.seq);
+    return this.transport
+      .skipProducerStreamSeq(stable, ...this.requestOptions())
+      .then((outcome) => {
+        if (!outcome || (outcome.status !== "skipped" && outcome.status !== "duplicate" && outcome.status !== "applied")) {
+          throw new TypeError("skipProducerStreamSeq returned an invalid status");
+        }
+        const opId = requireText(outcome.operationId, "skip.operationId", MAX_IDEMPOTENCY_KEY_BYTES);
+        if (opId !== expectedOperationId) {
+          throw new TypeError("skipProducerStreamSeq operationId does not match request");
+        }
+        if (outcome.status === "applied") {
+          const records = outcome.records.map(cloneMultiTransactionRecordReceipt);
+          if (records.length === 0 || records.length > MAX_TRANSACTION_RECORDS) {
+            throw new RangeError("skipProducerStreamSeq applied records count invalid");
+          }
+          return {
+            operationId: opId,
+            status: "applied",
+            requestDigest: requireDigestBytes(outcome.requestDigest, "skip.requestDigest"),
+            records,
+            result: copyBytes(outcome.result),
+          };
+        }
+        return {
+          operationId: opId,
+          status: outcome.status,
+          skipReason: requireSkipReason(outcome.skipReason, "skip.skipReason"),
+        };
+      });
+  }
+
+  /** CAS 推进水位线；相同参数重试返回当前已达水位。 */
+  AdvanceProducerWatermark(
+    request: DbProxyAdvanceProducerWatermarkRequest,
+  ): Promise<DbProxyAdvanceProducerWatermarkResult> {
+    if (
+      this.transport.supportsProducerWatermark !== true
+      || !this.transport.advanceProducerWatermark
+    ) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not verified ${DBPROXY_PRODUCER_WATERMARK_CAPABILITY} support`,
+      );
+    }
+    const expectedW = requireNonNegativePersistedInt64(request.expectedW, "watermark.expectedW");
+    const newW = requireNonNegativePersistedInt64(request.newW, "watermark.newW");
+    if (newW < expectedW) {
+      throw new RangeError("watermark.newW must be greater than or equal to expectedW");
+    }
+    const stable: DbProxyAdvanceProducerWatermarkRequest = {
+      producerId: ValidateProducerId(request.producerId),
+      ownerEpoch: requirePositivePersistedInt64(request.ownerEpoch, "producer.ownerEpoch"),
+      epoch: requirePositivePersistedInt64(request.epoch, "producer.epoch"),
+      expectedW,
+      newW,
+    };
+    return this.transport
+      .advanceProducerWatermark(stable, ...this.requestOptions())
+      .then((reply) => {
+        if (!reply || typeof reply.advanced !== "boolean") {
+          throw new TypeError("advanceProducerWatermark returned an invalid payload");
+        }
+        return {
+          retiredThrough: requireNonNegativePersistedInt64(reply.retiredThrough, "watermark.retiredThrough"),
+          observedRetiredThrough: requireNonNegativePersistedInt64(
+            reply.observedRetiredThrough,
+            "watermark.observedRetiredThrough",
+          ),
+          advanced: reply.advanced,
+        };
+      });
+  }
+
+  /** 确认 `1..=lastSeq` 全部终结后封存本代并更新 `sealedMaxEpoch`。 */
+  SealProducerEpoch(
+    request: DbProxySealProducerEpochRequest,
+  ): Promise<DbProxySealProducerEpochResult> {
+    if (
+      this.transport.supportsProducerWatermark !== true
+      || !this.transport.sealProducerEpoch
+    ) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not verified ${DBPROXY_PRODUCER_WATERMARK_CAPABILITY} support`,
+      );
+    }
+    const stable: DbProxySealProducerEpochRequest = {
+      producerId: ValidateProducerId(request.producerId),
+      ownerEpoch: requirePositivePersistedInt64(request.ownerEpoch, "producer.ownerEpoch"),
+      epoch: requirePositivePersistedInt64(request.epoch, "producer.epoch"),
+      lastSeq: requireNonNegativePersistedInt64(request.lastSeq, "seal.lastSeq"),
+    };
+    return this.transport
+      .sealProducerEpoch(stable, ...this.requestOptions())
+      .then((reply) => {
+        if (!reply || typeof reply.alreadySealed !== "boolean") {
+          throw new TypeError("sealProducerEpoch returned an invalid payload");
+        }
+        return {
+          sealedMaxEpoch: requirePositivePersistedInt64(reply.sealedMaxEpoch, "seal.sealedMaxEpoch"),
+          retiredThrough: requireNonNegativePersistedInt64(reply.retiredThrough, "seal.retiredThrough"),
+          alreadySealed: reply.alreadySealed,
+        };
+      });
+  }
 }
+
+function rejectReservedLegacyOperationId(operationId: string): void {
+  if (IsReservedProducerOperationId(operationId)) {
+    throw new DbProxyRemoteError(
+      DbProxyErrorCode.InvalidRequest,
+      `operationId "${operationId}" uses reserved producer watermark namespace`,
+    );
+  }
+}
+
+function cloneProducerStreamState(state: DbProxyProducerStreamState): DbProxyProducerStreamState {
+  if (!state || typeof state !== "object") {
+    throw new TypeError("producer stream state is missing");
+  }
+  return {
+    producerId: ValidateProducerId(state.producerId),
+    ownerEpoch: requirePositivePersistedInt64(state.ownerEpoch, "stream.ownerEpoch"),
+    activeEpoch: requirePositivePersistedInt64(state.activeEpoch, "stream.activeEpoch"),
+    retiredThrough: requireNonNegativePersistedInt64(state.retiredThrough, "stream.retiredThrough"),
+    observedRetiredThrough: requireNonNegativePersistedInt64(
+      state.observedRetiredThrough,
+      "stream.observedRetiredThrough",
+    ),
+    sealedMaxEpoch: requireNonNegativePersistedInt64(state.sealedMaxEpoch, "stream.sealedMaxEpoch"),
+    maxUnackedWindow: requireMaxUnackedWindow(state.maxUnackedWindow, "stream.maxUnackedWindow"),
+    enforcementMode: requireEnforcementMode(state.enforcementMode, "stream.enforcementMode"),
+    highestRecordedSeq: requireNonNegativePersistedInt64(
+      state.highestRecordedSeq,
+      "stream.highestRecordedSeq",
+    ),
+  };
+}
+
+function cloneProducerStreamResult(record: DbProxyProducerStreamResult): DbProxyProducerStreamResult {
+  if (!record || typeof record !== "object") {
+    throw new TypeError("producer stream result is invalid");
+  }
+  const operationId = requireText(record.operationId, "producerResult.operationId", MAX_IDEMPOTENCY_KEY_BYTES);
+  const producerId = ValidateProducerId(record.producerId);
+  const epoch = requirePositivePersistedInt64(record.epoch, "producerResult.epoch");
+  const seq = requirePositivePersistedInt64(record.seq, "producerResult.seq");
+  const opKind = requireText(record.opKind, "producerResult.opKind", DBPROXY_MAX_PRODUCER_ID_BYTES);
+  const requestDigest = requireDigestBytes(record.requestDigest, "producerResult.requestDigest");
+  if (record.status === "skipped") {
+    return {
+      operationId,
+      producerId,
+      epoch,
+      seq,
+      opKind,
+      requestDigest,
+      status: "skipped",
+      skipReason: requireSkipReason(record.skipReason, "producerResult.skipReason"),
+    };
+  }
+  if (record.status === "applied") {
+    const records = record.records.map(cloneMultiTransactionRecordReceipt);
+    if (records.length === 0 || records.length > MAX_TRANSACTION_RECORDS) {
+      throw new RangeError("producerResult.records count is outside protocol limits");
+    }
+    return {
+      operationId,
+      producerId,
+      epoch,
+      seq,
+      opKind,
+      requestDigest,
+      status: "applied",
+      records,
+      result: copyBytes(record.result),
+    };
+  }
+  throw new TypeError("producerResult.status is invalid");
+}
+
+void DBPROXY_PRODUCER_DIGEST_BYTES;
 
 /** 校验、复制并规范化事务效果，避免等待期间调用者修改缓冲区。 / Validates and snapshots effects before asynchronous submission. */
 export function CloneDbProxyCommitEffects(effects: DbProxyCommitEffects): DbProxyCommitEffects {

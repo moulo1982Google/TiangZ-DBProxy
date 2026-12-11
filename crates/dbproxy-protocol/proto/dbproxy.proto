@@ -7,6 +7,8 @@ enum ErrorCode {
   ERROR_CODE_INVALID_REQUEST = 1001;
   ERROR_CODE_UNAUTHORIZED = 1002;
   ERROR_CODE_PROTOCOL_MISMATCH = 1003;
+  // 服务端或当前租户后端不支持客户端请求的可选协议能力（如 producer_watermark_v1）。
+  ERROR_CODE_UNSUPPORTED_CAPABILITY = 1004;
   ERROR_CODE_REVISION_CONFLICT = 2001;
   ERROR_CODE_IDEMPOTENCY_CONFLICT = 2002;
   ERROR_CODE_OPERATION_CONFLICT = 2003;
@@ -16,6 +18,12 @@ enum ErrorCode {
   // The operation id was used, but its multi-record receipt has been retired. The outcome can no
   // longer be read or replayed; it is not "never executed".
   ERROR_CODE_OPERATION_EXPIRED = 2007;
+  // 生产者所有者代次已过期或未授权，旧实例被栅栏阻断。
+  ERROR_CODE_PRODUCER_FENCED = 2008;
+  // 水位线比较并交换冲突、连续前缀存在缺号，或封代 last_seq 小于已落盘最大序号。
+  ERROR_CODE_PRODUCER_WATERMARK_CONFLICT = 2009;
+  // 写入序号超出未确认准入窗口，或指向尚未分配的未来 epoch。
+  ERROR_CODE_PRODUCER_WINDOW_EXCEEDED = 2010;
   ERROR_CODE_STORAGE_UNAVAILABLE = 3001;
   ERROR_CODE_INTERNAL = 9000;
 }
@@ -299,6 +307,128 @@ message LoadTradeTransactionResponse {
   TradeReceipt receipt = 1;
 }
 
+enum ProducerEnforcementMode {
+  PRODUCER_ENFORCEMENT_MODE_UNSPECIFIED = 0;
+  PRODUCER_ENFORCEMENT_MODE_ENFORCE = 1;
+  PRODUCER_ENFORCEMENT_MODE_OBSERVE_ONLY = 2;
+}
+
+enum ProducerResultStatus {
+  PRODUCER_RESULT_STATUS_UNSPECIFIED = 0;
+  PRODUCER_RESULT_STATUS_APPLIED = 1;
+  PRODUCER_RESULT_STATUS_DUPLICATE = 2;
+  PRODUCER_RESULT_STATUS_SKIPPED = 3;
+}
+
+message ProducerStreamState {
+  string producer_id = 1;
+  uint64 owner_epoch = 2;
+  uint64 active_epoch = 3;
+  uint64 retired_through = 4;
+  uint64 observed_retired_through = 5;
+  uint64 sealed_max_epoch = 6;
+  uint64 max_unacked_window = 7;
+  ProducerEnforcementMode enforcement_mode = 8;
+  uint64 highest_recorded_seq = 9;
+}
+
+message OpenProducerStreamRequest {
+  string producer_id = 1;
+  uint64 owner_epoch = 2;
+  optional uint64 max_unacked_window = 3;
+  optional ProducerEnforcementMode enforcement_mode = 4;
+}
+
+message OpenProducerStreamResponse {
+  ProducerStreamState stream = 1;
+}
+
+message WriteProducerMultiTransactionRequest {
+  string producer_id = 1;
+  uint64 owner_epoch = 2;
+  uint64 epoch = 3;
+  uint64 seq = 4;
+  bytes request_digest = 5;
+  repeated TransactionalRecordWrite writes = 6;
+  bytes result = 7;
+}
+
+message WriteProducerMultiTransactionResponse {
+  string operation_id = 1;
+  ProducerResultStatus status = 2;
+  repeated MultiTransactionRecordReceipt records = 3;
+  bytes result = 4;
+  string skip_reason = 5;
+}
+
+message GetProducerStreamResultRequest {
+  string producer_id = 1;
+  uint64 epoch = 2;
+  uint64 seq = 3;
+  optional uint64 owner_epoch = 4;
+}
+
+message ProducerStreamResult {
+  string operation_id = 1;
+  string producer_id = 2;
+  uint64 epoch = 3;
+  uint64 seq = 4;
+  string op_kind = 5;
+  bytes request_digest = 6;
+  ProducerResultStatus status = 7;
+  repeated MultiTransactionRecordReceipt records = 8;
+  bytes result = 9;
+  string skip_reason = 10;
+}
+
+message GetProducerStreamResultResponse {
+  ProducerStreamResult result = 1;
+}
+
+message SkipProducerStreamSeqRequest {
+  string producer_id = 1;
+  uint64 owner_epoch = 2;
+  uint64 epoch = 3;
+  uint64 seq = 4;
+  string reason = 5;
+}
+
+message SkipProducerStreamSeqResponse {
+  string operation_id = 1;
+  ProducerResultStatus status = 2;
+  bytes request_digest = 3;
+  repeated MultiTransactionRecordReceipt records = 4;
+  bytes result = 5;
+  string skip_reason = 6;
+}
+
+message AdvanceProducerWatermarkRequest {
+  string producer_id = 1;
+  uint64 owner_epoch = 2;
+  uint64 epoch = 3;
+  uint64 expected_w = 4;
+  uint64 new_w = 5;
+}
+
+message AdvanceProducerWatermarkResponse {
+  uint64 retired_through = 1;
+  uint64 observed_retired_through = 2;
+  bool advanced = 3;
+}
+
+message SealProducerEpochRequest {
+  string producer_id = 1;
+  uint64 owner_epoch = 2;
+  uint64 epoch = 3;
+  uint64 last_seq = 4;
+}
+
+message SealProducerEpochResponse {
+  uint64 sealed_max_epoch = 1;
+  uint64 retired_through = 2;
+  bool already_sealed = 3;
+}
+
 message RequestEnvelope {
   uint64 rpc_id = 1;
   oneof body {
@@ -316,6 +446,12 @@ message RequestEnvelope {
     LoadTradeRequest load_trade = 21;
     LoadTradeTransactionRequest load_trade_transaction = 22;
     CommitRecordsRequest commit_records = 23;
+    OpenProducerStreamRequest open_producer_stream = 24;
+    WriteProducerMultiTransactionRequest write_producer_multi_transaction = 25;
+    GetProducerStreamResultRequest get_producer_stream_result = 26;
+    SkipProducerStreamSeqRequest skip_producer_stream_seq = 27;
+    AdvanceProducerWatermarkRequest advance_producer_watermark = 28;
+    SealProducerEpochRequest seal_producer_epoch = 29;
   }
 }
 
@@ -337,6 +473,12 @@ message ResponseEnvelope {
     LoadTradeResponse load_trade = 21;
     LoadTradeTransactionResponse load_trade_transaction = 22;
     ApplyMultiTransactionResponse commit_records = 23;
+    OpenProducerStreamResponse open_producer_stream = 24;
+    WriteProducerMultiTransactionResponse write_producer_multi_transaction = 25;
+    GetProducerStreamResultResponse get_producer_stream_result = 26;
+    SkipProducerStreamSeqResponse skip_producer_stream_seq = 27;
+    AdvanceProducerWatermarkResponse advance_producer_watermark = 28;
+    SealProducerEpochResponse seal_producer_epoch = 29;
   }
 }
 
@@ -345,6 +487,10 @@ message ClientHello {
   string protocol_fingerprint = 2;
   string auth_token = 3;
   string client_name = 4;
+  // 客户端声明的可选协议能力（如 "producer_watermark_v1"）。
+  repeated string capabilities = 5;
+  // 客户端要求服务端必须具备的能力；缺失时服务端在握手阶段拒绝。
+  repeated string required_capabilities = 6;
 }
 
 message ServerHello {
@@ -354,6 +500,8 @@ message ServerHello {
   RpcError error = 4;
   // Recognizes the versioned generic Outbox envelope and immutable relay routing contract.
   bool supports_outbox_relay = 5;
+  // 服务端及当前租户后端实际启用的可选协议能力列表。
+  repeated string capabilities = 6;
 }
 
 message ClientFrame {

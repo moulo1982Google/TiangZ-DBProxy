@@ -122,6 +122,8 @@ async fn connect(endpoint: &str) -> TcpStream {
             protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
             auth_token: TOKEN.to_string(),
             client_name: "multiplexing-test".to_string(),
+            capabilities: Vec::new(),
+            required_capabilities: Vec::new(),
         })),
     };
     write_message(&mut stream, &hello, DEFAULT_MAX_FRAME_BYTES)

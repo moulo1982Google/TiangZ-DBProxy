@@ -438,6 +438,8 @@ async fn protocol_fingerprint_mismatch_is_rejected_before_rpc() {
                 protocol_fingerprint: format!("{PROTOCOL_FINGERPRINT}-changed"),
                 auth_token: TOKEN.to_string(),
                 client_name: "old-client".to_string(),
+                capabilities: Vec::new(),
+                required_capabilities: Vec::new(),
             })),
         },
         DEFAULT_MAX_FRAME_BYTES,
@@ -467,6 +469,7 @@ async fn legacy_line_ending_fingerprint_is_accepted_and_echoed() {
         LEGACY_PROTOCOL_FINGERPRINT_V2,
         tiangz_dbproxy_protocol::PRE_COMMIT_PROTOCOL_FINGERPRINT_V2,
         tiangz_dbproxy_protocol::PRE_RELAY_PROTOCOL_FINGERPRINT_V2,
+        tiangz_dbproxy_protocol::PRE_PRODUCER_WATERMARK_PROTOCOL_FINGERPRINT_V2,
     ] {
         let mut stream = TcpStream::connect(&server.endpoint).await.unwrap();
         write_message(
@@ -477,6 +480,8 @@ async fn legacy_line_ending_fingerprint_is_accepted_and_echoed() {
                     protocol_fingerprint: fingerprint.to_string(),
                     auth_token: TOKEN.to_string(),
                     client_name: "legacy-line-ending-client".to_string(),
+                    capabilities: Vec::new(),
+                    required_capabilities: Vec::new(),
                 })),
             },
             DEFAULT_MAX_FRAME_BYTES,

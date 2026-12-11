@@ -172,6 +172,7 @@ async fn prepare_backend(config: &ResolvedDbProxyConfig) -> Result<BackendPair, 
             cache_negative_ttl_ms,
             cache_stale_while_revalidate_ms,
             cache_embedded_revision,
+            producer_watermark_purge_enabled: _,
         } => {
             let storage_config = StorageBackendConfig {
                 shard_count: shards,
@@ -370,6 +371,23 @@ async fn run_servers(
                     )
                     .instrument(span.clone()),
                 );
+                if config.storage.producer_watermark_purge_enabled() {
+                    workers.spawn(
+                        tiangz_dbproxy_server::run_producer_result_purge_worker(
+                            Arc::clone(&backend),
+                            id.clone().unwrap_or_else(|| "legacy".to_string()),
+                            tiangz_dbproxy_server::DEFAULT_PRODUCER_PURGE_BATCH_SIZE,
+                            Arc::clone(metrics),
+                            shutdown_rx.clone(),
+                        )
+                        .instrument(span.clone()),
+                    );
+                } else {
+                    tracing::info!(
+                        tenant = id.as_deref().unwrap_or("legacy"),
+                        "producer watermark physical purge disabled; watermark enforcement remains active"
+                    );
+                }
             } else {
                 tracing::info!(
                     tenant = id.as_deref().unwrap_or("legacy"),

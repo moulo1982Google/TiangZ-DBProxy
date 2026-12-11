@@ -119,6 +119,14 @@ mod tests {
         assert!(sql.contains("claim.operation_kind = 'multi'"));
         assert!(sql.contains("dbproxy_multi_transaction_effects"));
         assert!(
+            sql.contains("claim.operation_id NOT LIKE 'tz:ps:v1:%'"),
+            "TTL retirement must exclude reserved producer watermark namespace"
+        );
+        assert!(
+            sql.contains("dbproxy_producer_results"),
+            "TTL retirement must exclude active producer stream results"
+        );
+        assert!(
             sql.contains("claimed_at <"),
             "age must use the server-side claim time"
         );
@@ -140,6 +148,10 @@ mod tests {
         assert!(sql.contains("FOR UPDATE SKIP LOCKED"));
         assert!(sql.contains("claim.operation_kind = 'multi'"));
         assert!(sql.contains("claim.retired_at IS NOT NULL"));
+        assert!(
+            sql.contains("claim.operation_id NOT LIKE 'tz:ps:v1:%'"),
+            "retired marker purge must exclude reserved producer watermark namespace"
+        );
         assert!(
             sql.contains("retired_at <"),
             "age must use the server-side retirement time"

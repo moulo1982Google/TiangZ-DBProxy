@@ -3,6 +3,8 @@ WITH due AS MATERIALIZED (
     FROM dbproxy_operation_claims AS claim
     WHERE claim.operation_kind = 'multi'
       AND claim.retired_at IS NOT NULL
+      -- Watermark-managed producer stream claims are purged only by producer_result_purge.sql.
+      AND claim.operation_id NOT LIKE 'tz:ps:v1:%'
       -- $1 is the configured marker retention in seconds, measured from the server-side retirement time.
       AND claim.retired_at < statement_timestamp() - make_interval(secs => $1::double precision)
     ORDER BY claim.retired_at, claim.operation_id

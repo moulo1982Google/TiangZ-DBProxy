@@ -26,11 +26,16 @@ use thiserror::Error;
 mod request_budget;
 use request_budget::RequestBudget;
 use tiangz_dbproxy_core::{
-    AsyncMultiRecordTransactionStore, AsyncSnapshotStore, AsyncTradeStore, AsyncTransactionalStore,
+    AdvanceProducerWatermarkRequest, AsyncMultiRecordTransactionStore, AsyncSnapshotStore,
+    AsyncTradeStore, AsyncTransactionalStore, GetProducerStreamResultRequest,
     MultiRecordTransactionReceipt, MultiRecordTransactionalWrite,
-    MultiRecordTransactionalWriteOutcome, RecordKey, Revision, SnapshotEnvelope, SnapshotWrite,
-    SnapshotWriteOutcome, TradeEnvelope, TradeReceipt, TradeTransaction, TradeTransactionOutcome,
-    TransactionReceipt, TransactionRecordReceipt, TransactionalWrite, TransactionalWriteOutcome,
+    MultiRecordTransactionalWriteOutcome, OpenProducerStreamRequest, PRODUCER_WATERMARK_CAPABILITY,
+    ProducerEpochSealOutcome, ProducerMultiTransactionOutcome, ProducerMultiTransactionalWrite,
+    ProducerStreamResultRecord, ProducerStreamState, ProducerWatermarkAdvanceOutcome, RecordKey,
+    Revision, SealProducerEpochRequest, SkipProducerSeqOutcome, SkipProducerStreamSeqRequest,
+    SnapshotEnvelope, SnapshotWrite, SnapshotWriteOutcome, TradeEnvelope, TradeReceipt,
+    TradeTransaction, TradeTransactionOutcome, TransactionReceipt, TransactionRecordReceipt,
+    TransactionalWrite, TransactionalWriteOutcome,
 };
 use tiangz_dbproxy_protocol::{
     DEFAULT_MAX_FRAME_BYTES, MAX_AUTH_TOKEN_BYTES, MAX_BATCH_LOAD_RECORDS,
@@ -136,6 +141,9 @@ pub struct ClientConfig {
     /// 每条连接同时在途的请求上限；超出时在客户端排队。
     /// In-flight requests per connection; excess requests queue in the client.
     pub max_in_flight: usize,
+    /// 客户端要求服务端在握手阶段必须具备的可选能力列表（如 `producer_watermark_v1`）。
+    /// Optional server capabilities required at handshake (for example `producer_watermark_v1`).
+    pub required_capabilities: Vec<String>,
     pub observer: Option<Arc<dyn ClientObserver>>,
 }
 
@@ -151,6 +159,7 @@ impl fmt::Debug for ClientConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("max_in_flight", &self.max_in_flight)
+            .field("required_capabilities", &self.required_capabilities)
             .field("observer", &self.observer.as_ref().map(|_| "configured"))
             .finish()
     }
@@ -171,8 +180,19 @@ impl ClientConfig {
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(5),
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            required_capabilities: Vec::new(),
             observer: None,
         }
+    }
+
+    /// 声明握手必须具备的可选服务端能力（如 `PRODUCER_WATERMARK_CAPABILITY`）。
+    /// Requires the given optional server capability during handshake.
+    pub fn with_required_capability(mut self, capability: impl Into<String>) -> Self {
+        let capability = capability.into();
+        if !self.required_capabilities.iter().any(|c| c == &capability) {
+            self.required_capabilities.push(capability);
+        }
+        self
     }
 
     /// 设置有序的故障切换地址；第一个地址仍然是首选 Endpoint。
@@ -360,6 +380,7 @@ struct ClientConnection {
     next_rpc_id: AtomicU64,
     in_flight: Semaphore,
     max_frame_bytes: usize,
+    server_capabilities: HashSet<String>,
     reader: JoinHandle<()>,
 }
 
@@ -439,7 +460,12 @@ impl Drop for Registration<'_> {
 }
 
 impl ClientConnection {
-    fn new(stream: TcpStream, endpoint_index: usize, config: &ClientConfig) -> Self {
+    fn new(
+        stream: TcpStream,
+        endpoint_index: usize,
+        config: &ClientConfig,
+        server_capabilities: HashSet<String>,
+    ) -> Self {
         let (reader, writer) = stream.into_split();
         let shared = Arc::new(ConnectionShared::new());
         let reader = tokio::spawn(read_responses(
@@ -454,8 +480,13 @@ impl ClientConnection {
             next_rpc_id: AtomicU64::new(1),
             in_flight: Semaphore::new(config.max_in_flight),
             max_frame_bytes: config.max_frame_bytes,
+            server_capabilities,
             reader,
         }
+    }
+
+    fn supports_capability(&self, capability: &str) -> bool {
+        self.server_capabilities.contains(capability)
     }
 
     /// 发送一个请求并等待其响应；`queue_wait` 记录等待在途名额与写入权的时间。
@@ -791,6 +822,67 @@ impl DbProxyClientPool {
             .await
     }
 
+    pub fn supports_producer_watermark(&self) -> bool {
+        self.write_clients
+            .iter()
+            .chain(self.read_clients.iter())
+            .all(DbProxyClient::supports_producer_watermark)
+    }
+
+    pub async fn open_producer_stream(
+        &self,
+        request: OpenProducerStreamRequest,
+    ) -> Result<ProducerStreamState, ClientError> {
+        self.write_client_for_operation(&request.producer_id)
+            .open_producer_stream(request)
+            .await
+    }
+
+    pub async fn write_producer_multi_transaction(
+        &self,
+        request: ProducerMultiTransactionalWrite,
+    ) -> Result<ProducerMultiTransactionOutcome, ClientError> {
+        self.write_client_for_operation(&request.producer_id)
+            .write_producer_multi_transaction(request)
+            .await
+    }
+
+    pub async fn get_producer_stream_result(
+        &self,
+        request: GetProducerStreamResultRequest,
+    ) -> Result<Option<ProducerStreamResultRecord>, ClientError> {
+        self.read_client_for_operation(&request.producer_id)
+            .get_producer_stream_result(request)
+            .await
+    }
+
+    pub async fn skip_producer_stream_seq(
+        &self,
+        request: SkipProducerStreamSeqRequest,
+    ) -> Result<SkipProducerSeqOutcome, ClientError> {
+        self.write_client_for_operation(&request.producer_id)
+            .skip_producer_stream_seq(request)
+            .await
+    }
+
+    pub async fn advance_producer_watermark(
+        &self,
+        request: AdvanceProducerWatermarkRequest,
+    ) -> Result<ProducerWatermarkAdvanceOutcome, ClientError> {
+        self.write_client_for_operation(&request.producer_id)
+            .advance_producer_watermark(request)
+            .await
+    }
+
+    pub async fn seal_producer_epoch(
+        &self,
+        request: SealProducerEpochRequest,
+    ) -> Result<ProducerEpochSealOutcome, ClientError> {
+        self.write_client_for_operation(&request.producer_id)
+            .seal_producer_epoch(request)
+            .await
+    }
+
     fn client_for_operation<'a>(
         clients: &'a [DbProxyClient],
         operation_id: &str,
@@ -887,6 +979,10 @@ impl DbProxyClient {
                 "max in-flight requests is outside the supported range",
             ));
         }
+        tiangz_dbproxy_protocol::validate_capability_list(
+            &config.required_capabilities,
+            "client.required_capabilities",
+        )?;
         RequestBudget::new(config.request_timeout)?;
 
         let deadline = tokio::time::Instant::now() + attempt_timeout;
@@ -902,6 +998,8 @@ impl DbProxyClient {
                 protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
                 auth_token: config.auth_token.clone(),
                 client_name: config.client_name.clone(),
+                capabilities: vec![PRODUCER_WATERMARK_CAPABILITY.to_string()],
+                required_capabilities: config.required_capabilities.clone(),
             })),
         };
         tokio::time::timeout_at(
@@ -936,8 +1034,31 @@ impl DbProxyClient {
                 "server accepted a different protocol",
             ));
         }
+        tiangz_dbproxy_protocol::validate_capability_list(
+            &hello.capabilities,
+            "server_hello.capabilities",
+        )?;
+        let server_capabilities: HashSet<String> = hello.capabilities.into_iter().collect();
+        if let Some(missing) = config
+            .required_capabilities
+            .iter()
+            .find(|cap| !server_capabilities.contains(*cap))
+        {
+            return Err(ClientError::Remote(RemoteError {
+                code: wire::ErrorCode::UnsupportedCapability,
+                message: format!(
+                    "DBProxy server does not advertise required capability: {missing}"
+                ),
+                actual_revision: None,
+            }));
+        }
 
-        Ok(ClientConnection::new(stream, endpoint_index, config))
+        Ok(ClientConnection::new(
+            stream,
+            endpoint_index,
+            config,
+            server_capabilities,
+        ))
     }
 
     fn current(&self) -> Arc<ClientConnection> {
@@ -1046,6 +1167,7 @@ impl DbProxyClient {
                             code:
                                 wire::ErrorCode::Unauthorized
                                 | wire::ErrorCode::ProtocolMismatch
+                                | wire::ErrorCode::UnsupportedCapability
                                 | wire::ErrorCode::InvalidRequest,
                             ..
                         }),
@@ -1507,6 +1629,280 @@ impl DbProxyClient {
                     new_revision: Revision(receipt.new_revision),
                     result: receipt.result,
                 }))
+            },
+        )
+        .await
+    }
+
+    /// 返回当前已连接的服务端是否协商启用了 `producer_watermark_v1` 能力。
+    /// Returns true if the connected server advertised `producer_watermark_v1`.
+    pub fn supports_producer_watermark(&self) -> bool {
+        self.current()
+            .supports_capability(PRODUCER_WATERMARK_CAPABILITY)
+    }
+
+    fn require_producer_watermark_support(&self) -> Result<(), ClientError> {
+        if !self.supports_producer_watermark() {
+            return Err(ClientError::Remote(RemoteError {
+                code: wire::ErrorCode::UnsupportedCapability,
+                message: format!(
+                    "DBProxy server does not support capability {PRODUCER_WATERMARK_CAPABILITY}"
+                ),
+                actual_revision: None,
+            }));
+        }
+        Ok(())
+    }
+
+    /// 打开或接管生产者水位线流（按 `owner_epoch` 鉴权并持久分配/返回活动 `epoch` 与 `retired_through`）。
+    /// Opens or takes over a producer watermark stream.
+    pub async fn open_producer_stream(
+        &self,
+        request: OpenProducerStreamRequest,
+    ) -> Result<ProducerStreamState, ClientError> {
+        self.require_producer_watermark_support()?;
+        request.validate_persisted().map_err(ProtocolError::from)?;
+        let expected_producer_id = request.producer_id.clone();
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::OpenProducerStream((&request).into()),
+            move |response| {
+                let Some(wire::response_envelope::Body::OpenProducerStream(reply)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "open_producer_stream returned another response type",
+                    ));
+                };
+                let state: ProducerStreamState = reply
+                    .stream
+                    .ok_or(ClientError::UnexpectedResponse(
+                        "open_producer_stream response missing stream state",
+                    ))?
+                    .try_into()
+                    .map_err(ClientError::from)?;
+                if state.producer_id != expected_producer_id {
+                    return Err(ClientError::UnexpectedResponse(
+                        "open_producer_stream producer_id mismatch",
+                    ));
+                }
+                Ok(state)
+            },
+        )
+        .await
+    }
+
+    /// 在生产者水位线流内原子提交多记录事务，并在服务端核对规范化 `request_digest`。
+    /// Atomically writes a multi-record transaction inside a producer watermark stream.
+    pub async fn write_producer_multi_transaction(
+        &self,
+        request: ProducerMultiTransactionalWrite,
+    ) -> Result<ProducerMultiTransactionOutcome, ClientError> {
+        self.require_producer_watermark_support()?;
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        if request.writes.is_empty() || request.writes.len() > MAX_TRANSACTION_RECORDS {
+            return Err(ClientError::InvalidConfig(
+                "producer multi-record transaction size is outside the protocol limit",
+            ));
+        }
+        request.validate_persisted().map_err(ProtocolError::from)?;
+        let expected_operation_id = request.operation_id().map_err(ProtocolError::from)?;
+        let expected_revisions = request
+            .writes
+            .iter()
+            .map(|write| {
+                let next = write
+                    .expected_revision
+                    .0
+                    .checked_add(1)
+                    .ok_or(ClientError::InvalidConfig("expected revision overflow"))?;
+                Ok((write.record.clone(), Revision(next)))
+            })
+            .collect::<Result<HashMap<_, _>, ClientError>>()?;
+        let expected_result = request.result.clone();
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::WriteProducerMultiTransaction((&request).into()),
+            move |response| {
+                let Some(wire::response_envelope::Body::WriteProducerMultiTransaction(reply)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "write_producer_multi_transaction returned another response type",
+                    ));
+                };
+                let outcome: ProducerMultiTransactionOutcome =
+                    reply.try_into().map_err(ClientError::from)?;
+                match &outcome {
+                    ProducerMultiTransactionOutcome::Applied {
+                        operation_id,
+                        records,
+                        result,
+                    }
+                    | ProducerMultiTransactionOutcome::Duplicate {
+                        operation_id,
+                        records,
+                        result,
+                    } => {
+                        if operation_id != &expected_operation_id
+                            || result != &expected_result
+                            || records.len() != expected_revisions.len()
+                            || records.iter().any(|item| {
+                                expected_revisions.get(&item.record) != Some(&item.new_revision)
+                            })
+                        {
+                            return Err(ClientError::UnexpectedResponse(
+                                "write_producer_multi_transaction receipt mismatch",
+                            ));
+                        }
+                    }
+                    ProducerMultiTransactionOutcome::Skipped { operation_id, .. } => {
+                        if operation_id != &expected_operation_id {
+                            return Err(ClientError::UnexpectedResponse(
+                                "write_producer_multi_transaction skipped operation_id mismatch",
+                            ));
+                        }
+                    }
+                }
+                Ok(outcome)
+            },
+        )
+        .await
+    }
+
+    /// 按身份查询生产者流中某序号结果；已封代次或 `seq <= W` 返回 `OPERATION_EXPIRED`。
+    /// Queries one `(epoch, seq)` result in a producer stream; retired/sealed returns `OPERATION_EXPIRED`.
+    pub async fn get_producer_stream_result(
+        &self,
+        request: GetProducerStreamResultRequest,
+    ) -> Result<Option<ProducerStreamResultRecord>, ClientError> {
+        self.require_producer_watermark_support()?;
+        request.validate_persisted().map_err(ProtocolError::from)?;
+        let expected_producer_id = request.producer_id.clone();
+        let expected_epoch = request.epoch;
+        let expected_seq = request.seq;
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::GetProducerStreamResult((&request).into()),
+            move |response| {
+                let Some(wire::response_envelope::Body::GetProducerStreamResult(reply)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "get_producer_stream_result returned another response type",
+                    ));
+                };
+                let record: Option<ProducerStreamResultRecord> = reply
+                    .result
+                    .map(TryInto::try_into)
+                    .transpose()
+                    .map_err(ClientError::from)?;
+                if let Some(ref item) = record
+                    && (item.producer_id != expected_producer_id
+                        || item.epoch != expected_epoch
+                        || item.seq != expected_seq)
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "get_producer_stream_result identity mismatch",
+                    ));
+                }
+                Ok(record)
+            },
+        )
+        .await
+    }
+
+    /// 在流元数据锁下对未生效缺号占位撤销；若已执行则返回原结果。
+    /// Explicitly skips an unapplied sequence under stream lock; returns original result if already applied.
+    pub async fn skip_producer_stream_seq(
+        &self,
+        request: SkipProducerStreamSeqRequest,
+    ) -> Result<SkipProducerSeqOutcome, ClientError> {
+        self.require_producer_watermark_support()?;
+        request.validate_persisted().map_err(ProtocolError::from)?;
+        let expected_operation_id = tiangz_dbproxy_core::format_producer_operation_id(
+            &request.producer_id,
+            request.epoch,
+            request.seq,
+        )
+        .map_err(ProtocolError::from)?;
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::SkipProducerStreamSeq((&request).into()),
+            move |response| {
+                let Some(wire::response_envelope::Body::SkipProducerStreamSeq(reply)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "skip_producer_stream_seq returned another response type",
+                    ));
+                };
+                let outcome: SkipProducerSeqOutcome =
+                    reply.try_into().map_err(ClientError::from)?;
+                let actual_op_id = match &outcome {
+                    SkipProducerSeqOutcome::Skipped { operation_id, .. }
+                    | SkipProducerSeqOutcome::AlreadySkipped { operation_id, .. }
+                    | SkipProducerSeqOutcome::AlreadyApplied { operation_id, .. } => operation_id,
+                };
+                if actual_op_id != &expected_operation_id {
+                    return Err(ClientError::UnexpectedResponse(
+                        "skip_producer_stream_seq operation_id mismatch",
+                    ));
+                }
+                Ok(outcome)
+            },
+        )
+        .await
+    }
+
+    /// 核对连续前缀终态可证后以 CAS 推进水位线；相同请求重试返回当前已达水位。
+    /// Advances a producer stream watermark via CAS after verifying the contiguous terminal prefix.
+    pub async fn advance_producer_watermark(
+        &self,
+        request: AdvanceProducerWatermarkRequest,
+    ) -> Result<ProducerWatermarkAdvanceOutcome, ClientError> {
+        self.require_producer_watermark_support()?;
+        request.validate_persisted().map_err(ProtocolError::from)?;
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::AdvanceProducerWatermark((&request).into()),
+            |response| {
+                let Some(wire::response_envelope::Body::AdvanceProducerWatermark(reply)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "advance_producer_watermark returned another response type",
+                    ));
+                };
+                reply.try_into().map_err(ClientError::from)
+            },
+        )
+        .await
+    }
+
+    /// 确认 `1..=last_seq` 全部终结后封存当前代次并更新 `sealed_max_epoch`。
+    /// Seals the current epoch once `1..=last_seq` are terminal and updates `sealed_max_epoch`.
+    pub async fn seal_producer_epoch(
+        &self,
+        request: SealProducerEpochRequest,
+    ) -> Result<ProducerEpochSealOutcome, ClientError> {
+        self.require_producer_watermark_support()?;
+        request.validate_persisted().map_err(ProtocolError::from)?;
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::SealProducerEpoch((&request).into()),
+            |response| {
+                let Some(wire::response_envelope::Body::SealProducerEpoch(reply)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "seal_producer_epoch returned another response type",
+                    ));
+                };
+                reply.try_into().map_err(ClientError::from)
             },
         )
         .await
@@ -2179,7 +2575,9 @@ fn is_candidate_handshake_rejection(error: &ClientError) -> bool {
     matches!(
         error,
         ClientError::Remote(RemoteError {
-            code: wire::ErrorCode::Unauthorized | wire::ErrorCode::ProtocolMismatch,
+            code: wire::ErrorCode::Unauthorized
+                | wire::ErrorCode::ProtocolMismatch
+                | wire::ErrorCode::UnsupportedCapability,
             ..
         }) | ClientError::UnexpectedResponse(_)
     )
@@ -2192,7 +2590,8 @@ fn is_mutating_request(body: &wire::request_envelope::Body) -> bool {
         | wire::request_envelope::Body::LoadTransaction(_)
         | wire::request_envelope::Body::LoadMultiTransaction(_)
         | wire::request_envelope::Body::LoadTrade(_)
-        | wire::request_envelope::Body::LoadTradeTransaction(_) => false,
+        | wire::request_envelope::Body::LoadTradeTransaction(_)
+        | wire::request_envelope::Body::GetProducerStreamResult(_) => false,
         wire::request_envelope::Body::SaveSnapshot(_)
         | wire::request_envelope::Body::SaveMultiSnapshot(_)
         | wire::request_envelope::Body::EnqueueSnapshot(_)
@@ -2200,7 +2599,12 @@ fn is_mutating_request(body: &wire::request_envelope::Body) -> bool {
         | wire::request_envelope::Body::ApplyTransaction(_)
         | wire::request_envelope::Body::ApplyMultiTransaction(_)
         | wire::request_envelope::Body::ApplyTradeTransaction(_)
-        | wire::request_envelope::Body::CommitRecords(_) => true,
+        | wire::request_envelope::Body::CommitRecords(_)
+        | wire::request_envelope::Body::OpenProducerStream(_)
+        | wire::request_envelope::Body::WriteProducerMultiTransaction(_)
+        | wire::request_envelope::Body::SkipProducerStreamSeq(_)
+        | wire::request_envelope::Body::AdvanceProducerWatermark(_)
+        | wire::request_envelope::Body::SealProducerEpoch(_) => true,
     }
 }
 
@@ -2220,6 +2624,14 @@ fn request_operation(body: &wire::request_envelope::Body) -> &'static str {
         wire::request_envelope::Body::LoadTrade(_) => "load_trade",
         wire::request_envelope::Body::LoadTradeTransaction(_) => "load_trade_transaction",
         wire::request_envelope::Body::CommitRecords(_) => "commit_records",
+        wire::request_envelope::Body::OpenProducerStream(_) => "open_producer_stream",
+        wire::request_envelope::Body::WriteProducerMultiTransaction(_) => {
+            "write_producer_multi_transaction"
+        }
+        wire::request_envelope::Body::GetProducerStreamResult(_) => "get_producer_stream_result",
+        wire::request_envelope::Body::SkipProducerStreamSeq(_) => "skip_producer_stream_seq",
+        wire::request_envelope::Body::AdvanceProducerWatermark(_) => "advance_producer_watermark",
+        wire::request_envelope::Body::SealProducerEpoch(_) => "seal_producer_epoch",
     }
 }
 

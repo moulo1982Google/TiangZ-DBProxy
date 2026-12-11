@@ -47,11 +47,17 @@ pub(crate) enum RpcOperation {
     LoadTrade,
     LoadTradeTransaction,
     CommitRecords,
+    OpenProducerStream,
+    WriteProducerMultiTransaction,
+    GetProducerStreamResult,
+    SkipProducerStreamSeq,
+    AdvanceProducerWatermark,
+    SealProducerEpoch,
     Invalid,
 }
 
 impl RpcOperation {
-    pub(crate) const ALL: [Self; 15] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::LoadSnapshot,
         Self::LoadMultiSnapshot,
         Self::SaveSnapshot,
@@ -66,6 +72,12 @@ impl RpcOperation {
         Self::LoadTrade,
         Self::LoadTradeTransaction,
         Self::CommitRecords,
+        Self::OpenProducerStream,
+        Self::WriteProducerMultiTransaction,
+        Self::GetProducerStreamResult,
+        Self::SkipProducerStreamSeq,
+        Self::AdvanceProducerWatermark,
+        Self::SealProducerEpoch,
         Self::Invalid,
     ];
 
@@ -89,6 +101,12 @@ impl RpcOperation {
             Self::LoadTrade => "load_trade",
             Self::LoadTradeTransaction => "load_trade_transaction",
             Self::CommitRecords => "commit_records",
+            Self::OpenProducerStream => "open_producer_stream",
+            Self::WriteProducerMultiTransaction => "write_producer_multi_transaction",
+            Self::GetProducerStreamResult => "get_producer_stream_result",
+            Self::SkipProducerStreamSeq => "skip_producer_stream_seq",
+            Self::AdvanceProducerWatermark => "advance_producer_watermark",
+            Self::SealProducerEpoch => "seal_producer_epoch",
             Self::Invalid => "invalid",
         }
     }
@@ -119,6 +137,20 @@ impl RpcOperation {
             Some(wire::request_envelope::Body::LoadTradeTransaction(_)) => {
                 Self::LoadTradeTransaction
             }
+            Some(wire::request_envelope::Body::OpenProducerStream(_)) => Self::OpenProducerStream,
+            Some(wire::request_envelope::Body::WriteProducerMultiTransaction(_)) => {
+                Self::WriteProducerMultiTransaction
+            }
+            Some(wire::request_envelope::Body::GetProducerStreamResult(_)) => {
+                Self::GetProducerStreamResult
+            }
+            Some(wire::request_envelope::Body::SkipProducerStreamSeq(_)) => {
+                Self::SkipProducerStreamSeq
+            }
+            Some(wire::request_envelope::Body::AdvanceProducerWatermark(_)) => {
+                Self::AdvanceProducerWatermark
+            }
+            Some(wire::request_envelope::Body::SealProducerEpoch(_)) => Self::SealProducerEpoch,
             None => Self::Invalid,
         }
     }
@@ -144,6 +176,9 @@ impl RpcOperation {
                 request.records.len() as u64
             }
             Some(wire::request_envelope::Body::ApplyTradeTransaction(request)) => {
+                request.writes.len() as u64
+            }
+            Some(wire::request_envelope::Body::WriteProducerMultiTransaction(request)) => {
                 request.writes.len() as u64
             }
             Some(_) => 1,
@@ -189,6 +224,11 @@ impl RpcOperation {
                 .iter()
                 .map(|write| bytes(write.payload.len()))
                 .fold(bytes(request.result.len()), u64::saturating_add),
+            Some(wire::request_envelope::Body::WriteProducerMultiTransaction(request)) => request
+                .writes
+                .iter()
+                .map(|write| bytes(write.payload.len()))
+                .fold(bytes(request.result.len()), u64::saturating_add),
             Some(wire::request_envelope::Body::ApplyTradeTransaction(request)) => {
                 let transition = request
                     .transition
@@ -228,7 +268,7 @@ struct OperationMetrics {
     payload_bytes: AtomicU64,
     duration_micros: AtomicU64,
     duration_buckets: [AtomicU64; DURATION_BUCKETS_SECONDS.len()],
-    error_codes: [AtomicU64; 12],
+    error_codes: [AtomicU64; ERROR_CODE_NAMES.len()],
 }
 
 /// 指标只按固定操作名、错误码和实例维度聚合，禁止加入 RecordKey 或业务幂等ID。
@@ -245,7 +285,7 @@ pub struct DbProxyMetrics {
     rejected_connections: AtomicU64,
     connection_limit: AtomicU64,
     connection_errors: AtomicU64,
-    handshake_rejections: [AtomicU64; 3],
+    handshake_rejections: [AtomicU64; 4],
     requests_in_flight: AtomicU64,
     operations: [OperationMetrics; RpcOperation::ALL.len()],
     pub(crate) request_timings: crate::request_timing::RequestTimings,
@@ -258,6 +298,19 @@ pub struct DbProxyMetrics {
     operation_marker_purge_batches: AtomicU64,
     operation_marker_purge_deleted: AtomicU64,
     operation_marker_purge_failures: AtomicU64,
+    producer_streams_active: AtomicU64,
+    producer_max_unacked_window_width: AtomicU64,
+    producer_unacked_results: AtomicU64,
+    producer_purgeable_results: AtomicU64,
+    producer_max_watermark_stall_ms: AtomicU64,
+    producer_expired_rejections: AtomicU64,
+    producer_digest_conflicts: AtomicU64,
+    producer_fenced_rejections: AtomicU64,
+    producer_window_rejections: AtomicU64,
+    producer_observed_expired_predictions: AtomicU64,
+    producer_result_purge_batches: AtomicU64,
+    producer_result_purge_deleted: AtomicU64,
+    producer_result_purge_failures: AtomicU64,
     backlog_committed: AtomicU64,
     backlog_quarantined_polls: AtomicU64,
     backlog_quarantined_items: AtomicU64,
@@ -331,6 +384,19 @@ impl Default for DbProxyMetrics {
             operation_marker_purge_batches: AtomicU64::new(0),
             operation_marker_purge_deleted: AtomicU64::new(0),
             operation_marker_purge_failures: AtomicU64::new(0),
+            producer_streams_active: AtomicU64::new(0),
+            producer_max_unacked_window_width: AtomicU64::new(0),
+            producer_unacked_results: AtomicU64::new(0),
+            producer_purgeable_results: AtomicU64::new(0),
+            producer_max_watermark_stall_ms: AtomicU64::new(0),
+            producer_expired_rejections: AtomicU64::new(0),
+            producer_digest_conflicts: AtomicU64::new(0),
+            producer_fenced_rejections: AtomicU64::new(0),
+            producer_window_rejections: AtomicU64::new(0),
+            producer_observed_expired_predictions: AtomicU64::new(0),
+            producer_result_purge_batches: AtomicU64::new(0),
+            producer_result_purge_deleted: AtomicU64::new(0),
+            producer_result_purge_failures: AtomicU64::new(0),
             backlog_committed: AtomicU64::new(0),
             backlog_quarantined_polls: AtomicU64::new(0),
             backlog_quarantined_items: AtomicU64::new(0),
@@ -429,6 +495,66 @@ impl DbProxyMetrics {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// 更新低基数生产者水位线聚合指标（绝不包含 producer_id/operation_id 标签）。
+    /// Updates low-cardinality aggregate producer watermark gauges (never per-ID labels).
+    pub fn producer_watermark_stats_updated(
+        &self,
+        stats: tiangz_dbproxy_core::ProducerWatermarkStats,
+    ) {
+        self.producer_streams_active
+            .store(stats.stream_count, Ordering::Relaxed);
+        self.producer_max_unacked_window_width
+            .store(stats.max_unacked_window_width, Ordering::Relaxed);
+        self.producer_unacked_results
+            .store(stats.total_unacked_results, Ordering::Relaxed);
+        self.producer_purgeable_results
+            .store(stats.purgeable_results, Ordering::Relaxed);
+        self.producer_max_watermark_stall_ms
+            .store(stats.max_watermark_stall_ms, Ordering::Relaxed);
+    }
+
+    /// 记录一批已退休生产者回执清理结果；None 表示失败。
+    /// Records one bounded producer result purge batch; None indicates failure.
+    pub fn producer_result_purge_completed(&self, deleted: Option<u64>) {
+        self.producer_result_purge_batches
+            .fetch_add(1, Ordering::Relaxed);
+        match deleted {
+            Some(count) => {
+                self.producer_result_purge_deleted
+                    .fetch_add(count, Ordering::Relaxed);
+            }
+            None => {
+                self.producer_result_purge_failures
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn producer_expired_rejected(&self) {
+        self.producer_expired_rejections
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn producer_digest_conflict(&self) {
+        self.producer_digest_conflicts
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn producer_fenced_rejected(&self) {
+        self.producer_fenced_rejections
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn producer_window_rejected(&self) {
+        self.producer_window_rejections
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn producer_observed_expired_predicted(&self) {
+        self.producer_observed_expired_predictions
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// 标记业务监听和存储后端已经就绪。 / Mark the business listener and storage backend ready.
@@ -811,7 +937,7 @@ impl DbProxyMetrics {
         format!("{{\"status\":\"{status}\",\"postgresql\":\"{postgres}\",\"redis\":\"{redis}\"}}")
     }
 
-    pub(crate) fn prometheus(&self, storage_backend: &str) -> String {
+    pub fn prometheus(&self, storage_backend: &str) -> String {
         let mut output = String::with_capacity(16 * 1024);
         self.append_storage_latencies(&mut output);
         self.append_read_pool_usage(&mut output);
@@ -911,9 +1037,14 @@ impl DbProxyMetrics {
             "Rejected DBProxy handshakes by bounded reason",
             "counter",
         );
-        for (index, reason) in ["protocol_mismatch", "unauthorized", "invalid_client"]
-            .iter()
-            .enumerate()
+        for (index, reason) in [
+            "protocol_mismatch",
+            "unauthorized",
+            "invalid_client",
+            "unsupported_capability",
+        ]
+        .iter()
+        .enumerate()
         {
             writeln!(
                 output,
@@ -1230,6 +1361,97 @@ impl DbProxyMetrics {
             "counter",
             &self.operation_marker_purge_failures,
         );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_streams_active",
+            "Active producer watermark streams across this tenant",
+            "gauge",
+            &self.producer_streams_active,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_max_unacked_window_width",
+            "Maximum unacknowledged sequence window width across producer streams",
+            "gauge",
+            &self.producer_max_unacked_window_width,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_unacked_results",
+            "Total active unacknowledged producer stream results",
+            "gauge",
+            &self.producer_unacked_results,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_purgeable_results",
+            "Committed retired producer stream results eligible for bounded purge",
+            "gauge",
+            &self.producer_purgeable_results,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_max_watermark_stall_seconds",
+            "Maximum age of the oldest unacknowledged producer stream result across active streams",
+            "gauge",
+            &AtomicMilliseconds(&self.producer_max_watermark_stall_ms),
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_expired_rejections_total",
+            "Producer stream requests rejected with OPERATION_EXPIRED",
+            "counter",
+            &self.producer_expired_rejections,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_digest_conflicts_total",
+            "Producer stream writes rejected due to canonical request_digest conflict",
+            "counter",
+            &self.producer_digest_conflicts,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_fenced_rejections_total",
+            "Producer stream requests rejected due to stale or unauthorized owner_epoch",
+            "counter",
+            &self.producer_fenced_rejections,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_window_rejections_total",
+            "Producer stream requests rejected for exceeding max_unacked_window or unallocated epoch",
+            "counter",
+            &self.producer_window_rejections,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_observed_expired_predictions_total",
+            "Observe-only producer stream requests hitting predicted watermark without rejection",
+            "counter",
+            &self.producer_observed_expired_predictions,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_result_purge_batches_total",
+            "Retired producer result purge batches",
+            "counter",
+            &self.producer_result_purge_batches,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_result_purge_deleted_total",
+            "Retired producer results physically deleted",
+            "counter",
+            &self.producer_result_purge_deleted,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_result_purge_failures_total",
+            "Retired producer result purge batch failures",
+            "counter",
+            &self.producer_result_purge_failures,
+        );
         metric_header(
             &mut output,
             "dbproxy_backlog_polls_total",
@@ -1369,9 +1591,10 @@ pub(crate) enum HandshakeRejection {
     ProtocolMismatch,
     Unauthorized,
     InvalidClient,
+    UnsupportedCapability,
 }
 
-const ERROR_CODE_NAMES: [&str; 12] = [
+const ERROR_CODE_NAMES: [&str; 16] = [
     "invalid_request",
     "unauthorized",
     "protocol_mismatch",
@@ -1384,6 +1607,10 @@ const ERROR_CODE_NAMES: [&str; 12] = [
     "storage_unavailable",
     "internal",
     "operation_expired",
+    "unsupported_capability",
+    "producer_fenced",
+    "producer_watermark_conflict",
+    "producer_window_exceeded",
 ];
 
 // 顺序与 `DurableQueueMetricResult` 的判别值一致。 / Order matches `DurableQueueMetricResult`.
@@ -1470,6 +1697,10 @@ fn error_code_index(code: wire::ErrorCode) -> usize {
         wire::ErrorCode::StorageUnavailable => 9,
         wire::ErrorCode::Internal | wire::ErrorCode::Unspecified => 10,
         wire::ErrorCode::OperationExpired => 11,
+        wire::ErrorCode::UnsupportedCapability => 12,
+        wire::ErrorCode::ProducerFenced => 13,
+        wire::ErrorCode::ProducerWatermarkConflict => 14,
+        wire::ErrorCode::ProducerWindowExceeded => 15,
     }
 }
 

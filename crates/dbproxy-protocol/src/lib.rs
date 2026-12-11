@@ -10,11 +10,26 @@ use std::{collections::HashSet, io};
 use prost::Message;
 use thiserror::Error;
 use tiangz_dbproxy_core::{
-    LedgerPosting as CoreLedgerPosting, OutboxEvent as CoreOutboxEvent, RecordKey as CoreRecordKey,
-    Revision, SnapshotEnvelope as CoreSnapshotEnvelope, SnapshotWrite, StoreError,
+    AdvanceProducerWatermarkRequest as CoreAdvanceProducerWatermarkRequest,
+    GetProducerStreamResultRequest as CoreGetProducerStreamResultRequest,
+    LedgerPosting as CoreLedgerPosting, OpenProducerStreamRequest as CoreOpenProducerStreamRequest,
+    OutboxEvent as CoreOutboxEvent, PRODUCER_DIGEST_BYTES,
+    ProducerEnforcementMode as CoreProducerEnforcementMode,
+    ProducerEpochSealOutcome as CoreProducerEpochSealOutcome,
+    ProducerMultiTransactionOutcome as CoreProducerMultiTransactionOutcome,
+    ProducerMultiTransactionalWrite as CoreProducerMultiTransactionalWrite,
+    ProducerStreamResultOutcome as CoreProducerStreamResultOutcome,
+    ProducerStreamResultRecord as CoreProducerStreamResultRecord,
+    ProducerStreamState as CoreProducerStreamState,
+    ProducerWatermarkAdvanceOutcome as CoreProducerWatermarkAdvanceOutcome,
+    RecordKey as CoreRecordKey, Revision, SealProducerEpochRequest as CoreSealProducerEpochRequest,
+    SkipProducerSeqOutcome as CoreSkipProducerSeqOutcome,
+    SkipProducerStreamSeqRequest as CoreSkipProducerStreamSeqRequest,
+    SnapshotEnvelope as CoreSnapshotEnvelope, SnapshotWrite, StoreError,
     TradeEnvelope as CoreTradeEnvelope, TradeReceipt as CoreTradeReceipt,
     TradeState as CoreTradeState, TradeTransaction, TradeTransition as CoreTradeTransition,
     TransactionRecordReceipt, TransactionalRecordWrite, TransactionalWrite,
+    validate_producer_skip_reason,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -57,8 +72,14 @@ pub const PRE_AUTHORITATIVE_PROTOCOL_FINGERPRINT_V2: &str =
 pub const PRE_OPERATION_EXPIRED_PROTOCOL_FINGERPRINT_V2: &str =
     "f02678836c752cdda8a083aed7cf9320797618c620e6a3b23247e6131604021a";
 
+/// 新增生产者幂等回执水位线协议（v0.7.8）之前的精确协议指纹；旧客户端不声明能力时继续沿用既有 RPC。
+/// Exact pre-producer-watermark schema (v0.7.8); legacy clients continue using existing RPCs without capabilities.
+pub const PRE_PRODUCER_WATERMARK_PROTOCOL_FINGERPRINT_V2: &str =
+    "73f6ef61aec053466d00b7acaa90ce37b172e2cd3c6e9c365e286093ebcfe607";
+
 pub fn is_compatible_protocol_fingerprint(candidate: &str) -> bool {
     candidate == PROTOCOL_FINGERPRINT
+        || candidate == PRE_PRODUCER_WATERMARK_PROTOCOL_FINGERPRINT_V2
         || candidate == PRE_OPERATION_EXPIRED_PROTOCOL_FINGERPRINT_V2
         || candidate == LEGACY_PROTOCOL_FINGERPRINT_V2
         || candidate == PRE_COMMIT_PROTOCOL_FINGERPRINT_V2
@@ -123,6 +144,30 @@ pub const MAX_LEDGER_FIELD_BYTES: usize = 256;
 pub const MAX_OUTBOX_EVENTS: usize = 64;
 pub const MAX_OUTBOX_TOPIC_BYTES: usize = 128;
 pub const MAX_OUTBOX_PARTITION_KEY_BYTES: usize = 512;
+pub const MAX_HANDSHAKE_CAPABILITIES: usize = 16;
+pub const MAX_CAPABILITY_NAME_BYTES: usize = 64;
+
+/// 校验握手中的能力声明列表（数量上限、无 NUL、仅允许 ASCII `[A-Za-z0-9._-]`）。
+/// Validates capability lists exchanged during handshake (bounded count, NUL-free ASCII identifiers).
+pub fn validate_capability_list(
+    capabilities: &[String],
+    field: &'static str,
+) -> Result<(), ProtocolError> {
+    if capabilities.len() > MAX_HANDSHAKE_CAPABILITIES {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    for cap in capabilities {
+        if cap.is_empty()
+            || cap.len() > MAX_CAPABILITY_NAME_BYTES
+            || !cap
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(ProtocolError::InvalidField(field));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -768,6 +813,621 @@ fn validate_persisted_u64(value: u64, field: &'static str) -> Result<u64, Protoc
     Ok(value)
 }
 
+fn wire_digest(
+    bytes: Vec<u8>,
+    field: &'static str,
+) -> Result<[u8; PRODUCER_DIGEST_BYTES], ProtocolError> {
+    bytes
+        .try_into()
+        .map_err(|_| ProtocolError::InvalidField(field))
+}
+
+fn wire_record_receipts(
+    records: Vec<wire::MultiTransactionRecordReceipt>,
+    field: &'static str,
+) -> Result<Vec<TransactionRecordReceipt>, ProtocolError> {
+    if records.is_empty() || records.len() > MAX_TRANSACTION_RECORDS {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    let converted = records
+        .into_iter()
+        .map(|record| {
+            if record.new_revision == 0 {
+                return Err(ProtocolError::InvalidField(field));
+            }
+            Ok(TransactionRecordReceipt {
+                record: record
+                    .record
+                    .ok_or(ProtocolError::MissingField(field))?
+                    .try_into()?,
+                new_revision: Revision(record.new_revision),
+            })
+        })
+        .collect::<Result<Vec<_>, ProtocolError>>()?;
+    if converted
+        .iter()
+        .map(|item| &item.record)
+        .collect::<HashSet<_>>()
+        .len()
+        != converted.len()
+    {
+        return Err(ProtocolError::InvalidField(field));
+    }
+    Ok(converted)
+}
+
+fn to_wire_record_receipts(
+    records: &[TransactionRecordReceipt],
+) -> Vec<wire::MultiTransactionRecordReceipt> {
+    records
+        .iter()
+        .map(|item| wire::MultiTransactionRecordReceipt {
+            record: Some((&item.record).into()),
+            new_revision: item.new_revision.0,
+        })
+        .collect()
+}
+
+impl From<CoreProducerEnforcementMode> for wire::ProducerEnforcementMode {
+    fn from(value: CoreProducerEnforcementMode) -> Self {
+        match value {
+            CoreProducerEnforcementMode::Enforce => Self::Enforce,
+            CoreProducerEnforcementMode::ObserveOnly => Self::ObserveOnly,
+        }
+    }
+}
+
+fn core_producer_enforcement_mode(
+    value: i32,
+) -> Result<CoreProducerEnforcementMode, ProtocolError> {
+    match wire::ProducerEnforcementMode::try_from(value).ok() {
+        Some(wire::ProducerEnforcementMode::Enforce) => Ok(CoreProducerEnforcementMode::Enforce),
+        Some(wire::ProducerEnforcementMode::ObserveOnly) => {
+            Ok(CoreProducerEnforcementMode::ObserveOnly)
+        }
+        Some(wire::ProducerEnforcementMode::Unspecified) | None => {
+            Err(ProtocolError::InvalidField("producer.enforcement_mode"))
+        }
+    }
+}
+
+impl From<&CoreProducerStreamState> for wire::ProducerStreamState {
+    fn from(value: &CoreProducerStreamState) -> Self {
+        Self {
+            producer_id: value.producer_id.clone(),
+            owner_epoch: value.owner_epoch,
+            active_epoch: value.active_epoch,
+            retired_through: value.retired_through,
+            observed_retired_through: value.observed_retired_through,
+            sealed_max_epoch: value.sealed_max_epoch,
+            max_unacked_window: value.max_unacked_window,
+            enforcement_mode: wire::ProducerEnforcementMode::from(value.enforcement_mode) as i32,
+            highest_recorded_seq: value.highest_recorded_seq,
+        }
+    }
+}
+
+impl TryFrom<wire::ProducerStreamState> for CoreProducerStreamState {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::ProducerStreamState) -> Result<Self, Self::Error> {
+        tiangz_dbproxy_core::validate_producer_id(&value.producer_id)?;
+        tiangz_dbproxy_core::validate_positive_persisted_u64(
+            value.owner_epoch,
+            "producer_stream.owner_epoch",
+        )?;
+        tiangz_dbproxy_core::validate_positive_persisted_u64(
+            value.active_epoch,
+            "producer_stream.active_epoch",
+        )?;
+        validate_persisted_u64(value.retired_through, "producer_stream.retired_through")?;
+        validate_persisted_u64(
+            value.observed_retired_through,
+            "producer_stream.observed_retired_through",
+        )?;
+        validate_persisted_u64(value.sealed_max_epoch, "producer_stream.sealed_max_epoch")?;
+        tiangz_dbproxy_core::validate_max_unacked_window(value.max_unacked_window)?;
+        validate_persisted_u64(
+            value.highest_recorded_seq,
+            "producer_stream.highest_recorded_seq",
+        )?;
+        Ok(Self {
+            producer_id: value.producer_id,
+            owner_epoch: value.owner_epoch,
+            active_epoch: value.active_epoch,
+            retired_through: value.retired_through,
+            observed_retired_through: value.observed_retired_through,
+            sealed_max_epoch: value.sealed_max_epoch,
+            max_unacked_window: value.max_unacked_window,
+            enforcement_mode: core_producer_enforcement_mode(value.enforcement_mode)?,
+            highest_recorded_seq: value.highest_recorded_seq,
+        })
+    }
+}
+
+impl From<&CoreOpenProducerStreamRequest> for wire::OpenProducerStreamRequest {
+    fn from(value: &CoreOpenProducerStreamRequest) -> Self {
+        Self {
+            producer_id: value.producer_id.clone(),
+            owner_epoch: value.owner_epoch,
+            max_unacked_window: value.max_unacked_window,
+            enforcement_mode: value
+                .enforcement_mode
+                .map(|mode| wire::ProducerEnforcementMode::from(mode) as i32),
+        }
+    }
+}
+
+impl TryFrom<wire::OpenProducerStreamRequest> for CoreOpenProducerStreamRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::OpenProducerStreamRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            producer_id: value.producer_id,
+            owner_epoch: value.owner_epoch,
+            max_unacked_window: value.max_unacked_window,
+            enforcement_mode: value
+                .enforcement_mode
+                .map(core_producer_enforcement_mode)
+                .transpose()?,
+        };
+        request.validate_persisted()?;
+        Ok(request)
+    }
+}
+
+impl From<&CoreProducerMultiTransactionalWrite> for wire::WriteProducerMultiTransactionRequest {
+    fn from(value: &CoreProducerMultiTransactionalWrite) -> Self {
+        Self {
+            producer_id: value.producer_id.clone(),
+            owner_epoch: value.owner_epoch,
+            epoch: value.epoch,
+            seq: value.seq,
+            request_digest: value.request_digest.to_vec(),
+            writes: value.writes.iter().map(Into::into).collect(),
+            result: value.result.clone(),
+        }
+    }
+}
+
+impl TryFrom<wire::WriteProducerMultiTransactionRequest> for CoreProducerMultiTransactionalWrite {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::WriteProducerMultiTransactionRequest) -> Result<Self, Self::Error> {
+        if value.writes.is_empty() || value.writes.len() > MAX_TRANSACTION_RECORDS {
+            return Err(ProtocolError::InvalidField(
+                "write_producer_multi_transaction.writes",
+            ));
+        }
+        let writes = value
+            .writes
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<TransactionalRecordWrite>, _>>()?;
+        let request = Self {
+            producer_id: value.producer_id,
+            owner_epoch: value.owner_epoch,
+            epoch: value.epoch,
+            seq: value.seq,
+            request_digest: wire_digest(
+                value.request_digest,
+                "write_producer_multi_transaction.request_digest",
+            )?,
+            writes,
+            result: value.result,
+        };
+        request.validate_persisted()?;
+        Ok(request)
+    }
+}
+
+impl From<&CoreProducerMultiTransactionOutcome> for wire::WriteProducerMultiTransactionResponse {
+    fn from(value: &CoreProducerMultiTransactionOutcome) -> Self {
+        match value {
+            CoreProducerMultiTransactionOutcome::Applied {
+                operation_id,
+                records,
+                result,
+            } => Self {
+                operation_id: operation_id.clone(),
+                status: wire::ProducerResultStatus::Applied as i32,
+                records: to_wire_record_receipts(records),
+                result: result.clone(),
+                skip_reason: String::new(),
+            },
+            CoreProducerMultiTransactionOutcome::Duplicate {
+                operation_id,
+                records,
+                result,
+            } => Self {
+                operation_id: operation_id.clone(),
+                status: wire::ProducerResultStatus::Duplicate as i32,
+                records: to_wire_record_receipts(records),
+                result: result.clone(),
+                skip_reason: String::new(),
+            },
+            CoreProducerMultiTransactionOutcome::Skipped {
+                operation_id,
+                reason,
+            } => Self {
+                operation_id: operation_id.clone(),
+                status: wire::ProducerResultStatus::Skipped as i32,
+                records: Vec::new(),
+                result: Vec::new(),
+                skip_reason: reason.clone(),
+            },
+        }
+    }
+}
+
+impl TryFrom<wire::WriteProducerMultiTransactionResponse> for CoreProducerMultiTransactionOutcome {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::WriteProducerMultiTransactionResponse) -> Result<Self, Self::Error> {
+        validate_text(
+            &value.operation_id,
+            "write_producer_multi_transaction.operation_id",
+            MAX_IDEMPOTENCY_KEY_BYTES,
+        )?;
+        match wire::ProducerResultStatus::try_from(value.status).ok() {
+            Some(wire::ProducerResultStatus::Applied) => Ok(Self::Applied {
+                operation_id: value.operation_id,
+                records: wire_record_receipts(
+                    value.records,
+                    "write_producer_multi_transaction.records",
+                )?,
+                result: value.result,
+            }),
+            Some(wire::ProducerResultStatus::Duplicate) => Ok(Self::Duplicate {
+                operation_id: value.operation_id,
+                records: wire_record_receipts(
+                    value.records,
+                    "write_producer_multi_transaction.records",
+                )?,
+                result: value.result,
+            }),
+            Some(wire::ProducerResultStatus::Skipped) => {
+                validate_producer_skip_reason(&value.skip_reason)?;
+                Ok(Self::Skipped {
+                    operation_id: value.operation_id,
+                    reason: value.skip_reason,
+                })
+            }
+            Some(wire::ProducerResultStatus::Unspecified) | None => Err(
+                ProtocolError::InvalidField("write_producer_multi_transaction.status"),
+            ),
+        }
+    }
+}
+
+impl From<&CoreGetProducerStreamResultRequest> for wire::GetProducerStreamResultRequest {
+    fn from(value: &CoreGetProducerStreamResultRequest) -> Self {
+        Self {
+            producer_id: value.producer_id.clone(),
+            epoch: value.epoch,
+            seq: value.seq,
+            owner_epoch: value.owner_epoch,
+        }
+    }
+}
+
+impl TryFrom<wire::GetProducerStreamResultRequest> for CoreGetProducerStreamResultRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::GetProducerStreamResultRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            producer_id: value.producer_id,
+            epoch: value.epoch,
+            seq: value.seq,
+            owner_epoch: value.owner_epoch,
+        };
+        request.validate_persisted()?;
+        Ok(request)
+    }
+}
+
+impl From<&CoreProducerStreamResultRecord> for wire::ProducerStreamResult {
+    fn from(value: &CoreProducerStreamResultRecord) -> Self {
+        match &value.outcome {
+            CoreProducerStreamResultOutcome::Applied { records, result } => Self {
+                operation_id: value.operation_id.clone(),
+                producer_id: value.producer_id.clone(),
+                epoch: value.epoch,
+                seq: value.seq,
+                op_kind: value.op_kind.clone(),
+                request_digest: value.request_digest.to_vec(),
+                status: wire::ProducerResultStatus::Applied as i32,
+                records: to_wire_record_receipts(records),
+                result: result.clone(),
+                skip_reason: String::new(),
+            },
+            CoreProducerStreamResultOutcome::Skipped { reason } => Self {
+                operation_id: value.operation_id.clone(),
+                producer_id: value.producer_id.clone(),
+                epoch: value.epoch,
+                seq: value.seq,
+                op_kind: value.op_kind.clone(),
+                request_digest: value.request_digest.to_vec(),
+                status: wire::ProducerResultStatus::Skipped as i32,
+                records: Vec::new(),
+                result: Vec::new(),
+                skip_reason: reason.clone(),
+            },
+        }
+    }
+}
+
+impl TryFrom<wire::ProducerStreamResult> for CoreProducerStreamResultRecord {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::ProducerStreamResult) -> Result<Self, Self::Error> {
+        validate_text(
+            &value.operation_id,
+            "producer_stream_result.operation_id",
+            MAX_IDEMPOTENCY_KEY_BYTES,
+        )?;
+        tiangz_dbproxy_core::validate_producer_id(&value.producer_id)?;
+        tiangz_dbproxy_core::validate_positive_persisted_u64(
+            value.epoch,
+            "producer_stream_result.epoch",
+        )?;
+        tiangz_dbproxy_core::validate_positive_persisted_u64(
+            value.seq,
+            "producer_stream_result.seq",
+        )?;
+        validate_text(&value.op_kind, "producer_stream_result.op_kind", 64)?;
+        let request_digest = wire_digest(
+            value.request_digest,
+            "producer_stream_result.request_digest",
+        )?;
+        let outcome = match wire::ProducerResultStatus::try_from(value.status).ok() {
+            Some(wire::ProducerResultStatus::Applied) => CoreProducerStreamResultOutcome::Applied {
+                records: wire_record_receipts(value.records, "producer_stream_result.records")?,
+                result: value.result,
+            },
+            Some(wire::ProducerResultStatus::Skipped) => {
+                validate_producer_skip_reason(&value.skip_reason)?;
+                CoreProducerStreamResultOutcome::Skipped {
+                    reason: value.skip_reason,
+                }
+            }
+            _ => {
+                return Err(ProtocolError::InvalidField("producer_stream_result.status"));
+            }
+        };
+        Ok(Self {
+            operation_id: value.operation_id,
+            producer_id: value.producer_id,
+            epoch: value.epoch,
+            seq: value.seq,
+            op_kind: value.op_kind,
+            request_digest,
+            outcome,
+        })
+    }
+}
+
+impl From<&CoreSkipProducerStreamSeqRequest> for wire::SkipProducerStreamSeqRequest {
+    fn from(value: &CoreSkipProducerStreamSeqRequest) -> Self {
+        Self {
+            producer_id: value.producer_id.clone(),
+            owner_epoch: value.owner_epoch,
+            epoch: value.epoch,
+            seq: value.seq,
+            reason: value.reason.clone(),
+        }
+    }
+}
+
+impl TryFrom<wire::SkipProducerStreamSeqRequest> for CoreSkipProducerStreamSeqRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::SkipProducerStreamSeqRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            producer_id: value.producer_id,
+            owner_epoch: value.owner_epoch,
+            epoch: value.epoch,
+            seq: value.seq,
+            reason: value.reason,
+        };
+        request.validate_persisted()?;
+        Ok(request)
+    }
+}
+
+impl From<&CoreSkipProducerSeqOutcome> for wire::SkipProducerStreamSeqResponse {
+    fn from(value: &CoreSkipProducerSeqOutcome) -> Self {
+        match value {
+            CoreSkipProducerSeqOutcome::Skipped {
+                operation_id,
+                reason,
+            } => Self {
+                operation_id: operation_id.clone(),
+                status: wire::ProducerResultStatus::Skipped as i32,
+                request_digest: Vec::new(),
+                records: Vec::new(),
+                result: Vec::new(),
+                skip_reason: reason.clone(),
+            },
+            CoreSkipProducerSeqOutcome::AlreadySkipped {
+                operation_id,
+                reason,
+            } => Self {
+                operation_id: operation_id.clone(),
+                status: wire::ProducerResultStatus::Duplicate as i32,
+                request_digest: Vec::new(),
+                records: Vec::new(),
+                result: Vec::new(),
+                skip_reason: reason.clone(),
+            },
+            CoreSkipProducerSeqOutcome::AlreadyApplied {
+                operation_id,
+                request_digest,
+                records,
+                result,
+            } => Self {
+                operation_id: operation_id.clone(),
+                status: wire::ProducerResultStatus::Applied as i32,
+                request_digest: request_digest.to_vec(),
+                records: to_wire_record_receipts(records),
+                result: result.clone(),
+                skip_reason: String::new(),
+            },
+        }
+    }
+}
+
+impl TryFrom<wire::SkipProducerStreamSeqResponse> for CoreSkipProducerSeqOutcome {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::SkipProducerStreamSeqResponse) -> Result<Self, Self::Error> {
+        validate_text(
+            &value.operation_id,
+            "skip_producer_stream_seq.operation_id",
+            MAX_IDEMPOTENCY_KEY_BYTES,
+        )?;
+        match wire::ProducerResultStatus::try_from(value.status).ok() {
+            Some(wire::ProducerResultStatus::Skipped) => {
+                validate_producer_skip_reason(&value.skip_reason)?;
+                Ok(Self::Skipped {
+                    operation_id: value.operation_id,
+                    reason: value.skip_reason,
+                })
+            }
+            Some(wire::ProducerResultStatus::Duplicate) => {
+                validate_producer_skip_reason(&value.skip_reason)?;
+                Ok(Self::AlreadySkipped {
+                    operation_id: value.operation_id,
+                    reason: value.skip_reason,
+                })
+            }
+            Some(wire::ProducerResultStatus::Applied) => Ok(Self::AlreadyApplied {
+                operation_id: value.operation_id,
+                request_digest: wire_digest(
+                    value.request_digest,
+                    "skip_producer_stream_seq.request_digest",
+                )?,
+                records: wire_record_receipts(value.records, "skip_producer_stream_seq.records")?,
+                result: value.result,
+            }),
+            Some(wire::ProducerResultStatus::Unspecified) | None => Err(
+                ProtocolError::InvalidField("skip_producer_stream_seq.status"),
+            ),
+        }
+    }
+}
+
+impl From<&CoreAdvanceProducerWatermarkRequest> for wire::AdvanceProducerWatermarkRequest {
+    fn from(value: &CoreAdvanceProducerWatermarkRequest) -> Self {
+        Self {
+            producer_id: value.producer_id.clone(),
+            owner_epoch: value.owner_epoch,
+            epoch: value.epoch,
+            expected_w: value.expected_w,
+            new_w: value.new_w,
+        }
+    }
+}
+
+impl TryFrom<wire::AdvanceProducerWatermarkRequest> for CoreAdvanceProducerWatermarkRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::AdvanceProducerWatermarkRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            producer_id: value.producer_id,
+            owner_epoch: value.owner_epoch,
+            epoch: value.epoch,
+            expected_w: value.expected_w,
+            new_w: value.new_w,
+        };
+        request.validate_persisted()?;
+        Ok(request)
+    }
+}
+
+impl From<CoreProducerWatermarkAdvanceOutcome> for wire::AdvanceProducerWatermarkResponse {
+    fn from(value: CoreProducerWatermarkAdvanceOutcome) -> Self {
+        Self {
+            retired_through: value.retired_through,
+            observed_retired_through: value.observed_retired_through,
+            advanced: value.advanced,
+        }
+    }
+}
+
+impl TryFrom<wire::AdvanceProducerWatermarkResponse> for CoreProducerWatermarkAdvanceOutcome {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::AdvanceProducerWatermarkResponse) -> Result<Self, Self::Error> {
+        validate_persisted_u64(
+            value.retired_through,
+            "advance_producer_watermark.retired_through",
+        )?;
+        validate_persisted_u64(
+            value.observed_retired_through,
+            "advance_producer_watermark.observed_retired_through",
+        )?;
+        Ok(Self {
+            retired_through: value.retired_through,
+            observed_retired_through: value.observed_retired_through,
+            advanced: value.advanced,
+        })
+    }
+}
+
+impl From<&CoreSealProducerEpochRequest> for wire::SealProducerEpochRequest {
+    fn from(value: &CoreSealProducerEpochRequest) -> Self {
+        Self {
+            producer_id: value.producer_id.clone(),
+            owner_epoch: value.owner_epoch,
+            epoch: value.epoch,
+            last_seq: value.last_seq,
+        }
+    }
+}
+
+impl TryFrom<wire::SealProducerEpochRequest> for CoreSealProducerEpochRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::SealProducerEpochRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            producer_id: value.producer_id,
+            owner_epoch: value.owner_epoch,
+            epoch: value.epoch,
+            last_seq: value.last_seq,
+        };
+        request.validate_persisted()?;
+        Ok(request)
+    }
+}
+
+impl From<CoreProducerEpochSealOutcome> for wire::SealProducerEpochResponse {
+    fn from(value: CoreProducerEpochSealOutcome) -> Self {
+        Self {
+            sealed_max_epoch: value.sealed_max_epoch,
+            retired_through: value.retired_through,
+            already_sealed: value.already_sealed,
+        }
+    }
+}
+
+impl TryFrom<wire::SealProducerEpochResponse> for CoreProducerEpochSealOutcome {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::SealProducerEpochResponse) -> Result<Self, Self::Error> {
+        tiangz_dbproxy_core::validate_positive_persisted_u64(
+            value.sealed_max_epoch,
+            "seal_producer_epoch.sealed_max_epoch",
+        )?;
+        validate_persisted_u64(value.retired_through, "seal_producer_epoch.retired_through")?;
+        Ok(Self {
+            sealed_max_epoch: value.sealed_max_epoch,
+            retired_through: value.retired_through,
+            already_sealed: value.already_sealed,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,6 +1442,8 @@ mod tests {
                 protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
                 auth_token: "test-token".to_string(),
                 client_name: "protocol-test".to_string(),
+                capabilities: vec![tiangz_dbproxy_core::PRODUCER_WATERMARK_CAPABILITY.to_string()],
+                required_capabilities: Vec::new(),
             })),
         };
         write_message(&mut writer, &expected, DEFAULT_MAX_FRAME_BYTES)
@@ -813,6 +1475,9 @@ mod tests {
     #[test]
     fn protocol_fingerprint_compatibility_is_explicit_and_bounded() {
         assert!(is_compatible_protocol_fingerprint(PROTOCOL_FINGERPRINT));
+        assert!(is_compatible_protocol_fingerprint(
+            PRE_PRODUCER_WATERMARK_PROTOCOL_FINGERPRINT_V2
+        ));
         assert!(is_compatible_protocol_fingerprint(
             LEGACY_PROTOCOL_FINGERPRINT_V2
         ));
