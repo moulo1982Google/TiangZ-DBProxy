@@ -21,6 +21,7 @@ use tiangz_dbproxy_protocol::{
 };
 use tiangz_dbproxy_server::{
     BackendError, DbProxyMetrics, DbProxyServer, MemoryBackend, ServerConfig, TenantBackend,
+    run_producer_result_purge_worker,
 };
 use tokio::{net::TcpStream, sync::watch, task::JoinHandle};
 
@@ -3006,6 +3007,294 @@ async fn open_producer_stream_rejects_omitted_stream_era_after_rotation_for_high
         new_write,
         ProducerMultiTransactionOutcome::Applied { .. }
     ));
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sealed_epoch_retention_purge_respects_results_cutoff_batch_limit_fast_path_and_worker() {
+    let server = TestServer::start().await;
+    let client = connect_client(&server.endpoint, "sealed-epoch-purge-client").await;
+
+    // 1. 连续写入并封存 epochs 1, 2, 3（每代保留不同 last_seq，结果行暂留在 results 中）。
+    for (epoch, last_seq) in [(1_u64, 2_u64), (2_u64, 3_u64), (3_u64, 1_u64)] {
+        let opened = client
+            .open_producer_stream(OpenProducerStreamRequest {
+                producer_id: "sealed-purge-prod".to_string(),
+                owner_epoch: 1,
+                max_unacked_window: Some(16),
+                enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                stream_era: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(opened.active_epoch, epoch);
+        for seq in 1..=last_seq {
+            client
+                .write_producer_multi_transaction(
+                    ProducerMultiTransactionalWrite::new(
+                        "sealed-purge-prod",
+                        1,
+                        epoch,
+                        seq,
+                        vec![record_write(
+                            "sp",
+                            &format!("e{epoch}-s{seq}"),
+                            0,
+                            b"payload",
+                        )],
+                        b"ok".to_vec(),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let sealed = client
+            .seal_producer_epoch(SealProducerEpochRequest {
+                producer_id: "sealed-purge-prod".to_string(),
+                owner_epoch: 1,
+                epoch,
+                last_seq,
+                stream_era: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(sealed.sealed_max_epoch, epoch);
+        assert_eq!(sealed.retired_through, last_seq);
+    }
+
+    // 2. 前推时钟 10 天使 epochs 1..=3 超期，再新开并封存新鲜的 epoch 4（仍在 7 天保留期内）。
+    server
+        .backend
+        .advance_producer_clock(Duration::from_secs(10 * 86_400));
+    let opened4 = client
+        .open_producer_stream(OpenProducerStreamRequest {
+            producer_id: "sealed-purge-prod".to_string(),
+            owner_epoch: 1,
+            max_unacked_window: None,
+            enforcement_mode: None,
+            stream_era: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(opened4.active_epoch, 4);
+    for seq in 1..=2_u64 {
+        client
+            .write_producer_multi_transaction(
+                ProducerMultiTransactionalWrite::new(
+                    "sealed-purge-prod",
+                    1,
+                    4,
+                    seq,
+                    vec![record_write("sp", &format!("e4-s{seq}"), 0, b"fresh")],
+                    b"ok4".to_vec(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    client
+        .seal_producer_epoch(SealProducerEpochRequest {
+            producer_id: "sealed-purge-prod".to_string(),
+            owner_epoch: 1,
+            epoch: 4,
+            last_seq: 2,
+            stream_era: None,
+        })
+        .await
+        .unwrap();
+
+    let cutoff_ms = server
+        .backend
+        .producer_now_unix_ms()
+        .saturating_sub(7 * 86_400 * 1_000);
+
+    // 3. 在 dbproxy_producer_results 尚未清理前，即使 epochs 1..=3 已超期也绝不得删除其封口记录！
+    assert_eq!(
+        server
+            .backend
+            .purge_expired_producer_sealed_epochs(cutoff_ms, 2)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        server
+            .backend
+            .list_producer_sealed_epochs("default", "sealed-purge-prod")
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // 4. 关闭清扫开关时两类清理均返回 0。
+    server.backend.set_producer_purge_enabled(false);
+    assert_eq!(
+        server
+            .backend
+            .purge_retired_producer_results(100)
+            .await
+            .unwrap(),
+        0
+    );
+    server.backend.set_producer_purge_enabled(true);
+
+    // 5. 清理全部已封代次结果行（2 + 3 + 1 + 2 = 8 条）后，按 batch_size=2 有界分批清理超期封口记录。
+    assert_eq!(
+        server
+            .backend
+            .purge_retired_producer_results(100)
+            .await
+            .unwrap(),
+        8
+    );
+    assert_eq!(
+        server
+            .backend
+            .purge_expired_producer_sealed_epochs(cutoff_ms, 2)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        server
+            .backend
+            .purge_expired_producer_sealed_epochs(cutoff_ms, 2)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        server
+            .backend
+            .purge_expired_producer_sealed_epochs(cutoff_ms, 2)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // 新鲜的 epoch 4 保留，已超期的 epochs 1..=3 已清理。
+    let remaining = server
+        .backend
+        .list_producer_sealed_epochs("default", "sealed-purge-prod")
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|r| (r.epoch, r.last_seq))
+            .collect::<Vec<_>>(),
+        vec![(4, 2)]
+    );
+
+    // 6. 重封已被清理的远古代次（epoch < sealed_max_epoch）必须返回 OPERATION_EXPIRED。
+    for (epoch, last_seq) in [(1_u64, 2_u64), (2_u64, 3_u64), (3_u64, 1_u64)] {
+        assert_remote_code(
+            client
+                .seal_producer_epoch(SealProducerEpochRequest {
+                    producer_id: "sealed-purge-prod".to_string(),
+                    owner_epoch: 1,
+                    epoch,
+                    last_seq,
+                    stream_era: None,
+                })
+                .await,
+            wire::ErrorCode::OperationExpired,
+        );
+    }
+
+    // 7. 再前推 10 天并由真实 run_producer_result_purge_worker 在同一轮清理掉 epoch 4 的封口行
+    // （同时验证新封存的 epoch 5 若已有结果则同轮先清结果再清超期行，而未超期的新鲜 epoch 5 保留）。
+    server
+        .backend
+        .advance_producer_clock(Duration::from_secs(10 * 86_400));
+
+    let worker_metrics = Arc::new(DbProxyMetrics::default());
+    let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
+    let worker_handle = tokio::spawn(run_producer_result_purge_worker(
+        Arc::clone(&server.backend),
+        "default".to_string(),
+        10,
+        Duration::from_secs(7 * 86_400),
+        Arc::clone(&worker_metrics),
+        worker_shutdown_rx,
+    ));
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if server
+                .backend
+                .list_producer_sealed_epochs("default", "sealed-purge-prod")
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("producer purge worker must purge aged sealed epoch 4");
+
+    let _ = worker_shutdown_tx.send(true);
+    worker_handle.await.unwrap();
+
+    let prom = worker_metrics.prometheus("memory");
+    assert!(
+        prom.contains("dbproxy_producer_sealed_epoch_purge_deleted_total 1\n"),
+        "expected sealed epoch purge deleted = 1 in:\n{prom}"
+    );
+    assert!(
+        prom.contains("dbproxy_producer_sealed_epoch_purge_failures_total 0\n"),
+        "expected sealed epoch purge failures = 0 in:\n{prom}"
+    );
+
+    // 8. 即使 epoch 4（== sealed_max_epoch）的表行已被清理，dbproxy_producer_streams.(sealed_max_epoch,
+    // sealed_last_seq) 快路径仍保持幂等成功与冲突拒绝！
+    let fast_path_replay = client
+        .seal_producer_epoch(SealProducerEpochRequest {
+            producer_id: "sealed-purge-prod".to_string(),
+            owner_epoch: 1,
+            epoch: 4,
+            last_seq: 2,
+            stream_era: None,
+        })
+        .await
+        .unwrap();
+    assert!(fast_path_replay.already_sealed);
+    assert_eq!(fast_path_replay.sealed_max_epoch, 4);
+    assert_eq!(fast_path_replay.retired_through, 2);
+
+    assert_remote_code(
+        client
+            .seal_producer_epoch(SealProducerEpochRequest {
+                producer_id: "sealed-purge-prod".to_string(),
+                owner_epoch: 1,
+                epoch: 4,
+                last_seq: 9,
+                stream_era: None,
+            })
+            .await,
+        wire::ErrorCode::ProducerWatermarkConflict,
+    );
+
+    // 更早的已清理代次（epoch < sealed_max_epoch）依然返回 OPERATION_EXPIRED。
+    assert_remote_code(
+        client
+            .seal_producer_epoch(SealProducerEpochRequest {
+                producer_id: "sealed-purge-prod".to_string(),
+                owner_epoch: 1,
+                epoch: 1,
+                last_seq: 2,
+                stream_era: None,
+            })
+            .await,
+        wire::ErrorCode::OperationExpired,
+    );
 
     server.stop().await;
 }

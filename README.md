@@ -203,7 +203,7 @@ powershell -ExecutionPolicy Bypass -File tools/network_smoke.ps1
 
 2026-09-22 Outbox 后续：已采用少量候选优先、按组查找兜底的领取查询，无新增表或索引；九种积压分布和顺序并发通过实测，成本及剩余限制见[Outbox 查询验证](docs/acceptance/outbox-hybrid-validation-20260922.md)。普通回执保留已通过迁移 015 和独立后台任务实现；2026-09-23 起保留期可配置（`storage.receiptRetentionHours`，默认 24 小时、下限 1 小时），旧回执从升级起再保留一个保留期，见[清理与重试边界](docs/record-deletion-and-receipt-retention.md)。
 
-全库索引清单与首批修复见[索引审查](docs/acceptance/database-index-audit-20260922.md)和[实际验证](docs/acceptance/database-index-validation-20260922.md)。正常启动会检查 **28 张表主键、29 项辅助/唯一索引与 32 个快照分区主键**（包含迁移 `018`–`020` 新增表与索引，详见 [迁移 018–020 与回退限制](docs/migrations-and-downgrade.md)）；已有库也会检查，不只看迁移版本。只读巡检使用已配置的 `DBPROXY_POSTGRES_URL`：
+全库索引清单与首批修复见[索引审查](docs/acceptance/database-index-audit-20260922.md)和[实际验证](docs/acceptance/database-index-validation-20260922.md)。正常启动会检查 **28 张表主键、30 项辅助/唯一索引与 32 个快照分区主键**（包含迁移 `018`–`020` 新增表与索引，详见 [迁移 018–020 与回退限制](docs/migrations-and-downgrade.md)）；已有库也会检查，不只看迁移版本。只读巡检使用已配置的 `DBPROXY_POSTGRES_URL`：
 
 ```powershell
 cargo run -p tiangz-dbproxy-storage --example check_schema_indexes --locked

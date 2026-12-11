@@ -83,7 +83,7 @@ PostgreSQL 普通快照 `request_id` 回执至少保留配置的时长（`storag
 | `GetProducerStreamResult` | 26 | 按 `(producer_id, epoch, seq)` 查询生产者流回执（独立于 `LoadMultiTransaction`）；已封代或 `seq <= W` 返回 `OPERATION_EXPIRED` |
 | `SkipProducerStreamSeq` | 27 | 在同一流锁下显式将未生效的缺号 `seq` 占为 `SKIPPED` 终态，以解阻塞连续前缀水位线推进 |
 | `AdvanceProducerWatermark` | 28 | 核对 `(expected_w, new_w]` 全部序号已终结后以 CAS 推进 `retired_through`（或 `observe_only` 下的 `observed_retired_through`） |
-| `SealProducerEpoch` | 29 | 校验 `1..=last_seq` 全部终结且不存在 `seq > last_seq` 后封存代次，并将每代 `last_seq` 持久化到 `dbproxy_producer_sealed_epochs` |
+| `SealProducerEpoch` | 29 | 校验 `1..=last_seq` 全部终结且不存在 `seq > last_seq` 后封存代次，更新 `sealed_max_epoch / sealed_last_seq` 快路径并按代持久化到 `dbproxy_producer_sealed_epochs`（保留期满且该代结果已清后按批清理） |
 | `RotateProducerStreamEra` | 36 | 数据库从备份回档后单调递增租户权威 `stream_era`，立即隔离旧写入方，直至恢复方显式携带新 `stream_era` 重开流 |
 
 ### 跨机器租约权威（`lease_fencing_v1`，oneof 30–35）
@@ -119,7 +119,11 @@ PostgreSQL 普通快照 `request_id` 回执至少保留配置的时长（`storag
 
 - **保留命名空间与窗口上限**：生产者流按 `(tenant_id, producer_id, epoch, seq)` 唯一确定一次逻辑写入，映射为保留前缀 `tz:ps:v1:` 的操作号；非水位线旧入口（`ApplyTransaction` / `ApplyMultiTransaction` / `CommitRecords` / `ApplyTradeTransaction` 等）收到 `tz:ps:v1:` 前缀一律拒绝返回 `INVALID_REQUEST`（`1001`）。单流未确认窗口默认 `1024`，最大可配置 `65536`。
 - **灰度与不可逆升级**：支持 `observe_only` 与 `enforce` 两种模式；数据库 CHECK 约束禁止在 `retired_through > 0` 或 `sealed_max_epoch > 0` 之后退回 `observe_only`（返回 `INVALID_REQUEST`）。关闭 `storage.producerWatermarkPurgeEnabled` 只停止物理删除，绝不停止 `OPERATION_EXPIRED` 拒绝。
-- **按代持久封口记录（`dbproxy_producer_sealed_epochs`）**：封存代次时，除更新 `dbproxy_producer_streams.(sealed_max_epoch, sealed_last_seq)` 快路径外，还会将每一代的 `(tenant_id, producer_id, epoch, owner_epoch, last_seq, sealed_at)` 持久化到 `dbproxy_producer_sealed_epochs`。对任意更早的已封代次再次调用 `SealProducerEpoch` 时：携带与记录一致的 `last_seq` 返回幂等成功（`already_sealed = true`）；携带不一致的 `last_seq` 确定返回 `ProducerSealedEpochConflict`（线协议错误码 `PRODUCER_WATERMARK_CONFLICT` `2009`）。对已封代次或当前代次 `seq <= retired_through` 的迟到写入（`WriteProducerMultiTransaction`）、跳过（`SkipProducerStreamSeq`）或查询（`GetProducerStreamResult`）统一返回 `OPERATION_EXPIRED`（`2007`）。
+- **按代持久封口记录（`dbproxy_producer_sealed_epochs`）与有界保留期清理**：封存代次时，除更新 `dbproxy_producer_streams.(sealed_max_epoch, sealed_last_seq)` 永久快路径外，还会将每一代的 `(tenant_id, producer_id, epoch, owner_epoch, last_seq, sealed_at)` 持久化到 `dbproxy_producer_sealed_epochs`。该历史表按 `storage.producerSealedEpochRetentionSecs`（默认 `604800` 秒 / 7 天，范围 `3600..=315360000`）有界保留，在同一维护连接的生产者清理周期内对 `sealed_at < cutoff` 且 `dbproxy_producer_results` 中该代次已无残留结果行的记录分批 `SKIP LOCKED` 清理。重封已封代次（`epoch <= sealed_max_epoch`）语义如下：
+  - 若 `dbproxy_producer_sealed_epochs` 仍保留该代记录：携带一致 `last_seq` 返回幂等成功（`already_sealed = true`）；携带不一致 `last_seq` 确定返回 `ProducerSealedEpochConflict`（线协议错误码 `PRODUCER_WATERMARK_CONFLICT` `2009`）。
+  - 若 `epoch == sealed_max_epoch`（即使对应表行已被清理）：继续命中 `dbproxy_producer_streams.(sealed_max_epoch, sealed_last_seq)` 快路径，同 `last_seq` 幂等成功、异 `last_seq` 返回 `PRODUCER_WATERMARK_CONFLICT`（`2009`）。
+  - 若 `epoch < sealed_max_epoch` 且其表行已超保留期并被清理：确定返回 `OPERATION_EXPIRED`（`2007`），与结果表超期/退休后的语义一致。
+  - 对已封代次或当前代次 `seq <= retired_through` 的迟到写入（`WriteProducerMultiTransaction`）、跳过（`SkipProducerStreamSeq`）或查询（`GetProducerStreamResult`）统一返回 `OPERATION_EXPIRED`（`2007`）。
 - **服务端 `stream_era` 回退隔离与 `RotateProducerStreamEra`**：租户权威代次保存在 `dbproxy_producer_authorities.stream_era`（默认 `1`），每条流保存在 `dbproxy_producer_streams.stream_era`。调用 `RotateProducerStreamEra`（oneof `36`）会在 `FOR UPDATE` 下单调递增租户 `stream_era`，既有流保留旧 `stream_era` 从而立即隔离旧写入方。请求省略 `stream_era`（`None`）按 `1` 处理：未旋转（`authority_stream_era == 1`）时与旧客户端保持完全兼容；一旦旋转（`authority_stream_era >= 2`），`OpenProducerStream` 在任何 `INSERT` 或流状态变更前严格校验 `request.stream_era.unwrap_or(1) == authority_stream_era`，省略或携带过期 `stream_era` 的打开/续写（包括更高 `owner_epoch` 的既有流与备份后首次出现的新流）全部确定拒绝并返回 `PRODUCER_FENCED`（`2008`），直至恢复方核对业务基线后显式携带新 `stream_era` 重新打开流。
 - **两套回执不互查**：`WriteProducerMultiTransaction` 将事务结果编码存入 `dbproxy_producer_results`，**不会写入**旧 `dbproxy_multi_transactions` 事务头表。因此 `GetProducerStreamResult` 与旧 `LoadMultiTransaction` 属于两套独立回执集合，**彼此不跨查**；生产者流结果未知时必须通过 `GetProducerStreamResult` 或原参数重试 `WriteProducerMultiTransaction` 恢复。
 
@@ -143,8 +147,8 @@ PostgreSQL 普通快照 `request_id` 回执至少保留配置的时长（`storag
 | `TRADE_CONFLICT` (2004) | 交易版本或状态冲突 | 重新加载交易并由业务决策 |
 | `LEDGER_CONFLICT` (2005) | Posting ID 已被其他已提交操作占用 | 修交易计划；非法/不平衡请求返回 `INVALID_REQUEST` |
 | `OUTBOX_CONFLICT` (2006) | Event ID 已被其他已提交操作占用 | 修事件计划；非法事件返回 `INVALID_REQUEST` |
-| `OPERATION_EXPIRED` (2007) | ① 多记录事务操作号用过但回执已退休；② 生产者水位线写入/跳过/查询命中已封代次（`epoch <= sealed_max_epoch`）或已退休序号（`seq <= retired_through`） | 结果不可再从活跃回执重放，**不能当成没执行过**；不要换新操作号重做，按业务持久确认或权威状态核对。旧客户端不认识该码会按 `INTERNAL`（结果未知）处理 |
-| `PRODUCER_FENCED` (2008) | 生产者 `owner_epoch` 已过期（`ProducerOwnerEpochStale`），或租户权威 `stream_era` 已旋转导致旧流/省略 `stream_era` 被隔离（`ProducerStreamEraStale`） | 停止旧写入方；确认恢复基线后以更高 `owner_epoch` 及最新 `stream_era` 调用 `OpenProducerStream` |
+| `OPERATION_EXPIRED` (2007) | ① 多记录事务操作号用过但回执已退休；② 生产者水位线写入/跳过/查询命中已封代次（`epoch <= sealed_max_epoch`）或已退休序号（`seq <= retired_through`）；③ 重封已被保留期清理的更早历史已封代次（`epoch < sealed_max_epoch` 且 `dbproxy_producer_sealed_epochs` 行已清） | 结果不可再从活跃回执或历史封代记录重放，**不能当成没执行过**；不要换新操作号重做，按业务持久确认或权威状态核对。旧客户端不认识该码会按 `INTERNAL`（结果未知）处理 |
+| `PRODUCER_FENCED` (2008) | 生产者 `owner_epoch` 已过期（`ProducerOwnerEpochStale`），或租户权威 `stream_era` 已旋转导致旧流/省略 `stream_era` 被隔离（`ProducerStreamEraStale`；当前两类原因共用本错误码，拆分已登记至 [v0.8 复评遗留清单](migrations-and-downgrade.md#5-遗留与后续v08-复评登记不阻断合入)） | 停止旧写入方；确认恢复基线后以更高 `owner_epoch` 及最新 `stream_era` 调用 `OpenProducerStream` |
 | `PRODUCER_WATERMARK_CONFLICT` (2009) | 水位线 CAS 冲突（`ProducerWatermarkConflict`）、连续前缀缺号（`ProducerWatermarkGap`）、封代 `last_seq` 小于已落盘最大序号（`ProducerSealExceedsLastSeq`）或重封已封代次携带不同 `last_seq`（`ProducerSealedEpochConflict`） | 重新读取流状态/补齐缺号（重试或 `SkipProducerStreamSeq`），再按实际状态推进或封代 |
 | `PRODUCER_WINDOW_EXCEEDED` (2010) | 写入/跳过/查询序号超出未确认准入窗口（`ProducerWindowExceeded`），或指向尚未分配的未来代次（`ProducerEpochNotAllocated`） | 先推进已确认连续前缀水位线或正确打开/接管对应代次后再发新序号 |
 | `LEASE_FENCED` (2011) | 租约不存在、非 `active`、已过期，或 `authority_era` / `epoch` / `owner_instance` 不匹配（`LeaseFenced`） | 立即停止旧持有者副作用；确认所有权后重新 `AcquireLease` → `ActivateLease` 获取新凭证 |

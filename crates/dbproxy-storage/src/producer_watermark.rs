@@ -40,6 +40,18 @@ pub const DEFAULT_PRODUCER_RESULT_PURGE_BATCH_SIZE: u64 = 500;
 /// Upper bound on a single producer result purge batch.
 pub const MAX_PRODUCER_RESULT_PURGE_BATCH_SIZE: u64 = 10_000;
 
+/// 已封代次记录（`dbproxy_producer_sealed_epochs`）默认保留时长（秒；默认 7 天）。
+/// Default retention duration for `dbproxy_producer_sealed_epochs` rows (7 days).
+pub const DEFAULT_PRODUCER_SEALED_EPOCH_RETENTION_SECS: u64 = 7 * 86_400;
+
+/// 已封代次记录最小允许配置的保留时长（秒；1 小时下限）。
+/// Lower bound for configurable `dbproxy_producer_sealed_epochs` retention duration (1 hour).
+pub const MIN_PRODUCER_SEALED_EPOCH_RETENTION_SECS: u64 = 3_600;
+
+/// 已封代次记录最大允许配置的保留时长（秒；10 年上限）。
+/// Upper bound for configurable `dbproxy_producer_sealed_epochs` retention duration (10 years).
+pub const MAX_PRODUCER_SEALED_EPOCH_RETENTION_SECS: u64 = 315_360_000;
+
 /// 单次写入或查询的额外低基数观测信号（仅用于服务端指标计数）。
 /// Low-cardinality observation flags returned alongside producer stream results for metrics.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1507,6 +1519,43 @@ RETURNING GREATEST(FLOOR(EXTRACT(EPOCH FROM last_rotated_at) * 1000)::BIGINT, 0)
         u64_from_pg_i64(row.get(0), "purged_producer_results")
     }
 
+    /// 有界分批清理严格早于 `cutoff_ms`（`sealed_at < cutoff`）且已无残留 `dbproxy_producer_results`
+    /// 行的历史已封代次记录（`dbproxy_producer_sealed_epochs`）。
+    /// 与 `purge_retired_producer_results` 共用同一维护连接，`dbproxy_producer_streams.(sealed_max_epoch,
+    /// sealed_last_seq)` 快路径不受影响；被清理的更早历史代次再次调用 `seal_producer_epoch` 时返回
+    /// `OperationExpired`。
+    ///
+    /// Bounded batch purge of aged `dbproxy_producer_sealed_epochs` rows strictly older than
+    /// `cutoff_ms` (`sealed_at < cutoff`) that have no remaining `dbproxy_producer_results` rows.
+    /// Shares the same maintenance connection as `purge_retired_producer_results` and preserves the
+    /// `dbproxy_producer_streams.(sealed_max_epoch, sealed_last_seq)` fast path.
+    pub async fn purge_expired_producer_sealed_epochs(
+        &self,
+        cutoff_ms: u64,
+        limit: u64,
+    ) -> Result<u64, StorageError> {
+        let pg_cutoff_ms = pg_i64_from_u64(cutoff_ms, "cutoff_ms")?;
+        let pg_limit = validate_producer_purge_batch_size(limit)?;
+        let mut client = self
+            .client
+            .lock_for("purge_expired_producer_sealed_epochs", None, 0, None)
+            .await
+            .expect("unbounded maintenance lock");
+        client.ensure_connected().await?;
+        let transaction = client.transaction().await?;
+        transaction
+            .batch_execute("SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='100ms'")
+            .await?;
+        let row = transaction
+            .query_one(
+                include_str!("producer_sealed_epoch_purge.sql"),
+                &[&pg_cutoff_ms, &pg_limit],
+            )
+            .await?;
+        transaction.commit().await?;
+        u64_from_pg_i64(row.get(0), "purged_producer_sealed_epochs")
+    }
+
     /// 采集低基数水位线聚合统计（不含任何 `producer_id` 或 `operation_id` 标签）。
     /// Collects low-cardinality aggregate watermark stats (no `producer_id` or `operation_id` labels).
     pub async fn producer_watermark_stats(&self) -> Result<ProducerWatermarkStats, StorageError> {
@@ -1780,8 +1829,42 @@ mod tests {
             )
         );
         assert!(sql.contains("octet_length(request_digest) = 32"));
+        assert!(sql.contains("dbproxy_producer_sealed_epochs_purge_scan"));
+        assert!(sql.contains("(sealed_at, tenant_id, producer_id, epoch)"));
         assert!(sql.contains("dbproxy_producer_results_operation_id"));
         assert!(sql.contains("dbproxy_producer_results_purge_scan"));
+    }
+
+    #[test]
+    fn sealed_epoch_purge_sql_enforces_cutoff_no_results_skip_locked_and_limit() {
+        let sql = include_str!("producer_sealed_epoch_purge.sql");
+        assert!(sql.contains("WITH due AS MATERIALIZED"));
+        assert!(sql.contains("FROM dbproxy_producer_sealed_epochs AS e"));
+        assert!(sql.contains("WHERE e.sealed_at <"));
+        assert!(sql.contains("AND NOT EXISTS ("));
+        assert!(sql.contains("FROM dbproxy_producer_results AS r"));
+        assert!(sql.contains("r.tenant_id = e.tenant_id"));
+        assert!(sql.contains("r.producer_id = e.producer_id"));
+        assert!(sql.contains("r.epoch = e.epoch"));
+        assert!(sql.contains("ORDER BY e.sealed_at, e.tenant_id, e.producer_id, e.epoch"));
+        assert!(sql.contains("FOR UPDATE SKIP LOCKED"));
+        assert!(sql.contains("LIMIT $2"));
+        assert!(sql.contains("DELETE FROM dbproxy_producer_sealed_epochs AS e"));
+        assert!(sql.contains("USING due"));
+        assert!(sql.contains("SELECT COUNT(*)::BIGINT FROM deleted"));
+        let sql_body: String = sql
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !sql_body.contains("dbproxy_producer_streams"),
+            "sealed epoch purge SQL body must leave dbproxy_producer_streams fast path untouched"
+        );
+        assert!(
+            !sql_body.contains("updated_at_unix_ms"),
+            "sealed epoch purge SQL body must never use client timestamps"
+        );
     }
 
     #[test]

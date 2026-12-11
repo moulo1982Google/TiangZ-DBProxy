@@ -62,9 +62,13 @@ const TABLES: &[(&str, &str, Option<&str>)] = &[
         Some("updated_at"),
     ),
     ("dbproxy_producer_streams", "producer_watermark_state", None),
+    // 有界保留的历史封代回执表（超期且无残留结果行后按 sealed_at 分批清理）；
+    // 最新已封代次快路径由 dbproxy_producer_streams.(sealed_max_epoch, sealed_last_seq) 永久保留。
+    // Bounded-retention sealed epoch receipt history (purged by `sealed_at` once epoch results are
+    // cleared); `dbproxy_producer_streams.(sealed_max_epoch, sealed_last_seq)` keeps the fast path.
     (
         "dbproxy_producer_sealed_epochs",
-        "producer_watermark_state",
+        "producer_watermark_receipt",
         Some("sealed_at"),
     ),
     (
@@ -501,5 +505,15 @@ mod tests {
             quote_identifier("space \"; drop schema public; --"),
             "\"space \"\"; drop schema public; --\""
         );
+    }
+
+    #[test]
+    fn producer_sealed_epochs_is_classified_as_bounded_watermark_receipt_with_sealed_at_clock() {
+        let entry = TABLES
+            .iter()
+            .find(|(table, _, _)| *table == "dbproxy_producer_sealed_epochs")
+            .expect("dbproxy_producer_sealed_epochs must be registered in capacity inventory");
+        assert_eq!(entry.1, "producer_watermark_receipt");
+        assert_eq!(entry.2, Some("sealed_at"));
     }
 }

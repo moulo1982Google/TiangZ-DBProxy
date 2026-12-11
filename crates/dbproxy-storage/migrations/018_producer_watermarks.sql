@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS dbproxy_producer_results (
         REFERENCES dbproxy_producer_streams (tenant_id, producer_id)
 );
 
+CREATE INDEX IF NOT EXISTS dbproxy_producer_sealed_epochs_purge_scan
+    ON dbproxy_producer_sealed_epochs (sealed_at, tenant_id, producer_id, epoch);
+
 CREATE INDEX IF NOT EXISTS dbproxy_producer_results_operation_id
     ON dbproxy_producer_results (operation_id, tenant_id);
 

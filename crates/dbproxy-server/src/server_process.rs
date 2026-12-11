@@ -173,6 +173,7 @@ async fn prepare_backend(config: &ResolvedDbProxyConfig) -> Result<BackendPair, 
             cache_stale_while_revalidate_ms,
             cache_embedded_revision,
             producer_watermark_purge_enabled: _,
+            producer_sealed_epoch_retention_secs: _,
             producer_watermark_enabled,
             lease_fencing_enabled,
             lease_request_purge_enabled: _,
@@ -394,6 +395,9 @@ async fn run_servers(
                             Arc::clone(&backend),
                             id.clone().unwrap_or_else(|| "legacy".to_string()),
                             tiangz_dbproxy_server::DEFAULT_PRODUCER_PURGE_BATCH_SIZE,
+                            config.storage.producer_sealed_epoch_retention().expect(
+                                "a durable backend always comes from postgresRedis storage",
+                            ),
                             Arc::clone(metrics),
                             shutdown_rx.clone(),
                         )

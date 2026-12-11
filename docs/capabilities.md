@@ -354,8 +354,8 @@ outboxWorker:
 针对长周期高频多记录事务场景，迁移 `018` 与七类水位线 RPC（`OpenProducerStream`、`WriteProducerMultiTransaction`、`GetProducerStreamResult`、`SkipProducerStreamSeq`、`AdvanceProducerWatermark`、`SealProducerEpoch`、`RotateProducerStreamEra`）提供确定性的有界回执管理：
 
 - 操作号使用保留前缀 `tz:ps:v1:`（旧入口拒绝该前缀）；
-- 连续前缀终结后通过 CAS 推进 `retired_through`，再由后台维护连接分批清理合格回执（`storage.producerWatermarkPurgeEnabled`，默认 `true`）；关闭清扫开关仅停止物理删除，绝不停止 `OPERATION_EXPIRED` 拒绝；
-- `dbproxy_producer_sealed_epochs` 按代持久保存 `last_seq`：重封同一历史代次且 `last_seq` 一致返回幂等成功，不一致返回 `PRODUCER_WATERMARK_CONFLICT`（`2009`）；
+- 连续前缀终结后通过 CAS 推进 `retired_through`，再由后台维护连接分批清理合格回执与超期已封代次记录（`storage.producerWatermarkPurgeEnabled`，默认 `true`）；关闭清扫开关仅停止物理删除，绝不停止 `OPERATION_EXPIRED` 拒绝；
+- `dbproxy_producer_sealed_epochs` 按代有界保留 `last_seq`（`storage.producerSealedEpochRetentionSecs`，默认 7 天，且仅在该代 `dbproxy_producer_results` 清完后按批 `SKIP LOCKED` 清理）：保留期内重封同一历史代次且 `last_seq` 一致返回幂等成功、不一致返回 `PRODUCER_WATERMARK_CONFLICT`（`2009`）；超期被清理的更早历史代次（`epoch < sealed_max_epoch`）重封返回 `OPERATION_EXPIRED`（`2007`）；最新已封代次（`epoch == sealed_max_epoch`）始终由 `dbproxy_producer_streams.(sealed_max_epoch, sealed_last_seq)` 快路径兜底；
 - `dbproxy_producer_authorities.stream_era` 与 `RotateProducerStreamEra` 提供备份回档后的旧写入方隔离（`stream_era >= 2` 后拒绝省略或过期 `stream_era` 的打开与写入）；
 - 生产者流回执保存在 `dbproxy_producer_results`，与旧 `LoadMultiTransaction` 相互独立、**不互查**。
 
@@ -370,7 +370,7 @@ outboxWorker:
 
 ### 11.3 不可变追加事实冷热归档（迁移 `019`，存储 API 阶段）
 
-`PostgresSnapshotStore` 已落地跨冷热永久唯一索引（`dbproxy_fact_archive_index`）、五阶段冷热状态机（`open → sealed → copied → verified → detached`）、事务内二次冷副本完整性校验、受控摘除触发器及旧表 `dbproxy_append_records` 单向回填 `backfill_legacy_append_records`。当前该能力位于存储 API 层（[fact_archive.rs](../crates/dbproxy-storage/src/fact_archive.rs)），服务端 RPC、独立运维 CLI 以及 `CommitRecords` 切换至归档表归入后续里程碑；切换顺序与回退限制见 [迁移 018–020 与回退限制](migrations-and-downgrade.md)。
+`PostgresSnapshotStore` 已落地跨冷热永久唯一索引（`dbproxy_fact_archive_index`）、五阶段冷热状态机（`open → sealed → copied → verified → detached`）、事务内二次冷副本完整性校验、受控摘除触发器及旧表 `dbproxy_append_records` 单向回填 `backfill_legacy_append_records`（事务内校验至 PG 提交之间依赖冷存不可变约束与可 `reattach` 副本）。当前该能力位于存储 API 层（[fact_archive.rs](../crates/dbproxy-storage/src/fact_archive.rs)），服务端 RPC、独立运维 CLI 以及 `CommitRecords` 切换至归档表归入后续里程碑；切换顺序、回退限制与 [v0.8 复评遗留清单](migrations-and-downgrade.md#5-遗留与后续v08-复评登记不阻断合入) 见 [迁移 018–020 与回退限制](migrations-and-downgrade.md)。
 
 这套认证是内部服务令牌边界；当前协议文档明确未覆盖 TLS/mTLS、租户隔离和配额，生产网络仍应通过内网、网络策略或外部安全层保护。
 

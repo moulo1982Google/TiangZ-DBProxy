@@ -77,8 +77,10 @@ pub use postgres_request::{
     PostgresRequestConfig,
 };
 pub use producer_watermark::{
-    DEFAULT_PRODUCER_RESULT_PURGE_BATCH_SIZE, MAX_PRODUCER_RESULT_PURGE_BATCH_SIZE,
-    ProducerStreamObservation, validate_producer_purge_batch_size,
+    DEFAULT_PRODUCER_RESULT_PURGE_BATCH_SIZE, DEFAULT_PRODUCER_SEALED_EPOCH_RETENTION_SECS,
+    MAX_PRODUCER_RESULT_PURGE_BATCH_SIZE, MAX_PRODUCER_SEALED_EPOCH_RETENTION_SECS,
+    MIN_PRODUCER_SEALED_EPOCH_RETENTION_SECS, ProducerStreamObservation,
+    validate_producer_purge_batch_size,
 };
 pub use receipt_retention::{
     DEFAULT_RECEIPT_RETENTION, MAX_RECEIPT_RETENTION, MIN_RECEIPT_RETENTION,

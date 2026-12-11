@@ -1209,3 +1209,306 @@ async fn postgres_open_producer_stream_rejects_omitted_stream_era_after_rotation
         1
     );
 }
+
+#[tokio::test]
+#[ignore = "fresh isolated PG; P1-N1 bounded dbproxy_producer_sealed_epochs purge, NOT EXISTS guard, SKIP LOCKED, fast path, and OperationExpired"]
+async fn postgres_producer_sealed_epoch_retention_purge_and_ancient_seal_expiry() {
+    let tenant = "pg-watermark-sealed-purge";
+    let (mut store, maintenance, mut sql) = fixture(tenant).await;
+    store.validate_schema_indexes().await.unwrap();
+
+    // 1. 写入并封存 epochs 1, 2, 3（保留各自的结果行在 dbproxy_producer_results 中）。
+    for (epoch, last_seq) in [(1_u64, 2_u64), (2_u64, 3_u64), (3_u64, 1_u64)] {
+        let state = store
+            .open_producer_stream(
+                tenant,
+                OpenProducerStreamRequest {
+                    producer_id: "pg-sealed-purge".to_string(),
+                    owner_epoch: 1,
+                    max_unacked_window: Some(16),
+                    enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                    stream_era: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.active_epoch, epoch);
+        for seq in 1..=last_seq {
+            store
+                .write_producer_multi_transaction(
+                    tenant,
+                    ProducerMultiTransactionalWrite::new(
+                        "pg-sealed-purge",
+                        1,
+                        epoch,
+                        seq,
+                        vec![tx_write(tenant, &format!("sp-e{epoch}-s{seq}"), 0, b"v")],
+                        b"r".to_vec(),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let sealed = store
+            .seal_producer_epoch(
+                tenant,
+                SealProducerEpochRequest {
+                    producer_id: "pg-sealed-purge".to_string(),
+                    owner_epoch: 1,
+                    epoch,
+                    last_seq,
+                    stream_era: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sealed.sealed_max_epoch, epoch);
+        assert_eq!(sealed.retired_through, last_seq);
+    }
+
+    // 2. 将 epochs 1..=3 老化至 10 天前（早于 7 天保留期），再写入并封存新鲜的 epoch 4。
+    let aged_rows = sql
+        .execute(
+            "UPDATE dbproxy_producer_sealed_epochs SET sealed_at = clock_timestamp() - interval '10 days' WHERE tenant_id = $1 AND producer_id = 'pg-sealed-purge' AND epoch IN (1, 2, 3)",
+            &[&tenant],
+        )
+        .await
+        .unwrap();
+    assert_eq!(aged_rows, 3);
+
+    let opened4 = store
+        .open_producer_stream(
+            tenant,
+            OpenProducerStreamRequest {
+                producer_id: "pg-sealed-purge".to_string(),
+                owner_epoch: 1,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened4.active_epoch, 4);
+    store
+        .write_producer_multi_transaction(
+            tenant,
+            ProducerMultiTransactionalWrite::new(
+                "pg-sealed-purge",
+                1,
+                4,
+                1,
+                vec![tx_write(tenant, "sp-e4-s1", 0, b"fresh")],
+                b"r4".to_vec(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    store
+        .seal_producer_epoch(
+            tenant,
+            SealProducerEpochRequest {
+                producer_id: "pg-sealed-purge".to_string(),
+                owner_epoch: 1,
+                epoch: 4,
+                last_seq: 1,
+                stream_era: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 采样 PG 服务器当前时钟并计算 7 天保留截止点。
+    let pg_now_ms: i64 = sql
+        .query_one(
+            "SELECT GREATEST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT, 0)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let cutoff_ms = (pg_now_ms as u64).saturating_sub(7 * 86_400 * 1_000);
+
+    // 3. 在 dbproxy_producer_results 仍存在时，超期的 epochs 1..=3 绝不得被提前清理。
+    assert_eq!(
+        maintenance
+            .purge_expired_producer_sealed_epochs(cutoff_ms, 2)
+            .await
+            .unwrap(),
+        0,
+        "aged sealed epochs must not be purged while dbproxy_producer_results rows still exist"
+    );
+    assert_eq!(
+        store
+            .list_producer_sealed_epochs(tenant, "pg-sealed-purge")
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // 4. 排空所有已退休生产者结果行，核验本流在 dbproxy_producer_results 中剩余 0 行。
+    loop {
+        if maintenance
+            .purge_retired_producer_results(100)
+            .await
+            .unwrap()
+            == 0
+        {
+            break;
+        }
+    }
+    let remaining_results: i64 = sql
+        .query_one(
+            "SELECT count(*) FROM dbproxy_producer_results WHERE tenant_id = $1 AND producer_id = 'pg-sealed-purge'",
+            &[&tenant],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(remaining_results, 0);
+
+    // 5. 并发锁行验证 FOR UPDATE SKIP LOCKED：锁住 epoch 1 时，LIMIT 1 跳过 epoch 1 删除另一条超期行。
+    {
+        let locker = sql.transaction().await.unwrap();
+        let locked_epoch: i64 = locker
+            .query_one(
+                "SELECT epoch FROM dbproxy_producer_sealed_epochs WHERE tenant_id = $1 AND producer_id = 'pg-sealed-purge' AND epoch = 1 FOR UPDATE",
+                &[&tenant],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(locked_epoch, 1);
+
+        let skipped_batch = maintenance
+            .purge_expired_producer_sealed_epochs(cutoff_ms, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            skipped_batch, 1,
+            "SKIP LOCKED must skip locked epoch 1 and delete 1 unlocked aged row"
+        );
+        locker.rollback().await.unwrap();
+    }
+
+    // 释放锁后继续以有界批次清理余下 2 条超期行（batch_size=2 -> 2, 0），新鲜 epoch 4 保持完好。
+    assert_eq!(
+        maintenance
+            .purge_expired_producer_sealed_epochs(cutoff_ms, 2)
+            .await
+            .unwrap(),
+        2,
+        "bounded purge batch must delete remaining 2 aged sealed epochs"
+    );
+    assert_eq!(
+        maintenance
+            .purge_expired_producer_sealed_epochs(cutoff_ms, 2)
+            .await
+            .unwrap(),
+        0,
+        "fresh epoch 4 within retention must not be purged"
+    );
+
+    let remaining_epochs = store
+        .list_producer_sealed_epochs(tenant, "pg-sealed-purge")
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining_epochs
+            .iter()
+            .map(|r| (r.epoch, r.last_seq))
+            .collect::<Vec<_>>(),
+        vec![(4, 1)]
+    );
+
+    // 6. 重封已被清理的远古代次（epoch < sealed_max_epoch）返回 OperationExpired。
+    for (epoch, last_seq) in [(1_u64, 2_u64), (2_u64, 3_u64), (3_u64, 1_u64)] {
+        let expired = store
+            .seal_producer_epoch(
+                tenant,
+                SealProducerEpochRequest {
+                    producer_id: "pg-sealed-purge".to_string(),
+                    owner_epoch: 1,
+                    epoch,
+                    last_seq,
+                    stream_era: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                expired,
+                Err(StorageError::Core(StoreError::OperationExpired { .. }))
+            ),
+            "expected OperationExpired for purged ancient epoch {epoch}, got {expired:?}"
+        );
+    }
+
+    // 7. 老化并清理最新已封代次 epoch 4（== sealed_max_epoch）的表行后，快路径仍保证幂等成功与冲突拒绝。
+    let aged_latest = sql
+        .execute(
+            "UPDATE dbproxy_producer_sealed_epochs SET sealed_at = clock_timestamp() - interval '10 days' WHERE tenant_id = $1 AND producer_id = 'pg-sealed-purge' AND epoch = 4",
+            &[&tenant],
+        )
+        .await
+        .unwrap();
+    assert_eq!(aged_latest, 1);
+    assert_eq!(
+        maintenance
+            .purge_expired_producer_sealed_epochs(cutoff_ms, 2)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .list_producer_sealed_epochs(tenant, "pg-sealed-purge")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let fast_path = store
+        .seal_producer_epoch(
+            tenant,
+            SealProducerEpochRequest {
+                producer_id: "pg-sealed-purge".to_string(),
+                owner_epoch: 1,
+                epoch: 4,
+                last_seq: 1,
+                stream_era: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(fast_path.already_sealed);
+    assert_eq!(fast_path.sealed_max_epoch, 4);
+    assert_eq!(fast_path.retired_through, 1);
+
+    let fast_path_conflict = store
+        .seal_producer_epoch(
+            tenant,
+            SealProducerEpochRequest {
+                producer_id: "pg-sealed-purge".to_string(),
+                owner_epoch: 1,
+                epoch: 4,
+                last_seq: 9,
+                stream_era: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        fast_path_conflict,
+        Err(StorageError::Core(
+            StoreError::ProducerSealedEpochConflict {
+                epoch: 4,
+                requested_last_seq: 9,
+                sealed_last_seq: 1,
+                ..
+            }
+        ))
+    ));
+}

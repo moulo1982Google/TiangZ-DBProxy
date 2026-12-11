@@ -202,6 +202,12 @@ const SECONDARY: &[RequiredIndex] = &[
         unique: true,
         predicate: "",
     },
+    index(
+        "dbproxy_producer_sealed_epochs",
+        "dbproxy_producer_sealed_epochs_purge_scan",
+        &["sealed_at", "tenant_id", "producer_id", "epoch"],
+        "",
+    ),
     RequiredIndex {
         table: "dbproxy_producer_results",
         name: Some("dbproxy_producer_results_tenant_operation_id_key"),

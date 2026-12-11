@@ -3,7 +3,7 @@ use std::{
     hash::{Hash, Hasher},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -35,7 +35,7 @@ use tiangz_dbproxy_storage::{ProducerStreamObservation, validate_producer_purge_
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
-    BackendError, DbProxyBackend,
+    BackendError, DbProxyBackend, ProducerWatermarkPurger,
     lease_authority::{
         LeaseRequestPurger, MemoryLeaseSnapshot, MemoryLeaseStore, normalize_write_fences,
         require_lease_fencing_enabled,
@@ -172,6 +172,7 @@ pub struct MemoryDurableSnapshot {
     producer_operation_claims: Vec<String>,
     producer_watermark_enabled: bool,
     producer_purge_enabled: bool,
+    producer_clock_advance_ms: u64,
     lease_fencing_enabled: bool,
     lease_snapshot: MemoryLeaseSnapshot,
 }
@@ -312,6 +313,7 @@ pub struct MemoryBackend {
     producer_state: Arc<Mutex<MemoryProducerState>>,
     producer_watermark_enabled: bool,
     producer_purge_enabled: AtomicBool,
+    producer_clock_advance_ms: AtomicU64,
     lease_store: Arc<MemoryLeaseStore>,
     lease_fencing_enabled: bool,
 }
@@ -402,6 +404,7 @@ impl MemoryBackend {
             producer_state: Arc::new(Mutex::new(MemoryProducerState::default())),
             producer_watermark_enabled,
             producer_purge_enabled: AtomicBool::new(true),
+            producer_clock_advance_ms: AtomicU64::new(0),
             lease_store: Arc::new(MemoryLeaseStore::new()),
             lease_fencing_enabled: false,
         })
@@ -416,6 +419,22 @@ impl MemoryBackend {
 
     pub fn is_producer_purge_enabled(&self) -> bool {
         self.producer_purge_enabled.load(Ordering::Acquire)
+    }
+
+    /// 返回内存后端生产者时钟（Unix 毫秒，含测试前推偏移，单调非负）。
+    /// Returns the memory backend producer clock in Unix milliseconds (with test advance offset).
+    pub fn producer_now_unix_ms(&self) -> u64 {
+        memory_now_unix_ms()
+            .saturating_add(self.producer_clock_advance_ms.load(Ordering::Acquire))
+            .min(i64::MAX as u64)
+    }
+
+    /// 确定性前推内存后端生产者时钟（用于已封代次保留期清理回归测试）。
+    /// Deterministically advances the producer clock for sealed epoch retention purge tests.
+    pub fn advance_producer_clock(&self, delta: Duration) {
+        let delta_ms = delta.as_millis().min(u128::from(i64::MAX as u64)) as u64;
+        self.producer_clock_advance_ms
+            .fetch_add(delta_ms, Ordering::AcqRel);
     }
 
     /// 有界分批清理已提交水位线 `seq <= W` 或已封代次 `epoch <= sealed_max_epoch` 的合格回执。
@@ -467,6 +486,65 @@ impl MemoryBackend {
             receipts.operation_kinds.remove(op_id);
         }
         Ok(removed_ops.len() as u64)
+    }
+
+    /// 有界分批清理严格早于 `cutoff_ms`（`sealed_at_unix_ms < cutoff_ms`）且已无残留结果行的
+    /// 已封代次记录（`sealed_epochs`），与 PostgreSQL `producer_sealed_epoch_purge.sql` 同构；
+    /// 保留 `sealed_max_epoch / sealed_last_seq` 快路径不受影响。
+    ///
+    /// Bounded batch purge of `sealed_epochs` entries strictly older than `cutoff_ms` that have no
+    /// remaining `results` rows for `(producer_id, epoch)`, matching PG `producer_sealed_epoch_purge.sql`.
+    pub async fn purge_expired_producer_sealed_epochs(
+        &self,
+        cutoff_ms: u64,
+        limit: u64,
+    ) -> Result<u64, BackendError> {
+        if i64::try_from(cutoff_ms).is_err() {
+            return Err(StoreError::InvalidField("cutoff_ms").into());
+        }
+        let limit = validate_producer_purge_batch_size(limit)? as usize;
+        if !self.is_producer_purge_enabled() {
+            return Ok(0);
+        }
+        let mut state = self.producer_state.lock().await;
+        let mut due: Vec<(u64, String, String, u64)> = Vec::new();
+        for ((tenant_id, producer_id), stream) in &state.streams {
+            for (&epoch, record) in &stream.sealed_epochs {
+                if record.sealed_at_unix_ms >= cutoff_ms {
+                    continue;
+                }
+                let has_results = stream
+                    .results
+                    .range((epoch, 0)..=(epoch, u64::MAX))
+                    .next()
+                    .is_some();
+                if !has_results {
+                    due.push((
+                        record.sealed_at_unix_ms,
+                        tenant_id.clone(),
+                        producer_id.clone(),
+                        epoch,
+                    ));
+                }
+            }
+        }
+        due.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
+                .then_with(|| left.3.cmp(&right.3))
+        });
+        due.truncate(limit);
+        let mut removed = 0_u64;
+        for (_, tenant_id, producer_id, epoch) in due {
+            if let Some(stream) = state.streams.get_mut(&(tenant_id, producer_id))
+                && stream.sealed_epochs.remove(&epoch).is_some()
+            {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// 检查操作号在内存后端全局占位表内是否仍存在（供多租户共享存储清理隔离验收测试核验）。
@@ -576,6 +654,7 @@ impl MemoryBackend {
             producer_operation_claims,
             producer_watermark_enabled: self.producer_watermark_enabled,
             producer_purge_enabled: self.is_producer_purge_enabled(),
+            producer_clock_advance_ms: self.producer_clock_advance_ms.load(Ordering::Acquire),
             lease_fencing_enabled: self.lease_fencing_enabled,
             lease_snapshot,
         }
@@ -592,6 +671,9 @@ impl MemoryBackend {
         backend.lease_fencing_enabled = snapshot.lease_fencing_enabled;
         backend.lease_store = Arc::new(MemoryLeaseStore::restore(snapshot.lease_snapshot));
         backend.set_producer_purge_enabled(snapshot.producer_purge_enabled);
+        backend
+            .producer_clock_advance_ms
+            .store(snapshot.producer_clock_advance_ms, Ordering::Release);
         for (key, envelope) in snapshot.snapshots {
             let index = backend.data_index(&key);
             backend.data_shards[index]
@@ -2247,7 +2329,7 @@ impl DbProxyBackend for MemoryBackend {
                 epoch: request.epoch,
                 owner_epoch: request.owner_epoch,
                 last_seq: request.last_seq,
-                sealed_at_unix_ms: memory_now_unix_ms(),
+                sealed_at_unix_ms: self.producer_now_unix_ms(),
             },
         );
         stream.sealed_max_epoch = request.epoch;
@@ -2270,7 +2352,7 @@ impl DbProxyBackend for MemoryBackend {
         Self::validate_tenant(tenant_id)?;
         request.validate_persisted()?;
         let mut state = self.producer_state.lock().await;
-        let now_unix_ms = memory_now_unix_ms();
+        let now_unix_ms = self.producer_now_unix_ms();
         let (previous_stream_era, new_stream_era) = {
             let authority = state.authorities.entry(tenant_id.to_string()).or_default();
             let previous = authority.stream_era;
@@ -2424,5 +2506,24 @@ impl DbProxyBackend for MemoryBackend {
             .lease_store
             .rotate_lease_authority_era(tenant_id, request)
             .await?)
+    }
+}
+
+#[async_trait]
+impl ProducerWatermarkPurger for MemoryBackend {
+    async fn purge_retired_producer_results(&self, limit: u64) -> Result<u64, BackendError> {
+        Self::purge_retired_producer_results(self, limit).await
+    }
+
+    async fn purge_expired_producer_sealed_epochs(
+        &self,
+        cutoff_ms: u64,
+        limit: u64,
+    ) -> Result<u64, BackendError> {
+        Self::purge_expired_producer_sealed_epochs(self, cutoff_ms, limit).await
+    }
+
+    fn current_unix_ms(&self) -> u64 {
+        self.producer_now_unix_ms()
     }
 }

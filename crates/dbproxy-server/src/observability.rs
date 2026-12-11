@@ -343,6 +343,9 @@ pub struct DbProxyMetrics {
     producer_result_purge_batches: AtomicU64,
     producer_result_purge_deleted: AtomicU64,
     producer_result_purge_failures: AtomicU64,
+    producer_sealed_epoch_purge_batches: AtomicU64,
+    producer_sealed_epoch_purge_deleted: AtomicU64,
+    producer_sealed_epoch_purge_failures: AtomicU64,
     fact_archive_verified_cold_partitions: AtomicU64,
     fact_archive_detached_cold_partitions: AtomicU64,
     fact_archive_hot_table_bytes: AtomicU64,
@@ -453,6 +456,9 @@ impl Default for DbProxyMetrics {
             producer_result_purge_batches: AtomicU64::new(0),
             producer_result_purge_deleted: AtomicU64::new(0),
             producer_result_purge_failures: AtomicU64::new(0),
+            producer_sealed_epoch_purge_batches: AtomicU64::new(0),
+            producer_sealed_epoch_purge_deleted: AtomicU64::new(0),
+            producer_sealed_epoch_purge_failures: AtomicU64::new(0),
             fact_archive_verified_cold_partitions: AtomicU64::new(0),
             fact_archive_detached_cold_partitions: AtomicU64::new(0),
             fact_archive_hot_table_bytes: AtomicU64::new(0),
@@ -622,6 +628,23 @@ impl DbProxyMetrics {
             }
             None => {
                 self.producer_result_purge_failures
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// 记录一批超期已封代次记录（`dbproxy_producer_sealed_epochs`）清理结果；None 表示失败。
+    /// Records one bounded expired producer sealed epoch purge batch; None indicates failure.
+    pub fn producer_sealed_epoch_purge_completed(&self, deleted: Option<u64>) {
+        self.producer_sealed_epoch_purge_batches
+            .fetch_add(1, Ordering::Relaxed);
+        match deleted {
+            Some(count) => {
+                self.producer_sealed_epoch_purge_deleted
+                    .fetch_add(count, Ordering::Relaxed);
+            }
+            None => {
+                self.producer_sealed_epoch_purge_failures
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1637,6 +1660,27 @@ impl DbProxyMetrics {
             "Retired producer result purge batch failures",
             "counter",
             &self.producer_result_purge_failures,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_sealed_epoch_purge_batches_total",
+            "Expired producer sealed epoch purge batches",
+            "counter",
+            &self.producer_sealed_epoch_purge_batches,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_sealed_epoch_purge_deleted_total",
+            "Expired producer sealed epoch history rows physically deleted",
+            "counter",
+            &self.producer_sealed_epoch_purge_deleted,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_producer_sealed_epoch_purge_failures_total",
+            "Expired producer sealed epoch purge batch failures",
+            "counter",
+            &self.producer_sealed_epoch_purge_failures,
         );
         write_atomic_metric(
             &mut output,
@@ -2807,6 +2851,18 @@ fn operation_marker_purge_metrics_distinguish_deleted_empty_and_failed_batches()
     assert!(text.contains("dbproxy_operation_marker_purge_batches_total 3"));
     assert!(text.contains("dbproxy_operation_marker_purge_deleted_total 500"));
     assert!(text.contains("dbproxy_operation_marker_purge_failures_total 1"));
+}
+
+#[test]
+fn producer_sealed_epoch_purge_metrics_distinguish_deleted_empty_and_failed_batches() {
+    let metrics = DbProxyMetrics::default();
+    metrics.producer_sealed_epoch_purge_completed(Some(42));
+    metrics.producer_sealed_epoch_purge_completed(Some(0));
+    metrics.producer_sealed_epoch_purge_completed(None);
+    let text = metrics.prometheus("postgresRedis");
+    assert!(text.contains("dbproxy_producer_sealed_epoch_purge_batches_total 3\n"));
+    assert!(text.contains("dbproxy_producer_sealed_epoch_purge_deleted_total 42\n"));
+    assert!(text.contains("dbproxy_producer_sealed_epoch_purge_failures_total 1\n"));
 }
 
 #[cfg(test)]

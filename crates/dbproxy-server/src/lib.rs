@@ -41,7 +41,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -742,6 +742,19 @@ impl StorageBackend {
         Ok(self
             .receipt_cleanup
             .purge_retired_producer_results(limit)
+            .await?)
+    }
+
+    /// 在同一维护连接上执行一批有界超期已封代次记录（`dbproxy_producer_sealed_epochs`）清理。
+    /// Runs one bounded batch purge of expired producer sealed epochs on the same maintenance connection.
+    pub async fn purge_expired_producer_sealed_epochs(
+        &self,
+        cutoff_ms: u64,
+        limit: u64,
+    ) -> Result<u64, BackendError> {
+        Ok(self
+            .receipt_cleanup
+            .purge_expired_producer_sealed_epochs(cutoff_ms, limit)
             .await?)
     }
 
@@ -4942,14 +4955,52 @@ pub async fn run_operation_retirement_worker(
     }
 }
 
-/// 生产者水位线合格回执分批清理后台任务：仅删除已持久提交的 `seq <= W` 或 `epoch <= sealed_max_epoch`
-/// 回执；关闭本任务只停止后续物理删除，绝不影响服务端拒绝 `<= W` 或已封代次。
-/// Bounded background purge worker for retired producer stream results; disabling it only stops
-/// physical deletions and never stops enforcing committed watermarks or sealed epochs.
-pub async fn run_producer_result_purge_worker(
-    backend: Arc<StorageBackend>,
+/// 统一承载 `StorageBackend` 与 `MemoryBackend` 的生产者水位线清理接口（回执 + 超期已封代次）。
+/// Common purge interface for producer watermark retired results and expired sealed epoch records.
+#[async_trait]
+pub trait ProducerWatermarkPurger: DbProxyBackend + Send + Sync {
+    async fn purge_retired_producer_results(&self, limit: u64) -> Result<u64, BackendError>;
+
+    async fn purge_expired_producer_sealed_epochs(
+        &self,
+        cutoff_ms: u64,
+        limit: u64,
+    ) -> Result<u64, BackendError>;
+
+    fn current_unix_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| {
+                duration.as_millis().min(u128::from(i64::MAX as u64)) as u64
+            })
+    }
+}
+
+#[async_trait]
+impl ProducerWatermarkPurger for StorageBackend {
+    async fn purge_retired_producer_results(&self, limit: u64) -> Result<u64, BackendError> {
+        Self::purge_retired_producer_results(self, limit).await
+    }
+
+    async fn purge_expired_producer_sealed_epochs(
+        &self,
+        cutoff_ms: u64,
+        limit: u64,
+    ) -> Result<u64, BackendError> {
+        Self::purge_expired_producer_sealed_epochs(self, cutoff_ms, limit).await
+    }
+}
+
+/// 生产者水位线合格回执与超期已封代次分批清理后台任务：在同一维护连接上先删除已持久提交的
+/// `seq <= W` 或 `epoch <= sealed_max_epoch` 合格回执，再清理严格早于保留截止点且已无残留结果行的
+/// `dbproxy_producer_sealed_epochs` 行；关闭本任务只停止后续物理删除，绝不影响服务端拒绝 `<= W` 或已封代次。
+/// Bounded background purge worker for retired producer results and expired sealed epoch records on
+/// the same maintenance connection; disabling it only stops physical deletions, never enforcement.
+pub async fn run_producer_result_purge_worker<P: ProducerWatermarkPurger + 'static>(
+    backend: Arc<P>,
     tenant: String,
     batch_size: u64,
+    sealed_epoch_retention: Duration,
     metrics: Arc<DbProxyMetrics>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -4957,42 +5008,80 @@ pub async fn run_producer_result_purge_worker(
         1,
         tiangz_dbproxy_storage::MAX_PRODUCER_RESULT_PURGE_BATCH_SIZE,
     );
+    let sealed_retention_ms = sealed_epoch_retention
+        .as_millis()
+        .min(u128::from(i64::MAX as u64)) as u64;
     tracing::info!(
         %tenant,
         batch_size,
-        "producer watermark retired result purge worker started"
+        sealed_epoch_retention_secs = sealed_epoch_retention.as_secs(),
+        "producer watermark retired result & sealed epoch purge worker started"
     );
     loop {
         if *shutdown.borrow() {
             return;
         }
         let started = std::time::Instant::now();
-        let delay = match backend.purge_retired_producer_results(batch_size).await {
+        let (results_full, results_failed) =
+            match backend.purge_retired_producer_results(batch_size).await {
+                Ok(deleted) => {
+                    metrics.producer_result_purge_completed(Some(deleted));
+                    if deleted > 0 {
+                        tracing::info!(
+                            %tenant,
+                            deleted,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "retired producer results purged"
+                        );
+                    }
+                    (deleted == batch_size, false)
+                }
+                Err(error) => {
+                    metrics.producer_result_purge_completed(None);
+                    tracing::warn!(
+                        %tenant,
+                        %error,
+                        "retired producer result purge failed; retry in 60 seconds"
+                    );
+                    (false, true)
+                }
+            };
+        let sealed_cutoff_ms = backend
+            .current_unix_ms()
+            .saturating_sub(sealed_retention_ms);
+        let started = std::time::Instant::now();
+        let (sealed_full, sealed_failed) = match backend
+            .purge_expired_producer_sealed_epochs(sealed_cutoff_ms, batch_size)
+            .await
+        {
             Ok(deleted) => {
-                metrics.producer_result_purge_completed(Some(deleted));
+                metrics.producer_sealed_epoch_purge_completed(Some(deleted));
                 if deleted > 0 {
                     tracing::info!(
                         %tenant,
                         deleted,
                         elapsed_ms = started.elapsed().as_millis() as u64,
-                        "retired producer results purged"
+                        "expired producer sealed epochs purged"
                     );
                 }
-                if deleted == batch_size {
-                    Duration::from_secs(1)
-                } else {
-                    Duration::from_secs(30)
-                }
+                (deleted == batch_size, false)
             }
             Err(error) => {
-                metrics.producer_result_purge_completed(None);
+                metrics.producer_sealed_epoch_purge_completed(None);
                 tracing::warn!(
                     %tenant,
                     %error,
-                    "retired producer result purge failed; retry in 60 seconds"
+                    "expired producer sealed epoch purge failed; retry in 60 seconds"
                 );
-                Duration::from_secs(60)
+                (false, true)
             }
+        };
+        let delay = if results_full || sealed_full {
+            Duration::from_secs(1)
+        } else if results_failed || sealed_failed {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(30)
         };
         if let Ok(stats) = backend.producer_watermark_stats().await {
             metrics.producer_watermark_stats_updated(stats);

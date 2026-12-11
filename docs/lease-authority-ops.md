@@ -48,12 +48,12 @@ cargo build --release -p tiangz-dbproxy-server --bin tiangz-lease-authority
 
 | 维度 | `--postgres-url-env`（生产持久模式） | `--memory`（本地测试模式） |
 | --- | --- | --- |
-| 底层实现 | `PostgresLeaseAuthorityBackend`（连接真实 PostgreSQL，执行包含迁移 `020` 与 28 表索引检查） | `MemoryLeaseAuthorityBackend` + `MemoryLeaseStore`（进程内互斥锁表） |
+| 底层实现 | `PostgresLeaseAuthorityBackend`（连接真实 PostgreSQL，执行包含迁移 `020` 与 28 表 / 30 项辅助索引检查） | `MemoryLeaseAuthorityBackend` + `MemoryLeaseStore`（进程内互斥锁表） |
 | 持久化与跨进程共享 | 持久化到 PostgreSQL；与连接同一 PG 的 `tiangz-dbproxy-server` 数据面共享同一事务边界 | 易失，进程退出即丢全部租约、代次与 `authority_era`；独立进程与外部数据面不共享内存状态 |
 | 只读 / 失主保护 | 校验进程本地只读位、`pg_is_in_recovery()` 与 `dbproxy_lease_authorities.writable` | 仅校验进程内模拟的可写状态，无真实数据库仲裁 |
 | 适用场景 | 正式环境、真实故障切换与跨机器接管验收 | 仅限本地单机联调与无数据库单元测试；**严禁用于生产** |
 
-> **与 `tiangz-dbproxy-server` 内存后端的区别**：在完整数据面进程 `tiangz-dbproxy-server` 中，`storage.backend: "memory"` 的 `MemoryBackend` 因无持久性，默认将 `producerWatermarkEnabled` 与 `leaseFencingEnabled` 均为 `false`（不对外宣告持久能力，仅在配置或测试 builder 中显式开启时启用）；而独立 `tiangz-lease-authority --memory` 是显式指定的测试控制面进程，仅宣告 `lease_fencing_v1`。
+> **与 `tiangz-dbproxy-server` 内存后端的区别**：在完整数据面进程 `tiangz-dbproxy-server` 中，`storage.backend: "memory"` 的 `MemoryBackend` 因无持久性，默认将 `producerWatermarkEnabled` 与 `leaseFencingEnabled` 均为 `false`（不对外宣告持久能力，仅在配置或测试 builder 中显式开启时启用）；而独立 `tiangz-lease-authority --memory` 是显式指定的测试控制面进程，其 `supports_lease_fencing()` 硬编码返回 `true` 并宣告 `lease_fencing_v1`（已登记至 [v0.8 复评遗留清单](migrations-and-downgrade.md#5-遗留与后续v08-复评登记不阻断合入)），**严禁用于生产**。
 
 ## 4. 租户、资源分片与数据库锁序
 
@@ -94,6 +94,7 @@ cargo build --release -p tiangz-dbproxy-server --bin tiangz-lease-authority
 ## 7. `dbproxy_lease_requests` 清理 Worker 运维与观测
 
 - **运行机制**：默认开启后台任务 `run_lease_request_purge_worker`，在独立 `maintenance` 连接上周期执行 `crates/dbproxy-storage/src/lease_request_purge.sql`（`SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='100ms'`），按 `dbproxy_lease_requests_created_at` 索引分批删除严格早于 `now - retention` 的回执（`FOR UPDATE SKIP LOCKED LIMIT $2`）。
+- **时钟来源与保留期下限注意**：清理截止点 `cutoff_ms` 由控制面/服务端进程墙钟（`SystemTime::now()`）减去保留时长计算，而表内 `created_at` 由 PostgreSQL `clock_timestamp()` 生成；两主机时钟偏差仅平移有效保留窗口，建议部署节点保持 NTP 同步。另注意当前参数允许下限为 `1` 秒（尚未强制 `>= 3600s` 护栏），运维配置 `leaseRequestRetentionSecs` / `--lease-request-retention-secs` 时**必须明显大于最大租约 TTL（`MAX_LEASE_TTL_MS = 3600s`）**，避免租约存续期内的同 `request_id` 重放被当成新请求处理（相关非阻断跟踪项见 [v0.8 复评遗留清单](migrations-and-downgrade.md#5-遗留与后续v08-复评登记不阻断合入)）。
 - **多实例共库部署**：多个 `tiangz-lease-authority` 或 `tiangz-dbproxy-server` 实例共享同一数据库时，`FOR UPDATE SKIP LOCKED` 保证并发清理互不阻塞、不重复删除；但各实例应配置相同的 `--lease-request-retention-secs` / `storage.leaseRequestRetentionSecs`，否则保留期较短的实例会决定实际最早删除时间。如希望由单一组件集中清理，可在其余实例上关闭清理开关（`--disable-lease-request-purge` 或 `storage.leaseRequestPurgeEnabled: false`），但**不可全部关闭**，否则 `dbproxy_lease_requests` 会随续租无界增长。
 - **监控指标（`--observability` `/metrics`）**：
   - `dbproxy_lease_request_purge_batches_total`：累计清理批次数；

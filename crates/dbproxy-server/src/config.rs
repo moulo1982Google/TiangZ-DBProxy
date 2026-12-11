@@ -198,13 +198,21 @@ pub enum StorageSection {
         cache_stale_while_revalidate_ms: u64,
         #[serde(rename = "cacheEmbeddedRevision", default)]
         cache_embedded_revision: bool,
-        /// 是否启用已退休生产者回执物理清扫；关闭只停物理删除，绝不停止 `<= W` / 已封代次拒绝。
-        /// Enables physical purging of retired producer results; disabling stops deletion only, never enforcement.
+        /// 是否启用已退休生产者回执与超期已封代次物理清扫；关闭只停物理删除，绝不停止 `<= W` / 已封代次拒绝。
+        /// Enables physical purging of retired producer results and expired sealed epochs; disabling stops deletion only, never enforcement.
         #[serde(
             rename = "producerWatermarkPurgeEnabled",
             default = "default_producer_watermark_purge_enabled"
         )]
         producer_watermark_purge_enabled: bool,
+        /// 已封代次记录（`dbproxy_producer_sealed_epochs`）保留秒数，3600..=315360000，默认 604800（7 天）。
+        /// 超期且该代次结果已清完后由生产者清理任务在同维护连接上分批删除，保留 `sealed_max_epoch / sealed_last_seq` 快路径。
+        /// Retention duration in seconds for `dbproxy_producer_sealed_epochs` rows (3600..=315360000, default 604800 = 7 days).
+        #[serde(
+            rename = "producerSealedEpochRetentionSecs",
+            default = "default_producer_sealed_epoch_retention_secs"
+        )]
+        producer_sealed_epoch_retention_secs: u64,
         /// 是否启用 `producer_watermark_v1` 能力（PostgreSQL 默认启用，运维可在已迁移但未切流时显式关闭）。
         /// Enables `producer_watermark_v1` capability on durable PostgreSQL storage (default true).
         #[serde(
@@ -492,6 +500,7 @@ pub enum ResolvedStorage {
         cache_stale_while_revalidate_ms: u64,
         cache_embedded_revision: bool,
         producer_watermark_purge_enabled: bool,
+        producer_sealed_epoch_retention_secs: u64,
         producer_watermark_enabled: bool,
         lease_fencing_enabled: bool,
         lease_request_purge_enabled: bool,
@@ -546,8 +555,8 @@ impl ResolvedStorage {
         }
     }
 
-    /// 是否允许后台分批物理清理已提交水位线之后的生产者回执；不影响拒绝语义。
-    /// Whether background physical purge of retired producer results is enabled; never affects rejection.
+    /// 是否允许后台分批物理清理已提交水位线之后的生产者回执与超期已封代次记录；不影响拒绝语义。
+    /// Whether background physical purge of retired producer results and aged sealed epochs is enabled; never affects rejection.
     pub const fn producer_watermark_purge_enabled(&self) -> bool {
         match self {
             Self::PostgresRedis {
@@ -555,6 +564,20 @@ impl ResolvedStorage {
                 ..
             } => *producer_watermark_purge_enabled,
             Self::Memory { .. } => false,
+        }
+    }
+
+    /// 已封代次记录（`dbproxy_producer_sealed_epochs`）保留时长；内存后端无后台清理。
+    /// Retention duration for `dbproxy_producer_sealed_epochs` rows; `None` for non-durable memory storage.
+    pub fn producer_sealed_epoch_retention(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::PostgresRedis {
+                producer_sealed_epoch_retention_secs,
+                ..
+            } => Some(std::time::Duration::from_secs(
+                *producer_sealed_epoch_retention_secs,
+            )),
+            Self::Memory { .. } => None,
         }
     }
 
@@ -856,6 +879,7 @@ impl DbProxyConfig {
                 cache_stale_while_revalidate_ms,
                 cache_embedded_revision,
                 producer_watermark_purge_enabled,
+                producer_sealed_epoch_retention_secs,
                 producer_watermark_enabled,
                 lease_fencing_enabled,
                 lease_request_purge_enabled,
@@ -947,6 +971,16 @@ impl DbProxyConfig {
                     cache_fallback_lock_poll_ms,
                 )?;
                 require_positive("storage.cacheTtlMs", cache_ttl_ms)?;
+                if !(tiangz_dbproxy_storage::MIN_PRODUCER_SEALED_EPOCH_RETENTION_SECS
+                    ..=tiangz_dbproxy_storage::MAX_PRODUCER_SEALED_EPOCH_RETENTION_SECS)
+                    .contains(&producer_sealed_epoch_retention_secs)
+                {
+                    return Err(ConfigError(format!(
+                        "storage.producerSealedEpochRetentionSecs must be between {} and {}",
+                        tiangz_dbproxy_storage::MIN_PRODUCER_SEALED_EPOCH_RETENTION_SECS,
+                        tiangz_dbproxy_storage::MAX_PRODUCER_SEALED_EPOCH_RETENTION_SECS
+                    )));
+                }
                 if !(1..=tiangz_dbproxy_storage::MAX_LEASE_REQUEST_RETENTION_SECS)
                     .contains(&lease_request_retention_secs)
                 {
@@ -1002,6 +1036,7 @@ impl DbProxyConfig {
                     cache_stale_while_revalidate_ms,
                     cache_embedded_revision,
                     producer_watermark_purge_enabled,
+                    producer_sealed_epoch_retention_secs,
                     producer_watermark_enabled,
                     lease_fencing_enabled,
                     lease_request_purge_enabled,
@@ -1143,6 +1178,10 @@ const fn default_retired_operation_retention_days() -> u16 {
 
 const fn default_producer_watermark_purge_enabled() -> bool {
     true
+}
+
+const fn default_producer_sealed_epoch_retention_secs() -> u64 {
+    tiangz_dbproxy_storage::DEFAULT_PRODUCER_SEALED_EPOCH_RETENTION_SECS
 }
 
 const fn default_durable_capability_enabled() -> bool {
@@ -2360,6 +2399,12 @@ mod tests {
         assert!(!mem_default.storage.lease_fencing_enabled());
         assert!(!mem_default.storage.lease_request_purge_enabled());
         assert!(mem_default.storage.lease_request_purge_policy().is_none());
+        assert!(
+            mem_default
+                .storage
+                .producer_sealed_epoch_retention()
+                .is_none()
+        );
 
         // 2. Memory backend allows explicit test opt-in.
         let mem_opt_in_path = write_config(
@@ -2403,6 +2448,12 @@ mod tests {
         .unwrap();
         fs::remove_file(pg_default_path).unwrap();
         assert!(pg_default.storage.producer_watermark_enabled());
+        assert_eq!(
+            pg_default.storage.producer_sealed_epoch_retention(),
+            Some(Duration::from_secs(
+                tiangz_dbproxy_storage::DEFAULT_PRODUCER_SEALED_EPOCH_RETENTION_SECS
+            ))
+        );
         assert!(pg_default.storage.lease_fencing_enabled());
         assert!(pg_default.storage.lease_request_purge_enabled());
         assert_eq!(
@@ -2419,6 +2470,7 @@ mod tests {
                 "postgresUrlEnv": "PG",
                 "redisUrlEnv": "REDIS",
                 "producerWatermarkEnabled": false,
+                "producerSealedEpochRetentionSecs": 7200,
                 "leaseFencingEnabled": false,
                 "leaseRequestPurgeEnabled": false,
                 "leaseRequestRetentionSecs": 3600,
@@ -2436,6 +2488,10 @@ mod tests {
         .unwrap();
         fs::remove_file(pg_disabled_path).unwrap();
         assert!(!pg_disabled.storage.producer_watermark_enabled());
+        assert_eq!(
+            pg_disabled.storage.producer_sealed_epoch_retention(),
+            Some(Duration::from_secs(7200))
+        );
         assert!(!pg_disabled.storage.lease_fencing_enabled());
         assert!(!pg_disabled.storage.lease_request_purge_enabled());
         assert_eq!(
@@ -2447,14 +2503,26 @@ mod tests {
             }
         );
 
-        // 4. Out-of-bounds lease purge settings fail before secret lookup.
-        for bad_field in [
-            r#""leaseRequestRetentionSecs": 0"#,
-            r#""leaseRequestRetentionSecs": 315360001"#,
-            r#""leaseRequestPurgeBatchSize": 0"#,
-            r#""leaseRequestPurgeBatchSize": 10001"#,
-            r#""leaseRequestPurgeIntervalSecs": 0"#,
-            r#""leaseRequestPurgeIntervalSecs": 86401"#,
+        // 4. Out-of-bounds lease/producer purge retention settings fail before secret lookup.
+        for (bad_field, expected_key) in [
+            (r#""leaseRequestRetentionSecs": 0"#, "leaseRequest"),
+            (r#""leaseRequestRetentionSecs": 315360001"#, "leaseRequest"),
+            (r#""leaseRequestPurgeBatchSize": 0"#, "leaseRequest"),
+            (r#""leaseRequestPurgeBatchSize": 10001"#, "leaseRequest"),
+            (r#""leaseRequestPurgeIntervalSecs": 0"#, "leaseRequest"),
+            (r#""leaseRequestPurgeIntervalSecs": 86401"#, "leaseRequest"),
+            (
+                r#""producerSealedEpochRetentionSecs": 0"#,
+                "producerSealedEpochRetentionSecs",
+            ),
+            (
+                r#""producerSealedEpochRetentionSecs": 3599"#,
+                "producerSealedEpochRetentionSecs",
+            ),
+            (
+                r#""producerSealedEpochRetentionSecs": 315360001"#,
+                "producerSealedEpochRetentionSecs",
+            ),
         ] {
             let bad_path = write_config(&format!(
                 r#"{{
@@ -2472,13 +2540,13 @@ mod tests {
                 if name == "AUTH" {
                     Some("0123456789abcdef".to_string())
                 } else {
-                    panic!("invalid lease purge config must fail before reading storage secrets")
+                    panic!("invalid purge config must fail before reading storage secrets")
                 }
             })
             .unwrap_err();
             fs::remove_file(bad_path).unwrap();
             assert!(
-                err.to_string().contains("leaseRequest"),
+                err.to_string().contains(expected_key),
                 "unexpected error for {bad_field}: {err}"
             );
         }
