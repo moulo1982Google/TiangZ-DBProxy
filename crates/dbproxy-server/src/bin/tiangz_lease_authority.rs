@@ -5,11 +5,17 @@
 //! 与 DBProxy 数据面分离部署；所有认证令牌与数据库连接串仅通过环境变量读取，不接受明文命令行参数。
 //! Serves lease control-plane RPCs only (decoupled from DBProxy data plane). Credentials and DSNs are read solely from environment variables.
 
-use std::{env, error::Error, net::SocketAddr, sync::Arc};
+use std::{env, error::Error, net::SocketAddr, sync::Arc, time::Duration};
 
 use tiangz_dbproxy_server::{
-    DbProxyBackend, DbProxyMetrics, LeaseAuthorityService, MemoryLeaseAuthorityBackend,
-    MemoryLeaseStore, ObservabilityServer, PostgresLeaseAuthorityBackend, ServerConfig,
+    DbProxyBackend, DbProxyMetrics, LeaseAuthorityService, LeaseRequestPurgePolicy,
+    MemoryLeaseAuthorityBackend, MemoryLeaseStore, ObservabilityServer,
+    PostgresLeaseAuthorityBackend, ServerConfig, run_lease_request_purge_worker,
+};
+use tiangz_dbproxy_storage::{
+    DEFAULT_LEASE_REQUEST_PURGE_BATCH_SIZE, DEFAULT_LEASE_REQUEST_PURGE_INTERVAL_SECS,
+    DEFAULT_LEASE_REQUEST_RETENTION_SECS, MAX_LEASE_REQUEST_PURGE_BATCH_SIZE,
+    MAX_LEASE_REQUEST_PURGE_INTERVAL_SECS, MAX_LEASE_REQUEST_RETENTION_SECS,
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -22,20 +28,28 @@ struct CliConfig {
     postgres_url_env: Option<String>,
     use_memory: bool,
     shards: usize,
+    lease_request_purge_enabled: bool,
+    lease_request_retention_secs: u64,
+    lease_request_purge_batch_size: u64,
+    lease_request_purge_interval_secs: u64,
     check_only: bool,
 }
 
 fn usage() -> &'static str {
     "Usage: tiangz-lease-authority [OPTIONS]\n\
      Options:\n\
-       --listen <ADDR>             TCP listen address (default: 127.0.0.1:41051)\n\
-       --observability <ADDR>      Optional HTTP /live /ready /metrics listen address\n\
-       --auth-token-env <VAR>      Environment variable holding auth token (default: TIANGZ_LEASE_AUTHORITY_AUTH_TOKEN)\n\
-       --postgres-url-env <VAR>    Environment variable holding PostgreSQL URL (mutually exclusive with --memory)\n\
-       --memory                    Use volatile in-memory lease store (local dev/tests only)\n\
-       --shards <N>                PostgreSQL connection shard count (default: 2)\n\
-       --check-config              Validate CLI arguments without reading secrets or opening connections\n\
-       --help                      Show this help message"
+       --listen <ADDR>                       TCP listen address (default: 127.0.0.1:41051)\n\
+       --observability <ADDR>                Optional HTTP /live /ready /metrics listen address\n\
+       --auth-token-env <VAR>                Environment variable holding auth token (default: TIANGZ_LEASE_AUTHORITY_AUTH_TOKEN)\n\
+       --postgres-url-env <VAR>              Environment variable holding PostgreSQL URL (mutually exclusive with --memory)\n\
+       --memory                              Use volatile in-memory lease store (local dev/tests only)\n\
+       --shards <N>                          PostgreSQL connection shard count (default: 2)\n\
+       --lease-request-retention-secs <N>    Lease request receipt retention in seconds (default: 86400)\n\
+       --lease-request-purge-batch-size <N>  Bounded lease request purge batch size (default: 500)\n\
+       --lease-request-purge-interval-secs <N> Lease request purge worker interval in seconds (default: 30)\n\
+       --disable-lease-request-purge         Disable background lease request receipt purge worker\n\
+       --check-config                        Validate CLI arguments without reading secrets or opening connections\n\
+       --help                                Show this help message"
 }
 
 fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
@@ -47,6 +61,10 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
     let mut postgres_url_env: Option<String> = None;
     let mut use_memory = false;
     let mut shards: usize = 2;
+    let mut lease_request_purge_enabled = true;
+    let mut lease_request_retention_secs = DEFAULT_LEASE_REQUEST_RETENTION_SECS;
+    let mut lease_request_purge_batch_size = DEFAULT_LEASE_REQUEST_PURGE_BATCH_SIZE;
+    let mut lease_request_purge_interval_secs = DEFAULT_LEASE_REQUEST_PURGE_INTERVAL_SECS;
     let mut check_only = false;
 
     let mut index = 1;
@@ -112,6 +130,56 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
                 }
                 index += 2;
             }
+            "--lease-request-retention-secs" => {
+                let raw = args.get(index + 1).ok_or_else(|| {
+                    "--lease-request-retention-secs requires a positive integer".to_string()
+                })?;
+                lease_request_retention_secs = raw.parse().map_err(|err| {
+                    format!("invalid --lease-request-retention-secs {raw:?}: {err}")
+                })?;
+                if !(1..=MAX_LEASE_REQUEST_RETENTION_SECS).contains(&lease_request_retention_secs) {
+                    return Err(format!(
+                        "--lease-request-retention-secs must be between 1 and {MAX_LEASE_REQUEST_RETENTION_SECS}"
+                    ));
+                }
+                index += 2;
+            }
+            "--lease-request-purge-batch-size" => {
+                let raw = args.get(index + 1).ok_or_else(|| {
+                    "--lease-request-purge-batch-size requires a positive integer".to_string()
+                })?;
+                lease_request_purge_batch_size = raw.parse().map_err(|err| {
+                    format!("invalid --lease-request-purge-batch-size {raw:?}: {err}")
+                })?;
+                if !(1..=MAX_LEASE_REQUEST_PURGE_BATCH_SIZE)
+                    .contains(&lease_request_purge_batch_size)
+                {
+                    return Err(format!(
+                        "--lease-request-purge-batch-size must be between 1 and {MAX_LEASE_REQUEST_PURGE_BATCH_SIZE}"
+                    ));
+                }
+                index += 2;
+            }
+            "--lease-request-purge-interval-secs" => {
+                let raw = args.get(index + 1).ok_or_else(|| {
+                    "--lease-request-purge-interval-secs requires a positive integer".to_string()
+                })?;
+                lease_request_purge_interval_secs = raw.parse().map_err(|err| {
+                    format!("invalid --lease-request-purge-interval-secs {raw:?}: {err}")
+                })?;
+                if !(1..=MAX_LEASE_REQUEST_PURGE_INTERVAL_SECS)
+                    .contains(&lease_request_purge_interval_secs)
+                {
+                    return Err(format!(
+                        "--lease-request-purge-interval-secs must be between 1 and {MAX_LEASE_REQUEST_PURGE_INTERVAL_SECS}"
+                    ));
+                }
+                index += 2;
+            }
+            "--disable-lease-request-purge" => {
+                lease_request_purge_enabled = false;
+                index += 1;
+            }
             other => {
                 return Err(format!("unknown argument: {other}\n{}", usage()));
             }
@@ -132,6 +200,10 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
         postgres_url_env,
         use_memory,
         shards,
+        lease_request_purge_enabled,
+        lease_request_retention_secs,
+        lease_request_purge_batch_size,
+        lease_request_purge_interval_secs,
         check_only,
     }))
 }
@@ -184,27 +256,56 @@ fn main() -> Result<(), Box<dyn Error>> {
         .build()?;
     runtime.block_on(async move {
         let metrics = Arc::new(DbProxyMetrics::default());
-        let (backend, backend_kind): (Arc<dyn DbProxyBackend>, &'static str) =
-            if let Some(url) = postgres_url {
-                (
-                    Arc::new(PostgresLeaseAuthorityBackend::connect(&url, cli.shards).await?),
-                    "postgres-lease-authority",
-                )
-            } else {
-                (
-                    Arc::new(MemoryLeaseAuthorityBackend::new(Arc::new(
-                        MemoryLeaseStore::new(),
-                    ))),
-                    "memory-lease-authority",
-                )
-            };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let purge_policy = LeaseRequestPurgePolicy {
+            retention: Duration::from_secs(cli.lease_request_retention_secs),
+            batch_size: cli.lease_request_purge_batch_size,
+            interval: Duration::from_secs(cli.lease_request_purge_interval_secs),
+        };
+        let (backend, backend_kind, purge_worker): (
+            Arc<dyn DbProxyBackend>,
+            &'static str,
+            Option<tokio::task::JoinHandle<()>>,
+        ) = if let Some(url) = postgres_url {
+            let pg_backend =
+                Arc::new(PostgresLeaseAuthorityBackend::connect(&url, cli.shards).await?);
+            let worker = cli.lease_request_purge_enabled.then(|| {
+                let purger = Arc::clone(&pg_backend);
+                let worker_metrics = Arc::clone(&metrics);
+                let worker_shutdown = shutdown_rx.clone();
+                tokio::spawn(run_lease_request_purge_worker(
+                    purger,
+                    "lease-authority".to_string(),
+                    purge_policy,
+                    worker_metrics,
+                    worker_shutdown,
+                ))
+            });
+            (pg_backend, "postgres-lease-authority", worker)
+        } else {
+            let mem_backend = Arc::new(MemoryLeaseAuthorityBackend::new(Arc::new(
+                MemoryLeaseStore::new(),
+            )));
+            let worker = cli.lease_request_purge_enabled.then(|| {
+                let purger = Arc::clone(&mem_backend);
+                let worker_metrics = Arc::clone(&metrics);
+                let worker_shutdown = shutdown_rx.clone();
+                tokio::spawn(run_lease_request_purge_worker(
+                    purger,
+                    "lease-authority".to_string(),
+                    purge_policy,
+                    worker_metrics,
+                    worker_shutdown,
+                ))
+            });
+            (mem_backend, "memory-lease-authority", worker)
+        };
 
         let mut server_config = ServerConfig::new(cli.listen_addr, auth_token);
         server_config.metrics = Arc::clone(&metrics);
         let service = LeaseAuthorityService::bind(server_config, backend).await?;
         let local_addr = service.local_addr()?;
 
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let observability = match cli.observability_addr {
             Some(addr) => Some(
                 ObservabilityServer::start(
@@ -256,6 +357,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         let (serve_result, _) = tokio::join!(service.serve(shutdown_rx), shutdown_signal);
         metrics.mark_stopped();
+        if let Some(worker) = purge_worker
+            && let Err(error) = worker.await
+        {
+            tracing::error!(%error, "lease request purge worker stopped unexpectedly");
+        }
         if let Some(obs) = observability {
             obs.stop().await;
         }
@@ -313,6 +419,61 @@ mod tests {
             parse_args(&args(&["tiangz-lease-authority", "--help"]))
                 .unwrap()
                 .is_none()
+        );
+        assert!(default_cfg.lease_request_purge_enabled);
+        assert_eq!(
+            default_cfg.lease_request_retention_secs,
+            DEFAULT_LEASE_REQUEST_RETENTION_SECS
+        );
+        assert_eq!(
+            default_cfg.lease_request_purge_batch_size,
+            DEFAULT_LEASE_REQUEST_PURGE_BATCH_SIZE
+        );
+        assert_eq!(
+            default_cfg.lease_request_purge_interval_secs,
+            DEFAULT_LEASE_REQUEST_PURGE_INTERVAL_SECS
+        );
+
+        let custom_purge = parse_args(&args(&[
+            "tiangz-lease-authority",
+            "--lease-request-retention-secs",
+            "3600",
+            "--lease-request-purge-batch-size",
+            "100",
+            "--lease-request-purge-interval-secs",
+            "15",
+            "--disable-lease-request-purge",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(!custom_purge.lease_request_purge_enabled);
+        assert_eq!(custom_purge.lease_request_retention_secs, 3600);
+        assert_eq!(custom_purge.lease_request_purge_batch_size, 100);
+        assert_eq!(custom_purge.lease_request_purge_interval_secs, 15);
+
+        assert!(
+            parse_args(&args(&[
+                "tiangz-lease-authority",
+                "--lease-request-retention-secs",
+                "0"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(&args(&[
+                "tiangz-lease-authority",
+                "--lease-request-purge-batch-size",
+                "0"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(&args(&[
+                "tiangz-lease-authority",
+                "--lease-request-purge-interval-secs",
+                "0"
+            ]))
+            .is_err()
         );
     }
 }

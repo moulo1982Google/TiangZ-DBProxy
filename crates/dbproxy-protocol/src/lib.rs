@@ -31,6 +31,8 @@ use tiangz_dbproxy_core::{
     RenewLeaseRequest as CoreRenewLeaseRequest, Revision,
     RotateLeaseAuthorityEraOutcome as CoreRotateLeaseAuthorityEraOutcome,
     RotateLeaseAuthorityEraRequest as CoreRotateLeaseAuthorityEraRequest,
+    RotateProducerStreamEraOutcome as CoreRotateProducerStreamEraOutcome,
+    RotateProducerStreamEraRequest as CoreRotateProducerStreamEraRequest,
     SealProducerEpochRequest as CoreSealProducerEpochRequest,
     SkipProducerSeqOutcome as CoreSkipProducerSeqOutcome,
     SkipProducerStreamSeqRequest as CoreSkipProducerStreamSeqRequest,
@@ -91,8 +93,15 @@ pub const PRE_PRODUCER_WATERMARK_PROTOCOL_FINGERPRINT_V2: &str =
 pub const PRE_LEASE_FENCING_PROTOCOL_FINGERPRINT_V2: &str =
     "ca849d7a856b9acd5d1283f085c21d5cd302386221124777ced1b98d5b71736f";
 
+/// 新增生产者流 `stream_era` 回退隔离字段与 `RotateProducerStreamEra` RPC 之前的精确协议指纹（Wave 5A-1）；
+/// 所有既有字段与 RPC 保持线缆级向后兼容。
+/// Exact pre-producer-stream-era schema (Wave 5A-1); additive `stream_era` stays wire-compatible.
+pub const PRE_PRODUCER_STREAM_ERA_PROTOCOL_FINGERPRINT_V2: &str =
+    "6f4a018710d62ee71c79ae24a3ce2a5ad70e70041dcdf5b2105014fe5b19ffa9";
+
 pub fn is_compatible_protocol_fingerprint(candidate: &str) -> bool {
     candidate == PROTOCOL_FINGERPRINT
+        || candidate == PRE_PRODUCER_STREAM_ERA_PROTOCOL_FINGERPRINT_V2
         || candidate == PRE_LEASE_FENCING_PROTOCOL_FINGERPRINT_V2
         || candidate == PRE_PRODUCER_WATERMARK_PROTOCOL_FINGERPRINT_V2
         || candidate == PRE_OPERATION_EXPIRED_PROTOCOL_FINGERPRINT_V2
@@ -920,6 +929,7 @@ impl From<&CoreProducerStreamState> for wire::ProducerStreamState {
             max_unacked_window: value.max_unacked_window,
             enforcement_mode: wire::ProducerEnforcementMode::from(value.enforcement_mode) as i32,
             highest_recorded_seq: value.highest_recorded_seq,
+            stream_era: value.stream_era,
         }
     }
 }
@@ -948,6 +958,17 @@ impl TryFrom<wire::ProducerStreamState> for CoreProducerStreamState {
             value.highest_recorded_seq,
             "producer_stream.highest_recorded_seq",
         )?;
+        // 旧版服务端未写 stream_era（proto3 默认 0）时按 1 兼容解释。
+        // Older servers omitting stream_era (proto3 default 0) decode compatibly as era 1.
+        let stream_era = if value.stream_era == 0 {
+            1
+        } else {
+            tiangz_dbproxy_core::validate_positive_persisted_u64(
+                value.stream_era,
+                "producer_stream.stream_era",
+            )?;
+            value.stream_era
+        };
         Ok(Self {
             producer_id: value.producer_id,
             owner_epoch: value.owner_epoch,
@@ -958,6 +979,7 @@ impl TryFrom<wire::ProducerStreamState> for CoreProducerStreamState {
             max_unacked_window: value.max_unacked_window,
             enforcement_mode: core_producer_enforcement_mode(value.enforcement_mode)?,
             highest_recorded_seq: value.highest_recorded_seq,
+            stream_era,
         })
     }
 }
@@ -971,6 +993,7 @@ impl From<&CoreOpenProducerStreamRequest> for wire::OpenProducerStreamRequest {
             enforcement_mode: value
                 .enforcement_mode
                 .map(|mode| wire::ProducerEnforcementMode::from(mode) as i32),
+            stream_era: value.stream_era,
         }
     }
 }
@@ -987,6 +1010,7 @@ impl TryFrom<wire::OpenProducerStreamRequest> for CoreOpenProducerStreamRequest 
                 .enforcement_mode
                 .map(core_producer_enforcement_mode)
                 .transpose()?,
+            stream_era: value.stream_era,
         };
         request.validate_persisted()?;
         Ok(request)
@@ -1004,6 +1028,7 @@ impl From<&CoreProducerMultiTransactionalWrite> for wire::WriteProducerMultiTran
             writes: value.writes.iter().map(Into::into).collect(),
             result: value.result.clone(),
             lease_fences: Vec::new(),
+            stream_era: value.stream_era,
         }
     }
 }
@@ -1033,6 +1058,7 @@ impl TryFrom<wire::WriteProducerMultiTransactionRequest> for CoreProducerMultiTr
             )?,
             writes,
             result: value.result,
+            stream_era: value.stream_era,
         };
         request.validate_persisted()?;
         Ok(request)
@@ -1125,6 +1151,7 @@ impl From<&CoreGetProducerStreamResultRequest> for wire::GetProducerStreamResult
             epoch: value.epoch,
             seq: value.seq,
             owner_epoch: value.owner_epoch,
+            stream_era: value.stream_era,
         }
     }
 }
@@ -1138,6 +1165,7 @@ impl TryFrom<wire::GetProducerStreamResultRequest> for CoreGetProducerStreamResu
             epoch: value.epoch,
             seq: value.seq,
             owner_epoch: value.owner_epoch,
+            stream_era: value.stream_era,
         };
         request.validate_persisted()?;
         Ok(request)
@@ -1233,6 +1261,7 @@ impl From<&CoreSkipProducerStreamSeqRequest> for wire::SkipProducerStreamSeqRequ
             epoch: value.epoch,
             seq: value.seq,
             reason: value.reason.clone(),
+            stream_era: value.stream_era,
         }
     }
 }
@@ -1247,6 +1276,7 @@ impl TryFrom<wire::SkipProducerStreamSeqRequest> for CoreSkipProducerStreamSeqRe
             epoch: value.epoch,
             seq: value.seq,
             reason: value.reason,
+            stream_era: value.stream_era,
         };
         request.validate_persisted()?;
         Ok(request)
@@ -1343,6 +1373,7 @@ impl From<&CoreAdvanceProducerWatermarkRequest> for wire::AdvanceProducerWaterma
             epoch: value.epoch,
             expected_w: value.expected_w,
             new_w: value.new_w,
+            stream_era: value.stream_era,
         }
     }
 }
@@ -1357,6 +1388,7 @@ impl TryFrom<wire::AdvanceProducerWatermarkRequest> for CoreAdvanceProducerWater
             epoch: value.epoch,
             expected_w: value.expected_w,
             new_w: value.new_w,
+            stream_era: value.stream_era,
         };
         request.validate_persisted()?;
         Ok(request)
@@ -1400,6 +1432,7 @@ impl From<&CoreSealProducerEpochRequest> for wire::SealProducerEpochRequest {
             owner_epoch: value.owner_epoch,
             epoch: value.epoch,
             last_seq: value.last_seq,
+            stream_era: value.stream_era,
         }
     }
 }
@@ -1413,6 +1446,7 @@ impl TryFrom<wire::SealProducerEpochRequest> for CoreSealProducerEpochRequest {
             owner_epoch: value.owner_epoch,
             epoch: value.epoch,
             last_seq: value.last_seq,
+            stream_era: value.stream_era,
         };
         request.validate_persisted()?;
         Ok(request)
@@ -1893,6 +1927,62 @@ impl TryFrom<wire::RotateLeaseAuthorityEraResponse> for CoreRotateLeaseAuthority
     }
 }
 
+impl From<&CoreRotateProducerStreamEraRequest> for wire::RotateProducerStreamEraRequest {
+    fn from(value: &CoreRotateProducerStreamEraRequest) -> Self {
+        Self {
+            reason: value.reason.clone(),
+        }
+    }
+}
+
+impl TryFrom<wire::RotateProducerStreamEraRequest> for CoreRotateProducerStreamEraRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::RotateProducerStreamEraRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            reason: value.reason,
+        };
+        request.validate_persisted()?;
+        Ok(request)
+    }
+}
+
+impl From<CoreRotateProducerStreamEraOutcome> for wire::RotateProducerStreamEraResponse {
+    fn from(value: CoreRotateProducerStreamEraOutcome) -> Self {
+        Self {
+            previous_stream_era: value.previous_stream_era,
+            new_stream_era: value.new_stream_era,
+            isolated_streams: value.isolated_streams,
+            rotated_at_unix_ms: value.rotated_at_unix_ms,
+        }
+    }
+}
+
+impl TryFrom<wire::RotateProducerStreamEraResponse> for CoreRotateProducerStreamEraOutcome {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::RotateProducerStreamEraResponse) -> Result<Self, Self::Error> {
+        tiangz_dbproxy_core::validate_positive_persisted_u64(
+            value.previous_stream_era,
+            "rotate_producer_stream_era.previous_stream_era",
+        )?;
+        tiangz_dbproxy_core::validate_positive_persisted_u64(
+            value.new_stream_era,
+            "rotate_producer_stream_era.new_stream_era",
+        )?;
+        validate_persisted_u64(
+            value.rotated_at_unix_ms,
+            "rotate_producer_stream_era.rotated_at_unix_ms",
+        )?;
+        Ok(Self {
+            previous_stream_era: value.previous_stream_era,
+            new_stream_era: value.new_stream_era,
+            isolated_streams: value.isolated_streams,
+            rotated_at_unix_ms: value.rotated_at_unix_ms,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1940,6 +2030,9 @@ mod tests {
     #[test]
     fn protocol_fingerprint_compatibility_is_explicit_and_bounded() {
         assert!(is_compatible_protocol_fingerprint(PROTOCOL_FINGERPRINT));
+        assert!(is_compatible_protocol_fingerprint(
+            PRE_PRODUCER_STREAM_ERA_PROTOCOL_FINGERPRINT_V2
+        ));
         assert!(is_compatible_protocol_fingerprint(
             PRE_LEASE_FENCING_PROTOCOL_FINGERPRINT_V2
         ));

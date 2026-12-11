@@ -1975,6 +1975,37 @@ WHERE h.partition_id = $1 AND h.partition_generation = $2
             .into());
         }
 
+        // 事务内二次冷副本完整性复核：封堵事务外探针与事务内热行摘除之间的 TOCTOU 窗口；
+        // 若冷副本或可重挂备份在此间隙被删除或篡改，立即拒绝并回滚，完整保留热副本。
+        let (tx_manifest, tx_records) = verify_cold_artifacts_independently(
+            &partition,
+            expected_sha,
+            &manifest_uri,
+            &backup_uri,
+            meta.row_count,
+            meta.payload_bytes,
+            cold_store,
+        )
+        .await?;
+        for idx in select_sample_indices(tx_manifest.entries.len(), policy.cold_read_probe_samples)
+        {
+            let entry = &tx_manifest.entries[idx];
+            let slice = cold_store
+                .read_data_slice(
+                    &tx_manifest.data_file_uri,
+                    entry.cold_offset,
+                    entry.cold_bytes,
+                )
+                .await?;
+            let decoded = decode_cold_fact_frame(&slice)?;
+            if decoded != tx_records[idx] {
+                return Err(StoreError::FactArchiveIntegrityError {
+                    detail: "in-tx pre-detach cold read verification failed".to_string(),
+                }
+                .into());
+            }
+        }
+
         // 受控摘除：仅在本事务开启局部开关并由触发器二次校验分区状态与门禁后删除热行。
         tx.execute(
             "SELECT set_config('dbproxy.fact_archive_controlled_detach', 'on', true)",

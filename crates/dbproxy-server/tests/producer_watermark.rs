@@ -9,17 +9,18 @@ use tiangz_dbproxy_core::{
     MultiRecordTransactionalWrite, OpenProducerStreamRequest, PRODUCER_MULTI_TRANSACTION_OP_KIND,
     PRODUCER_SKIP_OP_KIND, PRODUCER_WATERMARK_CAPABILITY, ProducerEnforcementMode,
     ProducerMultiTransactionOutcome, ProducerMultiTransactionalWrite, ProducerStreamResultOutcome,
-    RecordKey, Revision, SealProducerEpochRequest, SkipProducerSeqOutcome,
-    SkipProducerStreamSeqRequest, TradeState, TradeTransaction, TradeTransition,
-    TransactionalRecordWrite, TransactionalWrite, compute_producer_multi_transaction_digest,
-    format_digest_hex, format_producer_operation_id,
+    RecordKey, Revision, RotateProducerStreamEraRequest, SealProducerEpochRequest,
+    SkipProducerSeqOutcome, SkipProducerStreamSeqRequest, StoreError, TradeState, TradeTransaction,
+    TradeTransition, TransactionalRecordWrite, TransactionalWrite,
+    compute_producer_multi_transaction_digest, format_digest_hex, format_producer_operation_id,
 };
 use tiangz_dbproxy_protocol::{
-    DEFAULT_MAX_FRAME_BYTES, PRE_PRODUCER_WATERMARK_PROTOCOL_FINGERPRINT_V2, PROTOCOL_FINGERPRINT,
-    PROTOCOL_VERSION, read_message, wire, write_message,
+    DEFAULT_MAX_FRAME_BYTES, PRE_PRODUCER_STREAM_ERA_PROTOCOL_FINGERPRINT_V2,
+    PRE_PRODUCER_WATERMARK_PROTOCOL_FINGERPRINT_V2, PROTOCOL_FINGERPRINT, PROTOCOL_VERSION,
+    read_message, wire, write_message,
 };
 use tiangz_dbproxy_server::{
-    DbProxyMetrics, DbProxyServer, MemoryBackend, ServerConfig, TenantBackend,
+    BackendError, DbProxyMetrics, DbProxyServer, MemoryBackend, ServerConfig, TenantBackend,
 };
 use tokio::{net::TcpStream, sync::watch, task::JoinHandle};
 
@@ -54,7 +55,10 @@ impl TestServer {
     }
 
     async fn start() -> Self {
-        Self::start_with_backend(Arc::new(MemoryBackend::new(4).unwrap())).await
+        Self::start_with_backend(Arc::new(
+            MemoryBackend::with_producer_watermark_enabled(4, true).unwrap(),
+        ))
+        .await
     }
 
     async fn stop(self) {
@@ -112,6 +116,7 @@ async fn happy_path_replay_get_result_and_digest_conflict_with_shared_golden_dig
             owner_epoch: 1,
             max_unacked_window: Some(64),
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -220,6 +225,7 @@ async fn happy_path_replay_get_result_and_digest_conflict_with_shared_golden_dig
             epoch: 1,
             seq: 1,
             owner_epoch: Some(1),
+            stream_era: None,
         })
         .await
         .unwrap()
@@ -240,6 +246,7 @@ async fn happy_path_replay_get_result_and_digest_conflict_with_shared_golden_dig
             epoch: 1,
             seq: 2,
             owner_epoch: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -259,6 +266,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
             owner_epoch: 1,
             max_unacked_window: Some(64),
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -283,6 +291,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
             epoch: 1,
             expected_w: 0,
             new_w: 40,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -326,6 +335,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
                 epoch: 1,
                 expected_w: 40,
                 new_w: 43,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::ProducerWatermarkConflict,
@@ -339,6 +349,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
             epoch: 1,
             expected_w: 40,
             new_w: 41,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -353,6 +364,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
             epoch: 1,
             expected_w: 40,
             new_w: 41,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -368,6 +380,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
                 epoch: 1,
                 expected_w: 40,
                 new_w: 43,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::ProducerWatermarkConflict,
@@ -381,6 +394,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
             epoch: 1,
             seq: 43,
             reason: "should-not-overwrite".to_string(),
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -398,6 +412,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
             epoch: 1,
             seq: 42,
             reason: "client-cancelled-lost-intent".to_string(),
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -413,6 +428,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
             epoch: 1,
             seq: 42,
             reason: "retry-skip".to_string(),
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -462,6 +478,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
             epoch: 1,
             seq: 42,
             owner_epoch: Some(1),
+            stream_era: None,
         })
         .await
         .unwrap()
@@ -481,6 +498,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
             epoch: 1,
             expected_w: 41,
             new_w: 43,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -499,6 +517,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
                 epoch: 1,
                 seq: 42,
                 owner_epoch: None,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::OperationExpired,
@@ -511,6 +530,7 @@ async fn gap_blocks_advance_skip_tombstones_gap_and_wins_against_late_write() {
                 epoch: 1,
                 seq: 43,
                 reason: "too-late".to_string(),
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::OperationExpired,
@@ -530,6 +550,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
             owner_epoch: 1,
             max_unacked_window: Some(3),
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -594,6 +615,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
                 owner_epoch: 1,
                 epoch: 1,
                 last_seq: 2,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::ProducerWatermarkConflict,
@@ -605,6 +627,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
                 owner_epoch: 1,
                 epoch: 1,
                 last_seq: 3,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::ProducerWatermarkConflict,
@@ -618,6 +641,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
             epoch: 1,
             seq: 2,
             reason: "gap-closed".to_string(),
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -628,6 +652,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
             epoch: 1,
             expected_w: 0,
             new_w: 2,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -653,6 +678,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
             owner_epoch: 1,
             epoch: 1,
             last_seq: 4,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -666,6 +692,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
             owner_epoch: 1,
             epoch: 1,
             last_seq: 4,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -695,6 +722,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
                 epoch: 1,
                 seq: 4,
                 owner_epoch: None,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::OperationExpired,
@@ -707,6 +735,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
             owner_epoch: 1,
             max_unacked_window: None,
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -720,6 +749,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
             owner_epoch: 1,
             max_unacked_window: None,
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -752,6 +782,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
                 epoch: 1,
                 seq: 1,
                 owner_epoch: None,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::OperationExpired,
@@ -765,6 +796,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
             owner_epoch: 1,
             epoch: 1,
             last_seq: 4,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -793,6 +825,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
             owner_epoch: 1,
             max_unacked_window: Some(2),
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -812,6 +845,7 @@ async fn admission_window_future_epoch_and_epoch_sealing_lifecycle() {
                 epoch: 2,
                 seq: 3,
                 reason: "late-skip-after-shrink".to_string(),
+                stream_era: None,
             })
             .await
             .unwrap(),
@@ -849,6 +883,7 @@ async fn two_instance_takeover_fences_old_owner_and_serializes_concurrent_writes
             owner_epoch: 1,
             max_unacked_window: Some(32),
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -876,6 +911,7 @@ async fn two_instance_takeover_fences_old_owner_and_serializes_concurrent_writes
             owner_epoch: 2,
             max_unacked_window: None,
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -891,6 +927,7 @@ async fn two_instance_takeover_fences_old_owner_and_serializes_concurrent_writes
                 owner_epoch: 1,
                 max_unacked_window: None,
                 enforcement_mode: None,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::ProducerFenced,
@@ -919,6 +956,7 @@ async fn two_instance_takeover_fences_old_owner_and_serializes_concurrent_writes
                 epoch: 1,
                 seq: 4,
                 reason: "stale".to_string(),
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::ProducerFenced,
@@ -931,6 +969,7 @@ async fn two_instance_takeover_fences_old_owner_and_serializes_concurrent_writes
                 epoch: 1,
                 expected_w: 0,
                 new_w: 3,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::ProducerFenced,
@@ -942,6 +981,7 @@ async fn two_instance_takeover_fences_old_owner_and_serializes_concurrent_writes
                 owner_epoch: 1,
                 epoch: 1,
                 last_seq: 3,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::ProducerFenced,
@@ -986,6 +1026,7 @@ async fn two_instance_takeover_fences_old_owner_and_serializes_concurrent_writes
             epoch: 1,
             expected_w: 0,
             new_w: 3,
+            stream_era: None,
         }),
         instance_b.write_producer_multi_transaction(
             ProducerMultiTransactionalWrite::new(
@@ -1023,6 +1064,7 @@ async fn dropped_reply_restart_between_advance_and_purge_and_purge_disable_red_l
             owner_epoch: 1,
             max_unacked_window: Some(32),
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1120,6 +1162,7 @@ async fn dropped_reply_restart_between_advance_and_purge_and_purge_disable_red_l
             epoch: 1,
             expected_w: 0,
             new_w: 4,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1173,6 +1216,7 @@ async fn dropped_reply_restart_between_advance_and_purge_and_purge_disable_red_l
                 epoch: 1,
                 seq: 4,
                 owner_epoch: None,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::OperationExpired,
@@ -1185,6 +1229,7 @@ async fn dropped_reply_restart_between_advance_and_purge_and_purge_disable_red_l
                 owner_epoch: 2,
                 max_unacked_window: None,
                 enforcement_mode: Some(ProducerEnforcementMode::ObserveOnly),
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::InvalidRequest,
@@ -1197,6 +1242,7 @@ async fn dropped_reply_restart_between_advance_and_purge_and_purge_disable_red_l
             epoch: 1,
             seq: 5,
             owner_epoch: None,
+            stream_era: None,
         })
         .await
         .unwrap()
@@ -1257,6 +1303,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
             owner_epoch: 1,
             max_unacked_window: Some(3),
             enforcement_mode: Some(ProducerEnforcementMode::ObserveOnly),
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1291,6 +1338,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
             epoch: 1,
             expected_w: 0,
             new_w: 3,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1322,6 +1370,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
             epoch: 1,
             expected_w: 3,
             new_w: 6,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1351,6 +1400,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
                 epoch: 1,
                 seq: 8,
                 owner_epoch: Some(1),
+                stream_era: None,
             })
             .await
             .unwrap()
@@ -1363,6 +1413,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
                 epoch: 1,
                 seq: 10,
                 owner_epoch: Some(1),
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::ProducerWindowExceeded,
@@ -1390,6 +1441,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
             epoch: 1,
             expected_w: 6,
             new_w: 7,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1444,6 +1496,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
                 owner_epoch: 1,
                 epoch: 1,
                 last_seq: 7,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::InvalidRequest,
@@ -1456,6 +1509,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
             owner_epoch: 1,
             max_unacked_window: None,
             enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1475,6 +1529,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
                 epoch: 1,
                 seq: 7,
                 owner_epoch: Some(1),
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::OperationExpired,
@@ -1486,6 +1541,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
                 owner_epoch: 1,
                 max_unacked_window: None,
                 enforcement_mode: Some(ProducerEnforcementMode::ObserveOnly),
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::InvalidRequest,
@@ -1499,6 +1555,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
             epoch: 1,
             expected_w: 0,
             new_w: 7,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1526,6 +1583,7 @@ async fn observe_only_rollout_records_predictions_without_purging_until_enforced
             epoch: 1,
             expected_w: 7,
             new_w: 8,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1640,6 +1698,7 @@ async fn legacy_entrypoints_reject_reserved_prefix_and_ttl_excludes_active_produ
             owner_epoch: 1,
             max_unacked_window: Some(16),
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1676,6 +1735,7 @@ async fn legacy_entrypoints_reject_reserved_prefix_and_ttl_excludes_active_produ
             epoch: 1,
             seq: 1,
             owner_epoch: Some(1),
+            stream_era: None,
         })
         .await
         .unwrap()
@@ -1714,6 +1774,7 @@ async fn capability_negotiation_legacy_handshake_tenant_isolation_and_low_cardin
                 owner_epoch: 1,
                 max_unacked_window: None,
                 enforcement_mode: None,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::UnsupportedCapability,
@@ -1751,6 +1812,7 @@ async fn capability_negotiation_legacy_handshake_tenant_isolation_and_low_cardin
                             owner_epoch: 1,
                             max_unacked_window: None,
                             enforcement_mode: None,
+                            stream_era: None,
                         },
                     )),
                 })),
@@ -1776,8 +1838,8 @@ async fn capability_negotiation_legacy_handshake_tenant_isolation_and_low_cardin
     // 2. 多租户隔离 + v0.7.8 老指纹向后兼容 + 低基数 Prometheus 指标核验。
     let tenant_a_metrics = Arc::new(DbProxyMetrics::default());
     let tenant_b_metrics = Arc::new(DbProxyMetrics::default());
-    let backend_a = Arc::new(MemoryBackend::new(2).unwrap());
-    let backend_b = Arc::new(MemoryBackend::new(2).unwrap());
+    let backend_a = Arc::new(MemoryBackend::with_producer_watermark_enabled(2, true).unwrap());
+    let backend_b = Arc::new(MemoryBackend::with_producer_watermark_enabled(2, true).unwrap());
     let token_a = "tenant-alpha-secret-token-123456";
     let token_b = "tenant-bravo-secret-token-654321";
     let tenants = vec![
@@ -1864,6 +1926,7 @@ async fn capability_negotiation_legacy_handshake_tenant_isolation_and_low_cardin
             owner_epoch: 1,
             max_unacked_window: Some(8),
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1873,6 +1936,7 @@ async fn capability_negotiation_legacy_handshake_tenant_isolation_and_low_cardin
             owner_epoch: 1,
             max_unacked_window: Some(8),
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1898,6 +1962,7 @@ async fn capability_negotiation_legacy_handshake_tenant_isolation_and_low_cardin
             epoch: 1,
             expected_w: 0,
             new_w: 1,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1910,6 +1975,7 @@ async fn capability_negotiation_legacy_handshake_tenant_isolation_and_low_cardin
                 epoch: 1,
                 seq: 1,
                 owner_epoch: None,
+                stream_era: None,
             })
             .await,
         wire::ErrorCode::OperationExpired,
@@ -1990,6 +2056,7 @@ async fn capability_negotiation_legacy_handshake_tenant_isolation_and_low_cardin
             owner_epoch: 1,
             max_unacked_window: Some(8),
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -2005,7 +2072,7 @@ async fn shared_backend_multi_tenant_same_operation_id_isolation_and_stall_metri
     // 直接在同一存储实例上以双 tenant_id 调用（bind_tenants 按安全隔离策略禁止租户共享后端对象），
     // 验证双租户同名 (producer_id, epoch, seq) 互不冲突、租户 A 清理后不误删租户 B 仍活跃的 claim，
     // 以及水位线停滞时长低基数聚合指标。
-    let shared_backend = MemoryBackend::new(4).unwrap();
+    let shared_backend = MemoryBackend::with_producer_watermark_enabled(4, true).unwrap();
     let metrics = DbProxyMetrics::default();
 
     for tenant in ["tenant-a", "tenant-b"] {
@@ -2017,6 +2084,7 @@ async fn shared_backend_multi_tenant_same_operation_id_isolation_and_stall_metri
                     owner_epoch: 1,
                     max_unacked_window: Some(8),
                     enforcement_mode: None,
+                    stream_era: None,
                 },
             )
             .await
@@ -2096,6 +2164,7 @@ async fn shared_backend_multi_tenant_same_operation_id_isolation_and_stall_metri
                 epoch: 1,
                 expected_w: 0,
                 new_w: 1,
+                stream_era: None,
             },
         )
         .await
@@ -2139,6 +2208,7 @@ async fn shared_backend_multi_tenant_same_operation_id_isolation_and_stall_metri
                 epoch: 1,
                 seq: 1,
                 owner_epoch: Some(1),
+                stream_era: None,
             },
         )
         .await
@@ -2155,6 +2225,7 @@ async fn shared_backend_multi_tenant_same_operation_id_isolation_and_stall_metri
                 epoch: 1,
                 expected_w: 0,
                 new_w: 1,
+                stream_era: None,
             },
         )
         .await
@@ -2170,4 +2241,771 @@ async fn shared_backend_multi_tenant_same_operation_id_isolation_and_stall_metri
     let stats_idle = shared_backend.producer_watermark_stats().await.unwrap();
     assert_eq!(stats_idle.total_unacked_results, 0);
     assert_eq!(stats_idle.max_watermark_stall_ms, 0);
+}
+
+#[tokio::test]
+async fn multi_epoch_sealed_last_seq_retention_idempotent_replay_and_conflict() {
+    let server = TestServer::start().await;
+    let client = connect_client(&server.endpoint, "multi-epoch-seal").await;
+
+    // 连续封存 3 个代次（epoch 1 -> last_seq 3, epoch 2 -> last_seq 5, epoch 3 -> last_seq 2），
+    // 且保持 owner_epoch=1 不变，验证每代封口记录按 (tenant, producer, epoch) 独立持久化。
+    let planned = [(1_u64, 3_u64), (2_u64, 5_u64), (3_u64, 2_u64)];
+    for (expected_epoch, last_seq) in planned {
+        let state = client
+            .open_producer_stream(OpenProducerStreamRequest {
+                producer_id: "multi-seal-prod".to_string(),
+                owner_epoch: 1,
+                max_unacked_window: Some(16),
+                enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                stream_era: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.active_epoch, expected_epoch);
+        assert_eq!(state.stream_era, 1);
+        for seq in 1..=last_seq {
+            client
+                .write_producer_multi_transaction(
+                    ProducerMultiTransactionalWrite::new(
+                        "multi-seal-prod",
+                        1,
+                        expected_epoch,
+                        seq,
+                        vec![record_write(
+                            "seal_hist",
+                            &format!("e{expected_epoch}-s{seq}"),
+                            0,
+                            b"ok",
+                        )],
+                        b"ok".to_vec(),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let sealed = client
+            .seal_producer_epoch(SealProducerEpochRequest {
+                producer_id: "multi-seal-prod".to_string(),
+                owner_epoch: 1,
+                epoch: expected_epoch,
+                last_seq,
+                stream_era: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(sealed.sealed_max_epoch, expected_epoch);
+        assert_eq!(sealed.retired_through, last_seq);
+        assert!(!sealed.already_sealed);
+    }
+
+    // 直接查询持久化的按代封口表，确认全部历史代次 last_seq 完整保留。
+    let all_sealed = server
+        .backend
+        .list_producer_sealed_epochs("default", "multi-seal-prod")
+        .await
+        .unwrap();
+    assert_eq!(all_sealed.len(), 3);
+    assert_eq!(
+        all_sealed
+            .iter()
+            .map(|r| (r.epoch, r.last_seq))
+            .collect::<Vec<_>>(),
+        vec![(1, 3), (2, 5), (3, 2)]
+    );
+    let e1_record = server
+        .backend
+        .get_producer_sealed_epoch("default", "multi-seal-prod", 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(e1_record.last_seq, 3);
+    assert_eq!(e1_record.owner_epoch, 1);
+
+    // 重复封存早期已封代次 epoch=1 / epoch=2：同 last_seq 返回幂等成功，不同 last_seq 返回确定冲突。
+    for (epoch, last_seq) in [(1_u64, 3_u64), (2_u64, 5_u64), (3_u64, 2_u64)] {
+        let replay = client
+            .seal_producer_epoch(SealProducerEpochRequest {
+                producer_id: "multi-seal-prod".to_string(),
+                owner_epoch: 1,
+                epoch,
+                last_seq,
+                stream_era: None,
+            })
+            .await
+            .unwrap();
+        assert!(replay.already_sealed);
+        assert_eq!(replay.sealed_max_epoch, 3);
+        assert_eq!(replay.retired_through, last_seq);
+
+        assert_remote_code(
+            client
+                .seal_producer_epoch(SealProducerEpochRequest {
+                    producer_id: "multi-seal-prod".to_string(),
+                    owner_epoch: 1,
+                    epoch,
+                    last_seq: last_seq + 1,
+                    stream_era: None,
+                })
+                .await,
+            wire::ErrorCode::ProducerWatermarkConflict,
+        );
+    }
+
+    // 模拟重启恢复：重启后早期已封代次依然保留并继续满足幂等与冲突判定。
+    let snapshot = server.backend.snapshot_durable_state().await;
+    server.stop().await;
+    let restored = Arc::new(
+        MemoryBackend::restore_from_durable_state(4, snapshot)
+            .await
+            .unwrap(),
+    );
+    let restarted = TestServer::start_with_backend(restored).await;
+    let client2 = connect_client(&restarted.endpoint, "multi-epoch-seal-restarted").await;
+    let replay_after_restart = client2
+        .seal_producer_epoch(SealProducerEpochRequest {
+            producer_id: "multi-seal-prod".to_string(),
+            owner_epoch: 1,
+            epoch: 1,
+            last_seq: 3,
+            stream_era: None,
+        })
+        .await
+        .unwrap();
+    assert!(replay_after_restart.already_sealed);
+    assert_eq!(replay_after_restart.retired_through, 3);
+    assert_remote_code(
+        client2
+            .seal_producer_epoch(SealProducerEpochRequest {
+                producer_id: "multi-seal-prod".to_string(),
+                owner_epoch: 1,
+                epoch: 2,
+                last_seq: 4,
+                stream_era: None,
+            })
+            .await,
+        wire::ErrorCode::ProducerWatermarkConflict,
+    );
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn producer_stream_era_rotation_isolates_stale_writers_until_clean_reopen() {
+    let server = TestServer::start().await;
+    let client = connect_client(&server.endpoint, "stream-era-isolation").await;
+
+    // 0. 验证 Wave 5A-1 旧指纹（PRE_PRODUCER_STREAM_ERA_PROTOCOL_FINGERPRINT_V2）仍兼容握手。
+    {
+        let mut legacy = TcpStream::connect(&server.endpoint).await.unwrap();
+        write_message(
+            &mut legacy,
+            &wire::ClientFrame {
+                body: Some(wire::client_frame::Body::Hello(wire::ClientHello {
+                    protocol_version: PROTOCOL_VERSION,
+                    protocol_fingerprint: PRE_PRODUCER_STREAM_ERA_PROTOCOL_FINGERPRINT_V2
+                        .to_string(),
+                    auth_token: TOKEN.to_string(),
+                    client_name: "pre-stream-era".to_string(),
+                    capabilities: vec![PRODUCER_WATERMARK_CAPABILITY.to_string()],
+                    required_capabilities: vec![PRODUCER_WATERMARK_CAPABILITY.to_string()],
+                })),
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .unwrap();
+        let reply = read_message::<_, wire::ServerFrame>(&mut legacy, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(wire::server_frame::Body::Hello(hello)) = reply.body else {
+            panic!("expected ServerHello");
+        };
+        assert!(hello.accepted);
+        assert_eq!(
+            hello.protocol_fingerprint,
+            PRE_PRODUCER_STREAM_ERA_PROTOCOL_FINGERPRINT_V2
+        );
+    }
+
+    // 1. 初始 stream_era=1 下打开流并提交 seq=1。
+    let opened = client
+        .open_producer_stream(OpenProducerStreamRequest {
+            producer_id: "era-prod".to_string(),
+            owner_epoch: 1,
+            max_unacked_window: Some(16),
+            enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+            stream_era: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(opened.stream_era, 1);
+
+    client
+        .write_producer_multi_transaction(
+            ProducerMultiTransactionalWrite::new(
+                "era-prod",
+                1,
+                1,
+                1,
+                vec![record_write("era", "k1", 0, b"v1")],
+                b"ok1".to_vec(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 2. 数据库从备份回退恢复后执行 RotateProducerStreamEra：权威代次 1 -> 2，既有流被隔离。
+    let rotated = client
+        .rotate_producer_stream_era(RotateProducerStreamEraRequest {
+            reason: "db-backup-rollback-recovery".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rotated.previous_stream_era, 1);
+    assert_eq!(rotated.new_stream_era, 2);
+    assert_eq!(rotated.isolated_streams, 1);
+
+    // 3. 在重新打开流之前，无论携带旧 stream_era=1、省略 stream_era，甚至携带 stream_era=2，
+    // 一切写/跳过/推进/封代均被确定拒绝（ProducerFenced）；旧写入方沿用旧 owner_epoch 重试 Open 亦被拒绝。
+    for candidate_era in [None, Some(1), Some(2)] {
+        let mut req = ProducerMultiTransactionalWrite::new(
+            "era-prod",
+            1,
+            1,
+            2,
+            vec![record_write("era", "k2", 0, b"blocked")],
+            b"blocked".to_vec(),
+        )
+        .unwrap();
+        req.stream_era = candidate_era;
+        assert_remote_code(
+            client.write_producer_multi_transaction(req).await,
+            wire::ErrorCode::ProducerFenced,
+        );
+    }
+    assert_remote_code(
+        client
+            .skip_producer_stream_seq(SkipProducerStreamSeqRequest {
+                producer_id: "era-prod".to_string(),
+                owner_epoch: 1,
+                epoch: 1,
+                seq: 2,
+                reason: "blocked-skip".to_string(),
+                stream_era: Some(1),
+            })
+            .await,
+        wire::ErrorCode::ProducerFenced,
+    );
+    assert_remote_code(
+        client
+            .advance_producer_watermark(AdvanceProducerWatermarkRequest {
+                producer_id: "era-prod".to_string(),
+                owner_epoch: 1,
+                epoch: 1,
+                expected_w: 0,
+                new_w: 1,
+                stream_era: None,
+            })
+            .await,
+        wire::ErrorCode::ProducerFenced,
+    );
+    assert_remote_code(
+        client
+            .seal_producer_epoch(SealProducerEpochRequest {
+                producer_id: "era-prod".to_string(),
+                owner_epoch: 1,
+                epoch: 1,
+                last_seq: 1,
+                stream_era: Some(1),
+            })
+            .await,
+        wire::ErrorCode::ProducerFenced,
+    );
+    assert_remote_code(
+        client
+            .open_producer_stream(OpenProducerStreamRequest {
+                producer_id: "era-prod".to_string(),
+                owner_epoch: 1,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: None,
+            })
+            .await,
+        wire::ErrorCode::ProducerFenced,
+    );
+    assert_remote_code(
+        client
+            .open_producer_stream(OpenProducerStreamRequest {
+                producer_id: "era-prod".to_string(),
+                owner_epoch: 2,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: Some(1),
+            })
+            .await,
+        wire::ErrorCode::ProducerFenced,
+    );
+
+    // 核对恢复前已确认前缀：不带过期 stream_era 的只读查询仍可用，带过期 stream_era=1 的查询被拒绝。
+    let reconciled = client
+        .get_producer_stream_result(GetProducerStreamResultRequest {
+            producer_id: "era-prod".to_string(),
+            epoch: 1,
+            seq: 1,
+            owner_epoch: None,
+            stream_era: None,
+        })
+        .await
+        .unwrap();
+    assert!(reconciled.is_some());
+    assert_remote_code(
+        client
+            .get_producer_stream_result(GetProducerStreamResultRequest {
+                producer_id: "era-prod".to_string(),
+                epoch: 1,
+                seq: 1,
+                owner_epoch: None,
+                stream_era: Some(1),
+            })
+            .await,
+        wire::ErrorCode::ProducerFenced,
+    );
+
+    // 4. 恢复方以新代次重新打开流后恢复写权限；旧写入方（省略或携带 stream_era=1）仍持续被隔离。
+    let reopened = client
+        .open_producer_stream(OpenProducerStreamRequest {
+            producer_id: "era-prod".to_string(),
+            owner_epoch: 2,
+            max_unacked_window: None,
+            enforcement_mode: None,
+            stream_era: Some(2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reopened.stream_era, 2);
+    assert_eq!(reopened.owner_epoch, 2);
+    assert_eq!(reopened.highest_recorded_seq, 1);
+
+    // 即使携带正确的 owner_epoch=2，若未携带新 stream_era=2（例如未升级客户端省略或携带 1），仍被拒绝。
+    for stale_era in [None, Some(1)] {
+        let mut stale_write = ProducerMultiTransactionalWrite::new(
+            "era-prod",
+            2,
+            1,
+            2,
+            vec![record_write("era", "k2", 0, b"stale")],
+            b"stale".to_vec(),
+        )
+        .unwrap();
+        stale_write.stream_era = stale_era;
+        assert_remote_code(
+            client.write_producer_multi_transaction(stale_write).await,
+            wire::ErrorCode::ProducerFenced,
+        );
+    }
+
+    // 携带新 stream_era=2 的写入与推进恢复成功。
+    let recovered_write = client
+        .write_producer_multi_transaction(
+            ProducerMultiTransactionalWrite::new(
+                "era-prod",
+                2,
+                1,
+                2,
+                vec![record_write("era", "k2", 0, b"recovered")],
+                b"ok2".to_vec(),
+            )
+            .unwrap()
+            .with_stream_era(2),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        recovered_write,
+        ProducerMultiTransactionOutcome::Applied { .. }
+    ));
+    let adv = client
+        .advance_producer_watermark(AdvanceProducerWatermarkRequest {
+            producer_id: "era-prod".to_string(),
+            owner_epoch: 2,
+            epoch: 1,
+            expected_w: 0,
+            new_w: 2,
+            stream_era: Some(2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(adv.retired_through, 2);
+    assert!(adv.advanced);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn open_producer_stream_rejects_omitted_stream_era_after_rotation_for_higher_owner_epoch_and_new_stream()
+ {
+    use tiangz_dbproxy_server::DbProxyBackend;
+
+    let server = TestServer::start().await;
+    let client = connect_client(&server.endpoint, "stream-era-bypass-regression").await;
+
+    // 准备两条位于备份点（stream_era=1, owner_epoch=1）的流：一条活跃流、一条刚封存待翻代的流。
+    let active_open = client
+        .open_producer_stream(OpenProducerStreamRequest {
+            producer_id: "backup-active".to_string(),
+            owner_epoch: 1,
+            max_unacked_window: Some(16),
+            enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+            stream_era: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(active_open.stream_era, 1);
+    client
+        .write_producer_multi_transaction(
+            ProducerMultiTransactionalWrite::new(
+                "backup-active",
+                1,
+                1,
+                1,
+                vec![record_write("bkp", "a1", 0, b"v1")],
+                b"r1".to_vec(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let sealed_open = client
+        .open_producer_stream(OpenProducerStreamRequest {
+            producer_id: "backup-sealed".to_string(),
+            owner_epoch: 1,
+            max_unacked_window: Some(16),
+            enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+            stream_era: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(sealed_open.stream_era, 1);
+    client
+        .write_producer_multi_transaction(
+            ProducerMultiTransactionalWrite::new(
+                "backup-sealed",
+                1,
+                1,
+                1,
+                vec![record_write("bkp", "s1", 0, b"sv1")],
+                b"sr1".to_vec(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    client
+        .seal_producer_epoch(SealProducerEpochRequest {
+            producer_id: "backup-sealed".to_string(),
+            owner_epoch: 1,
+            epoch: 1,
+            last_seq: 1,
+            stream_era: None,
+        })
+        .await
+        .unwrap();
+
+    // 模拟数据库回退并旋转权威代次 1 -> 2。
+    let rotated = client
+        .rotate_producer_stream_era(RotateProducerStreamEraRequest {
+            reason: "rollback-bypass-regression".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rotated.previous_stream_era, 1);
+    assert_eq!(rotated.new_stream_era, 2);
+    assert_eq!(rotated.isolated_streams, 2);
+
+    // 场景 (a)：恢复后旧写入方持有更高 owner_epoch=2 但省略 stream_era，必须拒绝且不得修改原流状态。
+    assert_remote_code(
+        client
+            .open_producer_stream(OpenProducerStreamRequest {
+                producer_id: "backup-active".to_string(),
+                owner_epoch: 2,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: None,
+            })
+            .await,
+        wire::ErrorCode::ProducerFenced,
+    );
+    let backend_bypass_a = server
+        .backend
+        .open_producer_stream(
+            "default",
+            OpenProducerStreamRequest {
+                producer_id: "backup-active".to_string(),
+                owner_epoch: 2,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        backend_bypass_a,
+        Err(BackendError::Core(StoreError::ProducerStreamEraStale {
+            expected: 1,
+            actual: 2,
+            ..
+        }))
+    ));
+    let backend_sealed_bypass_a = server
+        .backend
+        .open_producer_stream(
+            "default",
+            OpenProducerStreamRequest {
+                producer_id: "backup-sealed".to_string(),
+                owner_epoch: 2,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        backend_sealed_bypass_a,
+        Err(BackendError::Core(StoreError::ProducerStreamEraStale {
+            expected: 1,
+            actual: 2,
+            ..
+        }))
+    ));
+
+    // 确认 backup-active 既未解锁 stream_era 也未提升 owner_epoch。
+    assert_remote_code(
+        client
+            .write_producer_multi_transaction(
+                ProducerMultiTransactionalWrite::new(
+                    "backup-active",
+                    2,
+                    1,
+                    2,
+                    vec![record_write("bkp", "a2", 0, b"blocked")],
+                    b"blocked".to_vec(),
+                )
+                .unwrap()
+                .with_stream_era(2),
+            )
+            .await,
+        wire::ErrorCode::ProducerFenced,
+    );
+    let still_owner_1 = client
+        .get_producer_stream_result(GetProducerStreamResultRequest {
+            producer_id: "backup-active".to_string(),
+            epoch: 1,
+            seq: 1,
+            owner_epoch: Some(1),
+            stream_era: None,
+        })
+        .await
+        .unwrap();
+    assert!(still_owner_1.is_some());
+
+    // 显式携带 stream_era=Some(2) 且沿用 owner_epoch=1 能成功打开（反证 owner_epoch 未被误改写为 2）。
+    let unlocked_active = client
+        .open_producer_stream(OpenProducerStreamRequest {
+            producer_id: "backup-active".to_string(),
+            owner_epoch: 1,
+            max_unacked_window: None,
+            enforcement_mode: None,
+            stream_era: Some(2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(unlocked_active.stream_era, 2);
+    assert_eq!(unlocked_active.owner_epoch, 1);
+
+    // 已封存流同样仅在显式携带 stream_era=Some(2) 时才解锁并分配 epoch=2；且未误提升 owner_epoch。
+    let unlocked_sealed = client
+        .open_producer_stream(OpenProducerStreamRequest {
+            producer_id: "backup-sealed".to_string(),
+            owner_epoch: 1,
+            max_unacked_window: None,
+            enforcement_mode: None,
+            stream_era: Some(2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(unlocked_sealed.stream_era, 2);
+    assert_eq!(unlocked_sealed.owner_epoch, 1);
+    assert_eq!(unlocked_sealed.active_epoch, 2);
+    assert_eq!(unlocked_sealed.retired_through, 0);
+
+    // 额外校验：显式携带新 stream_era=2 但 owner_epoch 过期时必须拒绝且不得把流从旧 era 提前解锁。
+    client
+        .open_producer_stream(OpenProducerStreamRequest {
+            producer_id: "backup-active".to_string(),
+            owner_epoch: 3,
+            max_unacked_window: None,
+            enforcement_mode: None,
+            stream_era: Some(2),
+        })
+        .await
+        .unwrap();
+    let rotated_again = client
+        .rotate_producer_stream_era(RotateProducerStreamEraRequest {
+            reason: "verify-atomic-owner-epoch-rejection".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rotated_again.new_stream_era, 3);
+    let stale_owner_on_new_era = server
+        .backend
+        .open_producer_stream(
+            "default",
+            OpenProducerStreamRequest {
+                producer_id: "backup-active".to_string(),
+                owner_epoch: 2,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: Some(3),
+            },
+        )
+        .await;
+    assert!(matches!(
+        stale_owner_on_new_era,
+        Err(BackendError::Core(StoreError::ProducerOwnerEpochStale {
+            expected: 2,
+            actual: 3,
+            ..
+        }))
+    ));
+    assert_remote_code(
+        client
+            .write_producer_multi_transaction(
+                ProducerMultiTransactionalWrite::new(
+                    "backup-active",
+                    3,
+                    1,
+                    2,
+                    vec![record_write("bkp", "still-locked", 0, b"blocked")],
+                    b"blocked".to_vec(),
+                )
+                .unwrap()
+                .with_stream_era(3),
+            )
+            .await,
+        wire::ErrorCode::ProducerFenced,
+    );
+
+    // 场景 (b)：备份中不存在的全新流在旋转后省略 stream_era 或携带旧代次，必须拒绝且不得插入流记录。
+    let streams_before = server
+        .backend
+        .producer_watermark_stats()
+        .await
+        .unwrap()
+        .stream_count;
+    for stale_era in [None, Some(1), Some(2)] {
+        assert_remote_code(
+            client
+                .open_producer_stream(OpenProducerStreamRequest {
+                    producer_id: "new-post-backup".to_string(),
+                    owner_epoch: 1,
+                    max_unacked_window: Some(16),
+                    enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                    stream_era: stale_era,
+                })
+                .await,
+            wire::ErrorCode::ProducerFenced,
+        );
+    }
+    let backend_bypass_b = server
+        .backend
+        .open_producer_stream(
+            "default",
+            OpenProducerStreamRequest {
+                producer_id: "new-post-backup".to_string(),
+                owner_epoch: 1,
+                max_unacked_window: Some(16),
+                enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                stream_era: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        backend_bypass_b,
+        Err(BackendError::Core(StoreError::ProducerStreamEraStale {
+            expected: 1,
+            actual: 3,
+            ..
+        }))
+    ));
+    assert_eq!(
+        server
+            .backend
+            .producer_watermark_stats()
+            .await
+            .unwrap()
+            .stream_count,
+        streams_before,
+        "rejected OpenProducerStream must not insert a new stream row"
+    );
+    assert_remote_code(
+        client
+            .get_producer_stream_result(GetProducerStreamResultRequest {
+                producer_id: "new-post-backup".to_string(),
+                epoch: 1,
+                seq: 1,
+                owner_epoch: None,
+                stream_era: None,
+            })
+            .await,
+        wire::ErrorCode::InvalidRequest,
+    );
+
+    // 显式携带当前权威 stream_era=Some(3) 后，全新流可正常创建并写入。
+    let created_new = client
+        .open_producer_stream(OpenProducerStreamRequest {
+            producer_id: "new-post-backup".to_string(),
+            owner_epoch: 1,
+            max_unacked_window: Some(16),
+            enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+            stream_era: Some(3),
+        })
+        .await
+        .unwrap();
+    assert_eq!(created_new.stream_era, 3);
+    assert_eq!(created_new.owner_epoch, 1);
+    assert_eq!(created_new.active_epoch, 1);
+    assert_eq!(
+        server
+            .backend
+            .producer_watermark_stats()
+            .await
+            .unwrap()
+            .stream_count,
+        streams_before + 1
+    );
+    let new_write = client
+        .write_producer_multi_transaction(
+            ProducerMultiTransactionalWrite::new(
+                "new-post-backup",
+                1,
+                1,
+                1,
+                vec![record_write("bkp", "new1", 0, b"ok")],
+                b"ok".to_vec(),
+            )
+            .unwrap()
+            .with_stream_era(3),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        new_write,
+        ProducerMultiTransactionOutcome::Applied { .. }
+    ));
+
+    server.stop().await;
 }

@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -18,16 +18,18 @@ use tiangz_dbproxy_core::{
     MultiRecordTransactionalWriteOutcome, OpenProducerStreamRequest, PRODUCER_DIGEST_BYTES,
     PRODUCER_MULTI_TRANSACTION_OP_KIND, PRODUCER_SKIP_OP_KIND, PRODUCER_WATERMARK_CAPABILITY,
     ProducerEnforcementMode, ProducerEpochSealOutcome, ProducerMultiTransactionOutcome,
-    ProducerMultiTransactionalWrite, ProducerStreamResultOutcome, ProducerStreamResultRecord,
-    ProducerStreamState, ProducerWatermarkAdvanceOutcome, ProducerWatermarkStats, RecordKey,
-    ReleaseLeaseRequest, RenewLeaseRequest, Revision, RotateLeaseAuthorityEraOutcome,
-    RotateLeaseAuthorityEraRequest, SealProducerEpochRequest, SkipProducerSeqOutcome,
+    ProducerMultiTransactionalWrite, ProducerSealedEpochRecord, ProducerStreamResultOutcome,
+    ProducerStreamResultRecord, ProducerStreamState, ProducerWatermarkAdvanceOutcome,
+    ProducerWatermarkStats, RecordKey, ReleaseLeaseRequest, RenewLeaseRequest, Revision,
+    RotateLeaseAuthorityEraOutcome, RotateLeaseAuthorityEraRequest, RotateProducerStreamEraOutcome,
+    RotateProducerStreamEraRequest, SealProducerEpochRequest, SkipProducerSeqOutcome,
     SkipProducerStreamSeqRequest, SnapshotEnvelope, SnapshotWrite, SnapshotWriteOutcome,
     StoreError, TradeEnvelope, TradeReceipt, TradeTransaction, TradeTransactionOutcome,
     TransactionReceipt, TransactionRecordReceipt, TransactionalRecordWrite, TransactionalWrite,
     TransactionalWriteOutcome, compute_producer_skip_digest, format_producer_operation_id,
     is_reserved_producer_operation_id, normalize_lease_fences, normalize_trade_transaction,
     reject_reserved_producer_operation_id, validate_max_unacked_window, validate_persisted_text,
+    validate_positive_persisted_u64, validate_producer_id,
 };
 use tiangz_dbproxy_storage::{ProducerStreamObservation, validate_producer_purge_batch_size};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -35,7 +37,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use crate::{
     BackendError, DbProxyBackend,
     lease_authority::{
-        MemoryLeaseSnapshot, MemoryLeaseStore, normalize_write_fences,
+        LeaseRequestPurger, MemoryLeaseSnapshot, MemoryLeaseStore, normalize_write_fences,
         require_lease_fencing_enabled,
     },
 };
@@ -65,7 +67,25 @@ struct MemoryProducerResult {
 }
 
 #[derive(Clone, Debug)]
+struct MemoryProducerAuthority {
+    stream_era: u64,
+    last_rotation_reason: String,
+    last_rotated_at_unix_ms: u64,
+}
+
+impl Default for MemoryProducerAuthority {
+    fn default() -> Self {
+        Self {
+            stream_era: 1,
+            last_rotation_reason: "initial".to_string(),
+            last_rotated_at_unix_ms: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct MemoryProducerStream {
+    stream_era: u64,
     owner_epoch: u64,
     active_epoch: u64,
     retired_through: u64,
@@ -74,7 +94,58 @@ struct MemoryProducerStream {
     sealed_last_seq: u64,
     max_unacked_window: u64,
     enforcement_mode: ProducerEnforcementMode,
+    sealed_epochs: BTreeMap<u64, ProducerSealedEpochRecord>,
     results: BTreeMap<(u64, u64), MemoryProducerResult>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MemoryProducerState {
+    authorities: HashMap<String, MemoryProducerAuthority>,
+    streams: HashMap<(String, String), MemoryProducerStream>,
+}
+
+impl MemoryProducerState {
+    fn authority_era(&self, tenant_id: &str) -> u64 {
+        self.authorities
+            .get(tenant_id)
+            .map_or(1, |auth| auth.stream_era)
+    }
+
+    fn verify_writer_era(
+        &self,
+        tenant_id: &str,
+        producer_id: &str,
+        stream_era: u64,
+        request_stream_era: Option<u64>,
+    ) -> Result<(), BackendError> {
+        let authority_era = self.authority_era(tenant_id);
+        if stream_era != authority_era {
+            return Err(StoreError::ProducerStreamEraStale {
+                producer_id: producer_id.to_string(),
+                expected: request_stream_era.unwrap_or(stream_era),
+                actual: authority_era,
+            }
+            .into());
+        }
+        let effective_req_era = request_stream_era.unwrap_or(1);
+        if effective_req_era != authority_era {
+            return Err(StoreError::ProducerStreamEraStale {
+                producer_id: producer_id.to_string(),
+                expected: effective_req_era,
+                actual: authority_era,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+fn memory_now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().min(u128::from(i64::MAX as u64)) as u64
+        })
 }
 
 impl MemoryProducerStream {
@@ -97,7 +168,7 @@ impl MemoryProducerStream {
 #[derive(Clone)]
 pub struct MemoryDurableSnapshot {
     snapshots: Vec<(RecordKey, SnapshotEnvelope)>,
-    producer_streams: HashMap<(String, String), MemoryProducerStream>,
+    producer_state: MemoryProducerState,
     producer_operation_claims: Vec<String>,
     producer_watermark_enabled: bool,
     producer_purge_enabled: bool,
@@ -238,7 +309,7 @@ pub struct MemoryBackend {
     receipt_shards: Vec<Arc<Mutex<ReceiptShard>>>,
     trade_shards: Vec<Arc<Mutex<TradeShard>>>,
     trade_identifiers: Arc<Mutex<TradeIdentifiers>>,
-    producer_streams: Arc<Mutex<HashMap<(String, String), MemoryProducerStream>>>,
+    producer_state: Arc<Mutex<MemoryProducerState>>,
     producer_watermark_enabled: bool,
     producer_purge_enabled: AtomicBool,
     lease_store: Arc<MemoryLeaseStore>,
@@ -246,11 +317,14 @@ pub struct MemoryBackend {
 }
 
 impl MemoryBackend {
+    /// 构造默认无持久性的内存后端；非耐久存储默认不宣告 `producer_watermark_v1` 与 `lease_fencing_v1`。
+    /// Constructs a volatile in-memory backend; durable capabilities default to disabled unless opted in.
     pub fn new(shards: usize) -> Result<Self, BackendError> {
-        Self::with_producer_watermark_enabled(shards, true)
+        Self::with_producer_watermark_enabled(shards, false)
     }
 
     /// 构造共享同一 [`MemoryLeaseStore`] 的内存数据面后端，供控制面与数据面分离进程验收测试使用。
+    /// 默认不宣告耐久能力，调用方按需链式开启 `.with_lease_fencing_enabled(true)` / `.with_producer_watermark(true)`。
     /// Constructs a memory data-plane backend backed by a shared [`MemoryLeaseStore`].
     pub fn with_shared_lease_store(
         shards: usize,
@@ -259,6 +333,13 @@ impl MemoryBackend {
         let mut backend = Self::new(shards)?;
         backend.lease_store = lease_store;
         Ok(backend)
+    }
+
+    /// 启动前显式开关 `producer_watermark_v1` 能力（仅测试/显式场景开启）。
+    /// Explicitly toggles `producer_watermark_v1` capability before serving traffic.
+    pub fn with_producer_watermark(mut self, enabled: bool) -> Self {
+        self.producer_watermark_enabled = enabled;
+        self
     }
 
     /// 启动前显式开关 `lease_fencing_v1` 能力（用于能力协商与不支持后端 fail-closed 测试）。
@@ -283,8 +364,21 @@ impl MemoryBackend {
         self.lease_store.advance_clock(delta);
     }
 
-    /// 构造内存后端并显式控制是否启用 `producer_watermark_v1` 能力（用于能力协商降级拒绝测试）。
-    /// Constructs a memory backend with explicit `producer_watermark_v1` capability toggle.
+    /// 有界分批清理严格早于 `cutoff_ms` 的过期租约幂等回执，与 PostgreSQL 维护清理同构。
+    /// Bounded batch purge of expired lease request receipts strictly older than `cutoff_ms`.
+    pub async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, BackendError> {
+        Ok(self
+            .lease_store
+            .purge_expired_lease_requests(cutoff_ms, batch_size)
+            .await?)
+    }
+
+    /// 构造内存后端并显式控制是否启用 `producer_watermark_v1` 能力（`lease_fencing_v1` 仍默认关闭）。
+    /// Constructs a memory backend with explicit `producer_watermark_v1` toggle (`lease_fencing_v1` defaults to false).
     pub fn with_producer_watermark_enabled(
         shards: usize,
         producer_watermark_enabled: bool,
@@ -305,11 +399,11 @@ impl MemoryBackend {
                 .map(|_| Arc::new(Mutex::new(TradeShard::default())))
                 .collect(),
             trade_identifiers: Arc::new(Mutex::new(TradeIdentifiers::default())),
-            producer_streams: Arc::new(Mutex::new(HashMap::new())),
+            producer_state: Arc::new(Mutex::new(MemoryProducerState::default())),
             producer_watermark_enabled,
             producer_purge_enabled: AtomicBool::new(true),
             lease_store: Arc::new(MemoryLeaseStore::new()),
-            lease_fencing_enabled: true,
+            lease_fencing_enabled: false,
         })
     }
 
@@ -331,7 +425,8 @@ impl MemoryBackend {
         if !self.is_producer_purge_enabled() {
             return Ok(0);
         }
-        let mut streams = self.producer_streams.lock().await;
+        let mut state = self.producer_state.lock().await;
+        let streams = &mut state.streams;
         let mut removed_ops = Vec::new();
         'outer: for stream in streams.values_mut() {
             let eligible_keys: Vec<(u64, u64)> = stream
@@ -386,12 +481,13 @@ impl MemoryBackend {
     /// 模拟原有按时间退休任务：仅退休无 commit effects 且不属于 `tz:ps:v1:` 水位线流的旧多记录回执。
     /// Simulates legacy TTL retirement, strictly excluding `tz:ps:v1:` active producer stream receipts.
     pub async fn simulate_legacy_ttl_retirement(&self) -> u64 {
-        let streams = self.producer_streams.lock().await;
-        let active_producer_ops: HashSet<String> = streams
+        let state = self.producer_state.lock().await;
+        let active_producer_ops: HashSet<String> = state
+            .streams
             .values()
             .flat_map(|s| s.results.values().map(|r| r.operation_id.clone()))
             .collect();
-        drop(streams);
+        drop(state);
         let mut retired = 0_u64;
         for shard in &self.receipt_shards {
             let mut receipts = shard.lock().await;
@@ -417,29 +513,66 @@ impl MemoryBackend {
     /// 查询某租户下指定生产者当前在库中的结果行数（供清理与重启验收测试核验）。
     /// Returns the number of retained result rows for one producer stream (for acceptance tests).
     pub async fn producer_result_count(&self, tenant_id: &str, producer_id: &str) -> usize {
-        let streams = self.producer_streams.lock().await;
-        streams
+        let state = self.producer_state.lock().await;
+        state
+            .streams
             .get(&(tenant_id.to_string(), producer_id.to_string()))
             .map_or(0, |stream| stream.results.len())
+    }
+
+    /// 查询内存中某生产者流指定已封代次的封口记录（与 `dbproxy_producer_sealed_epochs` 同构）。
+    /// Queries the recorded sealed epoch entry for a producer stream in memory.
+    pub async fn get_producer_sealed_epoch(
+        &self,
+        tenant_id: &str,
+        producer_id: &str,
+        epoch: u64,
+    ) -> Result<Option<ProducerSealedEpochRecord>, BackendError> {
+        Self::validate_tenant(tenant_id)?;
+        validate_producer_id(producer_id)?;
+        validate_positive_persisted_u64(epoch, "epoch must be in 1..=i64::MAX")?;
+        let state = self.producer_state.lock().await;
+        Ok(state
+            .streams
+            .get(&(tenant_id.to_string(), producer_id.to_string()))
+            .and_then(|stream| stream.sealed_epochs.get(&epoch).cloned()))
+    }
+
+    /// 按代次升序列出内存中某生产者流的全部已封代次记录。
+    /// Lists all persisted sealed epoch entries for a producer stream in ascending epoch order.
+    pub async fn list_producer_sealed_epochs(
+        &self,
+        tenant_id: &str,
+        producer_id: &str,
+    ) -> Result<Vec<ProducerSealedEpochRecord>, BackendError> {
+        Self::validate_tenant(tenant_id)?;
+        validate_producer_id(producer_id)?;
+        let state = self.producer_state.lock().await;
+        Ok(state
+            .streams
+            .get(&(tenant_id.to_string(), producer_id.to_string()))
+            .map(|stream| stream.sealed_epochs.values().cloned().collect())
+            .unwrap_or_default())
     }
 
     /// 导出内存后端的快照与水位线持久状态，用于重建新实例模拟进程重启。
     /// Exports snapshot and producer watermark state to simulate a process restart.
     pub async fn snapshot_durable_state(&self) -> MemoryDurableSnapshot {
         let lease_snapshot = self.lease_store.snapshot().await;
-        let streams = self.producer_streams.lock().await;
+        let producer_state = self.producer_state.lock().await;
         let mut snapshots = Vec::new();
         for shard in &self.data_shards {
             let guard = shard.lock().await;
             snapshots.extend(guard.snapshots.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
-        let producer_operation_claims: Vec<String> = streams
+        let producer_operation_claims: Vec<String> = producer_state
+            .streams
             .values()
             .flat_map(|s| s.results.values().map(|r| r.operation_id.clone()))
             .collect();
         MemoryDurableSnapshot {
             snapshots,
-            producer_streams: streams.clone(),
+            producer_state: producer_state.clone(),
             producer_operation_claims,
             producer_watermark_enabled: self.producer_watermark_enabled,
             producer_purge_enabled: self.is_producer_purge_enabled(),
@@ -475,7 +608,7 @@ impl MemoryBackend {
                 .operation_kinds
                 .insert(op_id, "multi");
         }
-        *backend.producer_streams.lock().await = snapshot.producer_streams;
+        *backend.producer_state.lock().await = snapshot.producer_state;
         Ok(backend)
     }
 
@@ -572,6 +705,21 @@ impl MemoryBackend {
             "tenant_id contains NUL",
         )?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl LeaseRequestPurger for MemoryBackend {
+    async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, BackendError> {
+        Self::purge_expired_lease_requests(self, cutoff_ms, batch_size).await
+    }
+
+    fn current_unix_ms(&self) -> u64 {
+        self.lease_store.now_unix_ms()
     }
 }
 
@@ -1351,23 +1499,42 @@ impl DbProxyBackend for MemoryBackend {
         self.require_producer_watermark_enabled()?;
         Self::validate_tenant(tenant_id)?;
         request.validate_persisted()?;
-        let mut streams = self.producer_streams.lock().await;
+        let mut state = self.producer_state.lock().await;
+        let authority_era = state.authority_era(tenant_id);
+        // 省略 stream_era 按 1 判定：未旋转（== 1）保持向后兼容；旋转后（>= 2）在任何插入或修改前拒绝省略或过期代次。
+        // Treat omitted stream_era as 1: backward-compatible when unrotated (== 1); once rotated (>= 2),
+        // reject every omitted or mismatched open before inserting or mutating any stream state.
+        let effective_era = request.stream_era.unwrap_or(1);
+        if effective_era != authority_era {
+            return Err(StoreError::ProducerStreamEraStale {
+                producer_id: request.producer_id,
+                expected: effective_era,
+                actual: authority_era,
+            }
+            .into());
+        }
+        state.authorities.entry(tenant_id.to_string()).or_default();
         let key = (tenant_id.to_string(), request.producer_id.clone());
-        let stream = streams.entry(key).or_insert_with(|| MemoryProducerStream {
-            owner_epoch: request.owner_epoch,
-            active_epoch: 1,
-            retired_through: 0,
-            observed_retired_through: 0,
-            sealed_max_epoch: 0,
-            sealed_last_seq: 0,
-            max_unacked_window: request
-                .max_unacked_window
-                .unwrap_or(DEFAULT_MAX_UNACKED_WINDOW),
-            enforcement_mode: request
-                .enforcement_mode
-                .unwrap_or(ProducerEnforcementMode::Enforce),
-            results: BTreeMap::new(),
-        });
+        let stream = state
+            .streams
+            .entry(key)
+            .or_insert_with(|| MemoryProducerStream {
+                stream_era: authority_era,
+                owner_epoch: request.owner_epoch,
+                active_epoch: 1,
+                retired_through: 0,
+                observed_retired_through: 0,
+                sealed_max_epoch: 0,
+                sealed_last_seq: 0,
+                max_unacked_window: request
+                    .max_unacked_window
+                    .unwrap_or(DEFAULT_MAX_UNACKED_WINDOW),
+                enforcement_mode: request
+                    .enforcement_mode
+                    .unwrap_or(ProducerEnforcementMode::Enforce),
+                sealed_epochs: BTreeMap::new(),
+                results: BTreeMap::new(),
+            });
         if request.owner_epoch < stream.owner_epoch {
             return Err(StoreError::ProducerOwnerEpochStale {
                 producer_id: request.producer_id,
@@ -1418,6 +1585,7 @@ impl DbProxyBackend for MemoryBackend {
             }
             stream.retired_through = stream.observed_retired_through;
         }
+        stream.stream_era = authority_era;
         stream.owner_epoch = request.owner_epoch;
         stream.max_unacked_window = target_window;
         stream.enforcement_mode = target_mode;
@@ -1437,6 +1605,7 @@ impl DbProxyBackend for MemoryBackend {
             max_unacked_window: stream.max_unacked_window,
             enforcement_mode: stream.enforcement_mode,
             highest_recorded_seq,
+            stream_era: stream.stream_era,
         })
     }
 
@@ -1474,13 +1643,25 @@ impl DbProxyBackend for MemoryBackend {
         } else {
             None
         };
-        let mut streams = self.producer_streams.lock().await;
+        let mut state = self.producer_state.lock().await;
         let key = (tenant_id.to_string(), request.producer_id.clone());
-        let stream = streams
-            .get_mut(&key)
+        let stream_era = state
+            .streams
+            .get(&key)
             .ok_or_else(|| StoreError::ProducerStreamNotFound {
                 producer_id: request.producer_id.clone(),
-            })?;
+            })?
+            .stream_era;
+        state.verify_writer_era(
+            tenant_id,
+            &request.producer_id,
+            stream_era,
+            request.stream_era,
+        )?;
+        let stream = state
+            .streams
+            .get_mut(&key)
+            .expect("stream existence checked above");
         if request.owner_epoch != stream.owner_epoch {
             return Err(StoreError::ProducerOwnerEpochStale {
                 producer_id: request.producer_id,
@@ -1647,12 +1828,24 @@ impl DbProxyBackend for MemoryBackend {
         request.validate_persisted()?;
         let operation_id =
             format_producer_operation_id(&request.producer_id, request.epoch, request.seq)?;
-        let streams = self.producer_streams.lock().await;
-        let stream = streams
+        let state = self.producer_state.lock().await;
+        let authority_era = state.authority_era(tenant_id);
+        let stream = state
+            .streams
             .get(&(tenant_id.to_string(), request.producer_id.clone()))
             .ok_or_else(|| StoreError::ProducerStreamNotFound {
                 producer_id: request.producer_id.clone(),
             })?;
+        if let Some(expected_era) = request.stream_era
+            && (expected_era != authority_era || expected_era != stream.stream_era)
+        {
+            return Err(StoreError::ProducerStreamEraStale {
+                producer_id: request.producer_id,
+                expected: expected_era,
+                actual: authority_era,
+            }
+            .into());
+        }
         if let Some(expected_owner) = request.owner_epoch
             && expected_owner != stream.owner_epoch
         {
@@ -1721,12 +1914,25 @@ impl DbProxyBackend for MemoryBackend {
         request.validate_persisted()?;
         let operation_id =
             format_producer_operation_id(&request.producer_id, request.epoch, request.seq)?;
-        let mut streams = self.producer_streams.lock().await;
-        let stream = streams
-            .get_mut(&(tenant_id.to_string(), request.producer_id.clone()))
+        let mut state = self.producer_state.lock().await;
+        let key = (tenant_id.to_string(), request.producer_id.clone());
+        let stream_era = state
+            .streams
+            .get(&key)
             .ok_or_else(|| StoreError::ProducerStreamNotFound {
                 producer_id: request.producer_id.clone(),
-            })?;
+            })?
+            .stream_era;
+        state.verify_writer_era(
+            tenant_id,
+            &request.producer_id,
+            stream_era,
+            request.stream_era,
+        )?;
+        let stream = state
+            .streams
+            .get_mut(&key)
+            .expect("stream existence checked above");
         if request.owner_epoch != stream.owner_epoch {
             return Err(StoreError::ProducerOwnerEpochStale {
                 producer_id: request.producer_id,
@@ -1812,12 +2018,25 @@ impl DbProxyBackend for MemoryBackend {
         self.require_producer_watermark_enabled()?;
         Self::validate_tenant(tenant_id)?;
         request.validate_persisted()?;
-        let mut streams = self.producer_streams.lock().await;
-        let stream = streams
-            .get_mut(&(tenant_id.to_string(), request.producer_id.clone()))
+        let mut state = self.producer_state.lock().await;
+        let key = (tenant_id.to_string(), request.producer_id.clone());
+        let stream_era = state
+            .streams
+            .get(&key)
             .ok_or_else(|| StoreError::ProducerStreamNotFound {
                 producer_id: request.producer_id.clone(),
-            })?;
+            })?
+            .stream_era;
+        state.verify_writer_era(
+            tenant_id,
+            &request.producer_id,
+            stream_era,
+            request.stream_era,
+        )?;
+        let stream = state
+            .streams
+            .get_mut(&key)
+            .expect("stream existence checked above");
         if request.owner_epoch != stream.owner_epoch {
             return Err(StoreError::ProducerOwnerEpochStale {
                 producer_id: request.producer_id,
@@ -1903,12 +2122,25 @@ impl DbProxyBackend for MemoryBackend {
         self.require_producer_watermark_enabled()?;
         Self::validate_tenant(tenant_id)?;
         request.validate_persisted()?;
-        let mut streams = self.producer_streams.lock().await;
-        let stream = streams
-            .get_mut(&(tenant_id.to_string(), request.producer_id.clone()))
+        let mut state = self.producer_state.lock().await;
+        let key = (tenant_id.to_string(), request.producer_id.clone());
+        let stream_era = state
+            .streams
+            .get(&key)
             .ok_or_else(|| StoreError::ProducerStreamNotFound {
                 producer_id: request.producer_id.clone(),
-            })?;
+            })?
+            .stream_era;
+        state.verify_writer_era(
+            tenant_id,
+            &request.producer_id,
+            stream_era,
+            request.stream_era,
+        )?;
+        let stream = state
+            .streams
+            .get_mut(&key)
+            .expect("stream existence checked above");
         if request.owner_epoch != stream.owner_epoch {
             return Err(StoreError::ProducerOwnerEpochStale {
                 producer_id: request.producer_id,
@@ -1917,14 +2149,39 @@ impl DbProxyBackend for MemoryBackend {
             }
             .into());
         }
-        if request.epoch == stream.sealed_max_epoch && request.last_seq == stream.sealed_last_seq {
-            return Ok(ProducerEpochSealOutcome {
-                sealed_max_epoch: stream.sealed_max_epoch,
-                retired_through: stream.sealed_last_seq,
-                already_sealed: true,
-            });
-        }
         if request.epoch <= stream.sealed_max_epoch {
+            if let Some(recorded) = stream.sealed_epochs.get(&request.epoch) {
+                if recorded.last_seq == request.last_seq {
+                    return Ok(ProducerEpochSealOutcome {
+                        sealed_max_epoch: stream.sealed_max_epoch,
+                        retired_through: recorded.last_seq,
+                        already_sealed: true,
+                    });
+                }
+                return Err(StoreError::ProducerSealedEpochConflict {
+                    producer_id: request.producer_id,
+                    epoch: request.epoch,
+                    requested_last_seq: request.last_seq,
+                    sealed_last_seq: recorded.last_seq,
+                }
+                .into());
+            }
+            if request.epoch == stream.sealed_max_epoch {
+                if request.last_seq == stream.sealed_last_seq {
+                    return Ok(ProducerEpochSealOutcome {
+                        sealed_max_epoch: stream.sealed_max_epoch,
+                        retired_through: stream.sealed_last_seq,
+                        already_sealed: true,
+                    });
+                }
+                return Err(StoreError::ProducerSealedEpochConflict {
+                    producer_id: request.producer_id,
+                    epoch: request.epoch,
+                    requested_last_seq: request.last_seq,
+                    sealed_last_seq: stream.sealed_last_seq,
+                }
+                .into());
+            }
             return Err(StoreError::OperationExpired {
                 operation_id: format!(
                     "{}{}:{}:seal",
@@ -1983,6 +2240,16 @@ impl DbProxyBackend for MemoryBackend {
                 .into());
             }
         }
+        stream.sealed_epochs.insert(
+            request.epoch,
+            ProducerSealedEpochRecord {
+                producer_id: request.producer_id,
+                epoch: request.epoch,
+                owner_epoch: request.owner_epoch,
+                last_seq: request.last_seq,
+                sealed_at_unix_ms: memory_now_unix_ms(),
+            },
+        );
         stream.sealed_max_epoch = request.epoch;
         stream.sealed_last_seq = request.last_seq;
         stream.retired_through = request.last_seq;
@@ -1994,8 +2261,54 @@ impl DbProxyBackend for MemoryBackend {
         })
     }
 
+    async fn rotate_producer_stream_era(
+        &self,
+        tenant_id: &str,
+        request: RotateProducerStreamEraRequest,
+    ) -> Result<RotateProducerStreamEraOutcome, BackendError> {
+        self.require_producer_watermark_enabled()?;
+        Self::validate_tenant(tenant_id)?;
+        request.validate_persisted()?;
+        let mut state = self.producer_state.lock().await;
+        let now_unix_ms = memory_now_unix_ms();
+        let (previous_stream_era, new_stream_era) = {
+            let authority = state.authorities.entry(tenant_id.to_string()).or_default();
+            let previous = authority.stream_era;
+            let next =
+                previous
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::ProducerStreamEraExhausted {
+                        tenant_id: tenant_id.to_string(),
+                    })?;
+            if i64::try_from(next).is_err() {
+                return Err(StoreError::ProducerStreamEraExhausted {
+                    tenant_id: tenant_id.to_string(),
+                }
+                .into());
+            }
+            authority.stream_era = next;
+            authority.last_rotation_reason = request.reason;
+            authority.last_rotated_at_unix_ms = now_unix_ms;
+            (previous, next)
+        };
+        let isolated_streams = state
+            .streams
+            .iter()
+            .filter(|((stream_tenant, _), stream)| {
+                stream_tenant == tenant_id && stream.stream_era < new_stream_era
+            })
+            .count() as u64;
+        Ok(RotateProducerStreamEraOutcome {
+            previous_stream_era,
+            new_stream_era,
+            isolated_streams,
+            rotated_at_unix_ms: now_unix_ms,
+        })
+    }
+
     async fn producer_watermark_stats(&self) -> Result<ProducerWatermarkStats, BackendError> {
-        let streams = self.producer_streams.lock().await;
+        let state = self.producer_state.lock().await;
+        let streams = &state.streams;
         let mut stats = ProducerWatermarkStats {
             stream_count: streams.len() as u64,
             ..Default::default()

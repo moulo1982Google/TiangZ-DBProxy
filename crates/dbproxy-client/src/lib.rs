@@ -34,10 +34,11 @@ use tiangz_dbproxy_core::{
     PRODUCER_WATERMARK_CAPABILITY, ProducerEpochSealOutcome, ProducerMultiTransactionOutcome,
     ProducerMultiTransactionalWrite, ProducerStreamResultRecord, ProducerStreamState,
     ProducerWatermarkAdvanceOutcome, RecordKey, ReleaseLeaseRequest, RenewLeaseRequest, Revision,
-    RotateLeaseAuthorityEraOutcome, RotateLeaseAuthorityEraRequest, SealProducerEpochRequest,
-    SkipProducerSeqOutcome, SkipProducerStreamSeqRequest, SnapshotEnvelope, SnapshotWrite,
-    SnapshotWriteOutcome, TradeEnvelope, TradeReceipt, TradeTransaction, TradeTransactionOutcome,
-    TransactionReceipt, TransactionRecordReceipt, TransactionalWrite, TransactionalWriteOutcome,
+    RotateLeaseAuthorityEraOutcome, RotateLeaseAuthorityEraRequest, RotateProducerStreamEraOutcome,
+    RotateProducerStreamEraRequest, SealProducerEpochRequest, SkipProducerSeqOutcome,
+    SkipProducerStreamSeqRequest, SnapshotEnvelope, SnapshotWrite, SnapshotWriteOutcome,
+    TradeEnvelope, TradeReceipt, TradeTransaction, TradeTransactionOutcome, TransactionReceipt,
+    TransactionRecordReceipt, TransactionalWrite, TransactionalWriteOutcome,
     normalize_lease_fences,
 };
 use tiangz_dbproxy_protocol::{
@@ -947,6 +948,15 @@ impl DbProxyClientPool {
     ) -> Result<ProducerEpochSealOutcome, ClientError> {
         self.write_client_for_operation(&request.producer_id)
             .seal_producer_epoch(request)
+            .await
+    }
+
+    pub async fn rotate_producer_stream_era(
+        &self,
+        request: RotateProducerStreamEraRequest,
+    ) -> Result<RotateProducerStreamEraOutcome, ClientError> {
+        self.write_client_for_operation("producer-stream-era")
+            .rotate_producer_stream_era(request)
             .await
     }
 
@@ -2120,6 +2130,39 @@ impl DbProxyClient {
         .await
     }
 
+    /// 旋转当前租户的生产者流权威代次（`stream_era`），隔离数据库回退前的旧写入方直至重新打开流。
+    /// Rotates the tenant's producer stream authority era to isolate stale writers after DB rollback.
+    pub async fn rotate_producer_stream_era(
+        &self,
+        request: RotateProducerStreamEraRequest,
+    ) -> Result<RotateProducerStreamEraOutcome, ClientError> {
+        self.require_producer_watermark_support()?;
+        request.validate_persisted().map_err(ProtocolError::from)?;
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::RotateProducerStreamEra((&request).into()),
+            |response| {
+                let Some(wire::response_envelope::Body::RotateProducerStreamEra(reply)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "rotate_producer_stream_era returned another response type",
+                    ));
+                };
+                let outcome: RotateProducerStreamEraOutcome =
+                    reply.try_into().map_err(ClientError::from)?;
+                if outcome.new_stream_era <= outcome.previous_stream_era {
+                    return Err(ClientError::UnexpectedResponse(
+                        "rotate_producer_stream_era did not advance stream_era",
+                    ));
+                }
+                Ok(outcome)
+            },
+        )
+        .await
+    }
+
     /// 返回当前已连接的服务端是否协商启用了 `lease_fencing_v1` 能力。
     /// Returns true if the connected server advertised `lease_fencing_v1`.
     pub fn supports_lease_fencing(&self) -> bool {
@@ -3093,6 +3136,7 @@ fn is_mutating_request(body: &wire::request_envelope::Body) -> bool {
         | wire::request_envelope::Body::SkipProducerStreamSeq(_)
         | wire::request_envelope::Body::AdvanceProducerWatermark(_)
         | wire::request_envelope::Body::SealProducerEpoch(_)
+        | wire::request_envelope::Body::RotateProducerStreamEra(_)
         | wire::request_envelope::Body::AcquireLease(_)
         | wire::request_envelope::Body::ActivateLease(_)
         | wire::request_envelope::Body::RenewLease(_)
@@ -3125,6 +3169,7 @@ fn request_operation(body: &wire::request_envelope::Body) -> &'static str {
         wire::request_envelope::Body::SkipProducerStreamSeq(_) => "skip_producer_stream_seq",
         wire::request_envelope::Body::AdvanceProducerWatermark(_) => "advance_producer_watermark",
         wire::request_envelope::Body::SealProducerEpoch(_) => "seal_producer_epoch",
+        wire::request_envelope::Body::RotateProducerStreamEra(_) => "rotate_producer_stream_era",
         wire::request_envelope::Body::AcquireLease(_) => "acquire_lease",
         wire::request_envelope::Body::ActivateLease(_) => "activate_lease",
         wire::request_envelope::Body::RenewLease(_) => "renew_lease",

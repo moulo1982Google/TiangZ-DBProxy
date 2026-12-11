@@ -173,6 +173,12 @@ async fn prepare_backend(config: &ResolvedDbProxyConfig) -> Result<BackendPair, 
             cache_stale_while_revalidate_ms,
             cache_embedded_revision,
             producer_watermark_purge_enabled: _,
+            producer_watermark_enabled,
+            lease_fencing_enabled,
+            lease_request_purge_enabled: _,
+            lease_request_retention_secs: _,
+            lease_request_purge_batch_size: _,
+            lease_request_purge_interval_secs: _,
         } => {
             let storage_config = StorageBackendConfig {
                 shard_count: shards,
@@ -219,20 +225,31 @@ async fn prepare_backend(config: &ResolvedDbProxyConfig) -> Result<BackendPair, 
                     &config.outbox_relay,
                 )
                 .await?
-                .with_authoritative_read_namespaces(authoritative_read_namespaces.into_vec())?,
+                .with_authoritative_read_namespaces(authoritative_read_namespaces.into_vec())?
+                .with_producer_watermark_enabled(producer_watermark_enabled)
+                .with_lease_fencing_enabled(lease_fencing_enabled),
             );
             tracing::info!(
                 write_connections = storage_config.shard_count,
                 read_connections = storage_config.read_connection_count,
                 maintenance_connections = MAINTENANCE_POSTGRES_CONNECTIONS,
                 total_postgres_connections = storage_config.postgres_connection_budget(),
+                producer_watermark_enabled,
+                lease_fencing_enabled,
                 "PostgreSQL connection budget for this tenant"
             );
             let server_backend: Arc<dyn DbProxyBackend> = backend.clone();
             Ok((server_backend, Some(backend)))
         }
-        ResolvedStorage::Memory { shards } => {
-            let backend: Arc<dyn DbProxyBackend> = Arc::new(MemoryBackend::new(shards)?);
+        ResolvedStorage::Memory {
+            shards,
+            producer_watermark_enabled,
+            lease_fencing_enabled,
+        } => {
+            let backend: Arc<dyn DbProxyBackend> = Arc::new(
+                MemoryBackend::with_producer_watermark_enabled(shards, producer_watermark_enabled)?
+                    .with_lease_fencing_enabled(lease_fencing_enabled),
+            );
             Ok((backend, None))
         }
     }
@@ -386,6 +403,25 @@ async fn run_servers(
                     tracing::info!(
                         tenant = id.as_deref().unwrap_or("legacy"),
                         "producer watermark physical purge disabled; watermark enforcement remains active"
+                    );
+                }
+                if config.storage.lease_request_purge_enabled() {
+                    workers.spawn(
+                        tiangz_dbproxy_server::run_lease_request_purge_worker(
+                            Arc::clone(&backend),
+                            id.clone().unwrap_or_else(|| "legacy".to_string()),
+                            config.storage.lease_request_purge_policy().expect(
+                                "a durable backend always comes from postgresRedis storage",
+                            ),
+                            Arc::clone(metrics),
+                            shutdown_rx.clone(),
+                        )
+                        .instrument(span.clone()),
+                    );
+                } else {
+                    tracing::info!(
+                        tenant = id.as_deref().unwrap_or("legacy"),
+                        "lease request receipt physical purge disabled"
                     );
                 }
             } else {

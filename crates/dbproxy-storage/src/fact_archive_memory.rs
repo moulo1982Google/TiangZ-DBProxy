@@ -1003,6 +1003,39 @@ impl InMemoryFactArchiveStore {
             meta.row_count
         };
         verify_index_completeness_in_memory(&state, &partition, expected_rows)?;
+        // 临界区内二次冷副本完整性复核：封堵探针与热行删除之间的 TOCTOU 窗口。
+        let (locked_rows, locked_payload) = {
+            let meta = state.partitions.get(&partition).unwrap();
+            (meta.row_count, meta.payload_bytes)
+        };
+        let (tx_manifest, tx_records) = verify_cold_artifacts_independently(
+            &partition,
+            expected_sha,
+            &manifest_uri,
+            &backup_uri,
+            locked_rows,
+            locked_payload,
+            cold_store,
+        )
+        .await?;
+        for idx in select_sample_indices(tx_manifest.entries.len(), policy.cold_read_probe_samples)
+        {
+            let entry = &tx_manifest.entries[idx];
+            let slice = cold_store
+                .read_data_slice(
+                    &tx_manifest.data_file_uri,
+                    entry.cold_offset,
+                    entry.cold_bytes,
+                )
+                .await?;
+            let decoded = decode_cold_fact_frame(&slice)?;
+            if decoded != tx_records[idx] {
+                return Err(StoreError::FactArchiveIntegrityError {
+                    detail: "in-lock pre-detach cold read verification failed".to_string(),
+                }
+                .into());
+            }
+        }
         let hot_keys: Vec<(ArchivePartitionKey, RecordKey)> = state
             .hot_entries
             .keys()

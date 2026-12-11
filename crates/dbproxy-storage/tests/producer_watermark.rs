@@ -1,11 +1,14 @@
 //! 真实 PostgreSQL 生产者幂等回执水位线集成回归测试（需独立可丢弃测试库，默认 `#[ignore]`）。
 //! Isolated PostgreSQL integration regressions for producer watermark streams (ignored by default).
 
+use std::{sync::Arc, time::Duration};
+
 use tiangz_dbproxy_core::{
     AdvanceProducerWatermarkRequest, GetProducerStreamResultRequest, OpenProducerStreamRequest,
     ProducerEnforcementMode, ProducerMultiTransactionOutcome, ProducerMultiTransactionalWrite,
-    ProducerStreamResultOutcome, RecordKey, Revision, SealProducerEpochRequest,
-    SkipProducerSeqOutcome, SkipProducerStreamSeqRequest, StoreError, TransactionalRecordWrite,
+    ProducerStreamResultOutcome, RecordKey, Revision, RotateProducerStreamEraRequest,
+    SealProducerEpochRequest, SkipProducerSeqOutcome, SkipProducerStreamSeqRequest, StoreError,
+    TransactionalRecordWrite,
 };
 use tiangz_dbproxy_storage::{
     DEFAULT_OPERATION_RECEIPT_RETENTION, PostgresSnapshotStore, StorageError,
@@ -64,6 +67,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 owner_epoch: 1,
                 max_unacked_window: Some(16),
                 enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                stream_era: None,
             },
         )
         .await
@@ -131,6 +135,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                     epoch: 1,
                     expected_w: 0,
                     new_w: 3,
+                    stream_era: None,
                 },
             )
             .await,
@@ -149,6 +154,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                     epoch: 1,
                     seq: 2,
                     reason: "pg-skip".to_string(),
+                    stream_era: None,
                 },
             )
             .await
@@ -164,6 +170,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 epoch: 1,
                 expected_w: 0,
                 new_w: 3,
+                stream_era: None,
             },
         )
         .await
@@ -200,6 +207,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 owner_epoch: 1,
                 epoch: 1,
                 last_seq: 3,
+                stream_era: None,
             },
         )
         .await
@@ -214,6 +222,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 owner_epoch: 2,
                 max_unacked_window: None,
                 enforcement_mode: None,
+                stream_era: None,
             },
         )
         .await
@@ -229,6 +238,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 owner_epoch: 2,
                 epoch: 1,
                 last_seq: 3,
+                stream_era: None,
             },
         )
         .await
@@ -258,6 +268,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 epoch: 2,
                 seq: 1,
                 owner_epoch: Some(2),
+                stream_era: None,
             },
         )
         .await
@@ -278,6 +289,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                     owner_epoch: 1,
                     max_unacked_window: Some(8),
                     enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                    stream_era: None,
                 },
             )
             .await
@@ -320,6 +332,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 epoch: 1,
                 expected_w: 0,
                 new_w: 1,
+                stream_era: None,
             },
         )
         .await
@@ -349,6 +362,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 epoch: 1,
                 expected_w: 0,
                 new_w: 1,
+                stream_era: None,
             },
         )
         .await
@@ -380,6 +394,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 owner_epoch: 1,
                 max_unacked_window: Some(2),
                 enforcement_mode: Some(ProducerEnforcementMode::ObserveOnly),
+                stream_era: None,
             },
         )
         .await
@@ -410,6 +425,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 epoch: 1,
                 expected_w: 0,
                 new_w: 2,
+                stream_era: None,
             },
         )
         .await
@@ -438,6 +454,7 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 epoch: 1,
                 expected_w: 2,
                 new_w: 3,
+                stream_era: None,
             },
         )
         .await
@@ -450,10 +467,745 @@ async fn postgres_producer_watermark_lifecycle_ttl_exclusion_and_bounded_purge()
                 owner_epoch: 1,
                 max_unacked_window: None,
                 enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                stream_era: None,
             },
         )
         .await
         .unwrap();
     assert_eq!(promoted.enforcement_mode, ProducerEnforcementMode::Enforce);
     assert_eq!(promoted.retired_through, 3);
+}
+
+#[tokio::test]
+#[ignore = "fresh isolated PG; per-epoch sealed_last_seq retention (P2-B4) and stream_era rollback isolation (P2-B5)"]
+async fn postgres_multi_epoch_sealed_last_seq_and_stream_era_rollback_isolation() {
+    let tenant = "pg-watermark-b4-b5";
+    let (mut store, maintenance, _sql) = fixture(tenant).await;
+    store.validate_schema_indexes().await.unwrap();
+
+    // P2-B4: 连续封存 3 代，保持 owner_epoch=1 不变，核验 dbproxy_producer_sealed_epochs 按代持久保存。
+    for (epoch, last_seq) in [(1_u64, 3_u64), (2_u64, 5_u64), (3_u64, 2_u64)] {
+        let state = store
+            .open_producer_stream(
+                tenant,
+                OpenProducerStreamRequest {
+                    producer_id: "pg-seal-hist".to_string(),
+                    owner_epoch: 1,
+                    max_unacked_window: Some(16),
+                    enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                    stream_era: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.active_epoch, epoch);
+        assert_eq!(state.stream_era, 1);
+        for seq in 1..=last_seq {
+            store
+                .write_producer_multi_transaction(
+                    tenant,
+                    ProducerMultiTransactionalWrite::new(
+                        "pg-seal-hist",
+                        1,
+                        epoch,
+                        seq,
+                        vec![tx_write(tenant, &format!("sh-e{epoch}-s{seq}"), 0, b"v")],
+                        b"r".to_vec(),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let sealed = store
+            .seal_producer_epoch(
+                tenant,
+                SealProducerEpochRequest {
+                    producer_id: "pg-seal-hist".to_string(),
+                    owner_epoch: 1,
+                    epoch,
+                    last_seq,
+                    stream_era: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sealed.sealed_max_epoch, epoch);
+        assert_eq!(sealed.retired_through, last_seq);
+        assert!(!sealed.already_sealed);
+    }
+
+    let records = store
+        .list_producer_sealed_epochs(tenant, "pg-seal-hist")
+        .await
+        .unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| (r.epoch, r.last_seq))
+            .collect::<Vec<_>>(),
+        vec![(1, 3), (2, 5), (3, 2)]
+    );
+    let e2 = store
+        .get_producer_sealed_epoch(tenant, "pg-seal-hist", 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(e2.last_seq, 5);
+    assert_eq!(e2.owner_epoch, 1);
+
+    // 重复封存早期已封代次：同 last_seq 幂等成功，不同 last_seq 返回 ProducerSealedEpochConflict。
+    for (epoch, last_seq) in [(1_u64, 3_u64), (2_u64, 5_u64)] {
+        let replay = store
+            .seal_producer_epoch(
+                tenant,
+                SealProducerEpochRequest {
+                    producer_id: "pg-seal-hist".to_string(),
+                    owner_epoch: 1,
+                    epoch,
+                    last_seq,
+                    stream_era: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(replay.already_sealed);
+        assert_eq!(replay.sealed_max_epoch, 3);
+        assert_eq!(replay.retired_through, last_seq);
+
+        let conflict = store
+            .seal_producer_epoch(
+                tenant,
+                SealProducerEpochRequest {
+                    producer_id: "pg-seal-hist".to_string(),
+                    owner_epoch: 1,
+                    epoch,
+                    last_seq: last_seq + 1,
+                    stream_era: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            conflict,
+            Err(StorageError::Core(
+                StoreError::ProducerSealedEpochConflict {
+                    epoch: err_epoch,
+                    sealed_last_seq,
+                    ..
+                }
+            )) if err_epoch == epoch && sealed_last_seq == last_seq
+        ));
+    }
+
+    // P2-B5: 旋转 stream_era 隔离旧写入方，直至恢复方重新打开并携带新 stream_era。
+    let opened = store
+        .open_producer_stream(
+            tenant,
+            OpenProducerStreamRequest {
+                producer_id: "pg-era-prod".to_string(),
+                owner_epoch: 1,
+                max_unacked_window: Some(16),
+                enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                stream_era: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened.stream_era, 1);
+    store
+        .write_producer_multi_transaction(
+            tenant,
+            ProducerMultiTransactionalWrite::new(
+                "pg-era-prod",
+                1,
+                1,
+                1,
+                vec![tx_write(tenant, "era-k1", 0, b"v1")],
+                b"r1".to_vec(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let rotated = store
+        .rotate_producer_stream_era(
+            tenant,
+            RotateProducerStreamEraRequest {
+                reason: "pg-rollback-recovery-test".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated.previous_stream_era, 1);
+    assert_eq!(rotated.new_stream_era, 2);
+    assert_eq!(rotated.isolated_streams, 2);
+
+    // 未重开前，旧写入方被确定隔离。
+    let blocked_write = store
+        .write_producer_multi_transaction(
+            tenant,
+            ProducerMultiTransactionalWrite::new(
+                "pg-era-prod",
+                1,
+                1,
+                2,
+                vec![tx_write(tenant, "era-k2", 0, b"blocked")],
+                b"blocked".to_vec(),
+            )
+            .unwrap(),
+        )
+        .await;
+    assert!(matches!(
+        blocked_write,
+        Err(StorageError::Core(StoreError::ProducerStreamEraStale {
+            actual: 2,
+            ..
+        }))
+    ));
+    let blocked_reopen = store
+        .open_producer_stream(
+            tenant,
+            OpenProducerStreamRequest {
+                producer_id: "pg-era-prod".to_string(),
+                owner_epoch: 1,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        blocked_reopen,
+        Err(StorageError::Core(StoreError::ProducerStreamEraStale {
+            actual: 2,
+            ..
+        }))
+    ));
+
+    // 恢复方携带新 stream_era=2 重开后恢复写入，旧 era=1 / 省略 era 的写入仍被拒绝。
+    let reopened = store
+        .open_producer_stream(
+            tenant,
+            OpenProducerStreamRequest {
+                producer_id: "pg-era-prod".to_string(),
+                owner_epoch: 2,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened.stream_era, 2);
+    assert_eq!(reopened.highest_recorded_seq, 1);
+
+    let stale_after_reopen = store
+        .write_producer_multi_transaction(
+            tenant,
+            ProducerMultiTransactionalWrite::new(
+                "pg-era-prod",
+                2,
+                1,
+                2,
+                vec![tx_write(tenant, "era-k2", 0, b"stale")],
+                b"stale".to_vec(),
+            )
+            .unwrap()
+            .with_stream_era(1),
+        )
+        .await;
+    assert!(matches!(
+        stale_after_reopen,
+        Err(StorageError::Core(StoreError::ProducerStreamEraStale {
+            expected: 1,
+            actual: 2,
+            ..
+        }))
+    ));
+
+    let recovered = store
+        .write_producer_multi_transaction(
+            tenant,
+            ProducerMultiTransactionalWrite::new(
+                "pg-era-prod",
+                2,
+                1,
+                2,
+                vec![tx_write(tenant, "era-k2", 0, b"ok")],
+                b"r2".to_vec(),
+            )
+            .unwrap()
+            .with_stream_era(2),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        recovered.0,
+        ProducerMultiTransactionOutcome::Applied { .. }
+    ));
+
+    // 排空本测试封存产生的已退休回执，避免在同库串行执行时干扰全局可清理计数断言。
+    let mut drained = 0_u64;
+    loop {
+        let n = maintenance
+            .purge_retired_producer_results(100)
+            .await
+            .unwrap();
+        drained += n;
+        if n == 0 {
+            break;
+        }
+    }
+    assert_eq!(drained, 10);
+}
+
+#[tokio::test]
+#[ignore = "fresh isolated PG; P2-B8(d) concurrent purge_retired_producer_results and seal_producer_epoch deadlock-free check"]
+async fn postgres_concurrent_purge_retired_producer_results_and_seal_producer_epoch() {
+    let tenant = "pg-watermark-b8d";
+    let url = std::env::var("DBPROXY_TEST_POSTGRES_URL").unwrap();
+    let (mut store, maintenance, sql) = fixture(tenant).await;
+    let url_arc = Arc::new(url);
+
+    for epoch in 1..=3_u64 {
+        let state = store
+            .open_producer_stream(
+                tenant,
+                OpenProducerStreamRequest {
+                    producer_id: "pg-conc-purge-seal".to_string(),
+                    owner_epoch: 1,
+                    max_unacked_window: Some(64),
+                    enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                    stream_era: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.active_epoch, epoch);
+
+        for seq in 1..=20_u64 {
+            store
+                .write_producer_multi_transaction(
+                    tenant,
+                    ProducerMultiTransactionalWrite::new(
+                        "pg-conc-purge-seal",
+                        1,
+                        epoch,
+                        seq,
+                        vec![tx_write(tenant, &format!("ps-e{epoch}-s{seq}"), 0, b"v")],
+                        b"r".to_vec(),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        // 先推进到 10，制造一批立即可清理的回执，同时保留 11..=20 给并发 seal 核对。
+        store
+            .advance_producer_watermark(
+                tenant,
+                AdvanceProducerWatermarkRequest {
+                    producer_id: "pg-conc-purge-seal".to_string(),
+                    owner_epoch: 1,
+                    epoch,
+                    expected_w: 0,
+                    new_w: 10,
+                    stream_era: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let mut purgers = Vec::new();
+        for _ in 0..2 {
+            let pg_url = Arc::clone(&url_arc);
+            let b = Arc::clone(&barrier);
+            purgers.push(tokio::spawn(async move {
+                let maint = PostgresSnapshotStore::connect_existing(&pg_url)
+                    .await
+                    .unwrap();
+                b.wait().await;
+                let mut total = 0_u64;
+                for _ in 0..15 {
+                    total += maint.purge_retired_producer_results(2).await.unwrap();
+                }
+                total
+            }));
+        }
+
+        let b_seal = Arc::clone(&barrier);
+        let seal_fut = async {
+            b_seal.wait().await;
+            store
+                .seal_producer_epoch(
+                    tenant,
+                    SealProducerEpochRequest {
+                        producer_id: "pg-conc-purge-seal".to_string(),
+                        owner_epoch: 1,
+                        epoch,
+                        last_seq: 20,
+                        stream_era: None,
+                    },
+                )
+                .await
+                .unwrap()
+        };
+
+        let sealed = tokio::time::timeout(Duration::from_secs(15), seal_fut)
+            .await
+            .expect("concurrent seal_producer_epoch must not deadlock with purge");
+        assert_eq!(sealed.sealed_max_epoch, epoch);
+        assert_eq!(sealed.retired_through, 20);
+        assert!(!sealed.already_sealed);
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            for handle in purgers {
+                let _ = handle.await.unwrap();
+            }
+        })
+        .await
+        .expect("concurrent purge_retired_producer_results must not deadlock with seal");
+    }
+
+    // 排空所有剩余已封代次结果，核验表内剩余 0 行、3 条封口记录完整，且迟到重试全部 OPERATION_EXPIRED。
+    loop {
+        if maintenance
+            .purge_retired_producer_results(100)
+            .await
+            .unwrap()
+            == 0
+        {
+            break;
+        }
+    }
+    let remaining: i64 = sql
+        .query_one(
+            "SELECT count(*) FROM dbproxy_producer_results WHERE tenant_id = $1 AND producer_id = 'pg-conc-purge-seal'",
+            &[&tenant],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(remaining, 0);
+
+    let sealed_epochs = store
+        .list_producer_sealed_epochs(tenant, "pg-conc-purge-seal")
+        .await
+        .unwrap();
+    assert_eq!(
+        sealed_epochs
+            .iter()
+            .map(|r| (r.epoch, r.last_seq))
+            .collect::<Vec<_>>(),
+        vec![(1, 20), (2, 20), (3, 20)]
+    );
+    for epoch in 1..=3_u64 {
+        let late = store
+            .write_producer_multi_transaction(
+                tenant,
+                ProducerMultiTransactionalWrite::new(
+                    "pg-conc-purge-seal",
+                    1,
+                    epoch,
+                    1,
+                    vec![tx_write(tenant, "late", 0, b"x")],
+                    b"x".to_vec(),
+                )
+                .unwrap(),
+            )
+            .await;
+        assert!(matches!(
+            late,
+            Err(StorageError::Core(StoreError::OperationExpired { .. }))
+        ));
+    }
+}
+
+#[tokio::test]
+#[ignore = "fresh isolated PG; P1-1 open_producer_stream rollback-isolation bypass regressions (higher owner_epoch + new-stream INSERT)"]
+async fn postgres_open_producer_stream_rejects_omitted_stream_era_after_rotation_bypasses() {
+    let tenant = "pg-watermark-era-bypass";
+    let (mut store, maintenance, sql) = fixture(tenant).await;
+
+    // 准备两条恢复自旧备份点（stream_era=1, owner_epoch=1）的流：一条活跃流、一条已封存待翻代流。
+    let active = store
+        .open_producer_stream(
+            tenant,
+            OpenProducerStreamRequest {
+                producer_id: "pg-backup-active".to_string(),
+                owner_epoch: 1,
+                max_unacked_window: Some(16),
+                enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                stream_era: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(active.stream_era, 1);
+    store
+        .write_producer_multi_transaction(
+            tenant,
+            ProducerMultiTransactionalWrite::new(
+                "pg-backup-active",
+                1,
+                1,
+                1,
+                vec![tx_write(tenant, "bkp-a1", 0, b"v1")],
+                b"r1".to_vec(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let sealed_stream = store
+        .open_producer_stream(
+            tenant,
+            OpenProducerStreamRequest {
+                producer_id: "pg-backup-sealed".to_string(),
+                owner_epoch: 1,
+                max_unacked_window: Some(16),
+                enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                stream_era: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sealed_stream.stream_era, 1);
+    store
+        .write_producer_multi_transaction(
+            tenant,
+            ProducerMultiTransactionalWrite::new(
+                "pg-backup-sealed",
+                1,
+                1,
+                1,
+                vec![tx_write(tenant, "bkp-s1", 0, b"sv1")],
+                b"sr1".to_vec(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    store
+        .seal_producer_epoch(
+            tenant,
+            SealProducerEpochRequest {
+                producer_id: "pg-backup-sealed".to_string(),
+                owner_epoch: 1,
+                epoch: 1,
+                last_seq: 1,
+                stream_era: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 旋转权威 stream_era：1 -> 2。
+    let rotated = store
+        .rotate_producer_stream_era(
+            tenant,
+            RotateProducerStreamEraRequest {
+                reason: "pg-p1-1-bypass-regression".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated.previous_stream_era, 1);
+    assert_eq!(rotated.new_stream_era, 2);
+    assert_eq!(rotated.isolated_streams, 2);
+
+    // 场景 (a)：旧写入方携带更高 owner_epoch=2 但省略 stream_era=None，必须返回 ProducerStreamEraStale 且数据库行原封不动。
+    let bypass_a_active = store
+        .open_producer_stream(
+            tenant,
+            OpenProducerStreamRequest {
+                producer_id: "pg-backup-active".to_string(),
+                owner_epoch: 2,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        bypass_a_active,
+        Err(StorageError::Core(StoreError::ProducerStreamEraStale {
+            expected: 1,
+            actual: 2,
+            ..
+        }))
+    ));
+    let active_row = sql
+        .query_one(
+            "SELECT stream_era, owner_epoch, active_epoch, retired_through FROM dbproxy_producer_streams WHERE tenant_id = $1 AND producer_id = 'pg-backup-active'",
+            &[&tenant],
+        )
+        .await
+        .unwrap();
+    assert_eq!(active_row.get::<_, i64>(0), 1);
+    assert_eq!(active_row.get::<_, i64>(1), 1);
+    assert_eq!(active_row.get::<_, i64>(2), 1);
+    assert_eq!(active_row.get::<_, i64>(3), 0);
+
+    let bypass_a_sealed = store
+        .open_producer_stream(
+            tenant,
+            OpenProducerStreamRequest {
+                producer_id: "pg-backup-sealed".to_string(),
+                owner_epoch: 2,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        bypass_a_sealed,
+        Err(StorageError::Core(StoreError::ProducerStreamEraStale {
+            expected: 1,
+            actual: 2,
+            ..
+        }))
+    ));
+    let sealed_row = sql
+        .query_one(
+            "SELECT stream_era, owner_epoch, active_epoch, retired_through FROM dbproxy_producer_streams WHERE tenant_id = $1 AND producer_id = 'pg-backup-sealed'",
+            &[&tenant],
+        )
+        .await
+        .unwrap();
+    assert_eq!(sealed_row.get::<_, i64>(0), 1);
+    assert_eq!(sealed_row.get::<_, i64>(1), 1);
+    assert_eq!(sealed_row.get::<_, i64>(2), 1);
+    assert_eq!(sealed_row.get::<_, i64>(3), 1);
+
+    // 显式携带 stream_era=Some(2) 后正常解锁。
+    let unlocked_active = store
+        .open_producer_stream(
+            tenant,
+            OpenProducerStreamRequest {
+                producer_id: "pg-backup-active".to_string(),
+                owner_epoch: 2,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(unlocked_active.stream_era, 2);
+    assert_eq!(unlocked_active.owner_epoch, 2);
+
+    let unlocked_sealed = store
+        .open_producer_stream(
+            tenant,
+            OpenProducerStreamRequest {
+                producer_id: "pg-backup-sealed".to_string(),
+                owner_epoch: 2,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(unlocked_sealed.stream_era, 2);
+    assert_eq!(unlocked_sealed.owner_epoch, 2);
+    assert_eq!(unlocked_sealed.active_epoch, 2);
+    assert_eq!(unlocked_sealed.retired_through, 0);
+
+    // 场景 (b)：备份中不存在的全新流在旋转后省略 stream_era=None（或携带旧 stream_era=Some(1)），必须拒绝且不得插入数据库行。
+    for stale_era in [None, Some(1)] {
+        let bypass_b = store
+            .open_producer_stream(
+                tenant,
+                OpenProducerStreamRequest {
+                    producer_id: "new-post-backup".to_string(),
+                    owner_epoch: 1,
+                    max_unacked_window: Some(16),
+                    enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                    stream_era: stale_era,
+                },
+            )
+            .await;
+        assert!(matches!(
+            bypass_b,
+            Err(StorageError::Core(StoreError::ProducerStreamEraStale {
+                expected: 1,
+                actual: 2,
+                ..
+            }))
+        ));
+    }
+    let inserted_count: i64 = sql
+        .query_one(
+            "SELECT count(*) FROM dbproxy_producer_streams WHERE tenant_id = $1 AND producer_id = 'new-post-backup'",
+            &[&tenant],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        inserted_count, 0,
+        "rejected OpenProducerStream must not insert a new row into dbproxy_producer_streams"
+    );
+
+    // 显式携带 stream_era=Some(2) 后全新流创建并写入成功。
+    let created_new = store
+        .open_producer_stream(
+            tenant,
+            OpenProducerStreamRequest {
+                producer_id: "new-post-backup".to_string(),
+                owner_epoch: 1,
+                max_unacked_window: Some(16),
+                enforcement_mode: Some(ProducerEnforcementMode::Enforce),
+                stream_era: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created_new.stream_era, 2);
+    assert_eq!(created_new.owner_epoch, 1);
+    assert_eq!(created_new.active_epoch, 1);
+    let inserted_after: i64 = sql
+        .query_one(
+            "SELECT count(*) FROM dbproxy_producer_streams WHERE tenant_id = $1 AND producer_id = 'new-post-backup' AND stream_era = 2",
+            &[&tenant],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(inserted_after, 1);
+    let write_new = store
+        .write_producer_multi_transaction(
+            tenant,
+            ProducerMultiTransactionalWrite::new(
+                "new-post-backup",
+                1,
+                1,
+                1,
+                vec![tx_write(tenant, "bkp-new1", 0, b"ok")],
+                b"ok".to_vec(),
+            )
+            .unwrap()
+            .with_stream_era(2),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        write_new.0,
+        ProducerMultiTransactionOutcome::Applied { .. }
+    ));
+
+    // 排空 pg-backup-sealed 产生的 1 条已封存可清理回执，避免同库串行测试干扰全局 purgeable_results 计数。
+    assert_eq!(
+        maintenance
+            .purge_retired_producer_results(100)
+            .await
+            .unwrap(),
+        1
+    );
 }

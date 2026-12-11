@@ -205,10 +205,60 @@ pub enum StorageSection {
             default = "default_producer_watermark_purge_enabled"
         )]
         producer_watermark_purge_enabled: bool,
+        /// 是否启用 `producer_watermark_v1` 能力（PostgreSQL 默认启用，运维可在已迁移但未切流时显式关闭）。
+        /// Enables `producer_watermark_v1` capability on durable PostgreSQL storage (default true).
+        #[serde(
+            rename = "producerWatermarkEnabled",
+            default = "default_durable_capability_enabled"
+        )]
+        producer_watermark_enabled: bool,
+        /// 是否启用 `lease_fencing_v1` 能力（PostgreSQL 默认启用，运维可在已迁移但未切流时显式关闭）。
+        /// Enables `lease_fencing_v1` capability on durable PostgreSQL storage (default true).
+        #[serde(
+            rename = "leaseFencingEnabled",
+            default = "default_durable_capability_enabled"
+        )]
+        lease_fencing_enabled: bool,
+        /// 是否启用过期租约幂等回执（`dbproxy_lease_requests`）后台有界清理。
+        /// Enables bounded background purging of expired `dbproxy_lease_requests` receipts.
+        #[serde(
+            rename = "leaseRequestPurgeEnabled",
+            default = "default_lease_request_purge_enabled"
+        )]
+        lease_request_purge_enabled: bool,
+        /// 租约幂等回执保留秒数，1..=315360000，默认 86400（24 小时）。
+        /// Retention duration in seconds for `dbproxy_lease_requests` idempotency receipts (default 86400).
+        #[serde(
+            rename = "leaseRequestRetentionSecs",
+            default = "default_lease_request_retention_secs"
+        )]
+        lease_request_retention_secs: u64,
+        /// 过期租约幂等回执单批清理上限，1..=10000，默认 500。
+        /// Bounded batch size for expired `dbproxy_lease_requests` purge (default 500).
+        #[serde(
+            rename = "leaseRequestPurgeBatchSize",
+            default = "default_lease_request_purge_batch_size"
+        )]
+        lease_request_purge_batch_size: u64,
+        /// 过期租约幂等回执清理后台任务轮询间隔（秒），1..=86400，默认 30。
+        /// Polling interval in seconds for the expired `dbproxy_lease_requests` purge worker (default 30).
+        #[serde(
+            rename = "leaseRequestPurgeIntervalSecs",
+            default = "default_lease_request_purge_interval_secs"
+        )]
+        lease_request_purge_interval_secs: u64,
     },
     Memory {
         #[serde(default = "default_storage_shards")]
         shards: usize,
+        /// 内存后端无持久性，默认关闭 `producer_watermark_v1`，仅本地测试可显式开启。
+        /// Non-durable memory storage defaults `producer_watermark_v1` to false unless explicitly opted in.
+        #[serde(rename = "producerWatermarkEnabled", default)]
+        producer_watermark_enabled: bool,
+        /// 内存后端无持久性，默认关闭 `lease_fencing_v1`，仅本地测试可显式开启。
+        /// Non-durable memory storage defaults `lease_fencing_v1` to false unless explicitly opted in.
+        #[serde(rename = "leaseFencingEnabled", default)]
+        lease_fencing_enabled: bool,
     },
 }
 
@@ -442,9 +492,17 @@ pub enum ResolvedStorage {
         cache_stale_while_revalidate_ms: u64,
         cache_embedded_revision: bool,
         producer_watermark_purge_enabled: bool,
+        producer_watermark_enabled: bool,
+        lease_fencing_enabled: bool,
+        lease_request_purge_enabled: bool,
+        lease_request_retention_secs: u64,
+        lease_request_purge_batch_size: u64,
+        lease_request_purge_interval_secs: u64,
     },
     Memory {
         shards: usize,
+        producer_watermark_enabled: bool,
+        lease_fencing_enabled: bool,
     },
 }
 
@@ -499,12 +557,72 @@ impl ResolvedStorage {
             Self::Memory { .. } => false,
         }
     }
+
+    /// 是否对外宣告并启用 `producer_watermark_v1` 能力。
+    /// Whether `producer_watermark_v1` capability is advertised and enabled.
+    pub const fn producer_watermark_enabled(&self) -> bool {
+        match self {
+            Self::PostgresRedis {
+                producer_watermark_enabled,
+                ..
+            }
+            | Self::Memory {
+                producer_watermark_enabled,
+                ..
+            } => *producer_watermark_enabled,
+        }
+    }
+
+    /// 是否对外宣告并启用 `lease_fencing_v1` 能力。
+    /// Whether `lease_fencing_v1` capability is advertised and enabled.
+    pub const fn lease_fencing_enabled(&self) -> bool {
+        match self {
+            Self::PostgresRedis {
+                lease_fencing_enabled,
+                ..
+            }
+            | Self::Memory {
+                lease_fencing_enabled,
+                ..
+            } => *lease_fencing_enabled,
+        }
+    }
+
+    /// 是否启用过期租约幂等回执（`dbproxy_lease_requests`）后台清理。
+    /// Whether background purging of expired `dbproxy_lease_requests` receipts is enabled.
+    pub const fn lease_request_purge_enabled(&self) -> bool {
+        match self {
+            Self::PostgresRedis {
+                lease_request_purge_enabled,
+                ..
+            } => *lease_request_purge_enabled,
+            Self::Memory { .. } => false,
+        }
+    }
+
+    /// 过期租约幂等回执清理策略；内存后端默认不启动后台清理。
+    /// Lease request receipt purge policy; `None` for non-durable memory storage.
+    pub fn lease_request_purge_policy(&self) -> Option<crate::LeaseRequestPurgePolicy> {
+        match self {
+            Self::PostgresRedis {
+                lease_request_retention_secs,
+                lease_request_purge_batch_size,
+                lease_request_purge_interval_secs,
+                ..
+            } => Some(crate::LeaseRequestPurgePolicy {
+                retention: Duration::from_secs(*lease_request_retention_secs),
+                batch_size: *lease_request_purge_batch_size,
+                interval: Duration::from_secs(*lease_request_purge_interval_secs),
+            }),
+            Self::Memory { .. } => None,
+        }
+    }
 }
 
 impl ResolvedStorage {
     pub const fn shards(&self) -> usize {
         match self {
-            Self::PostgresRedis { shards, .. } | Self::Memory { shards } => *shards,
+            Self::PostgresRedis { shards, .. } | Self::Memory { shards, .. } => *shards,
         }
     }
 
@@ -738,6 +856,12 @@ impl DbProxyConfig {
                 cache_stale_while_revalidate_ms,
                 cache_embedded_revision,
                 producer_watermark_purge_enabled,
+                producer_watermark_enabled,
+                lease_fencing_enabled,
+                lease_request_purge_enabled,
+                lease_request_retention_secs,
+                lease_request_purge_batch_size,
+                lease_request_purge_interval_secs,
             } => {
                 let retention_hours_max =
                     tiangz_dbproxy_storage::MAX_RECEIPT_RETENTION.as_secs() / 3600;
@@ -823,6 +947,30 @@ impl DbProxyConfig {
                     cache_fallback_lock_poll_ms,
                 )?;
                 require_positive("storage.cacheTtlMs", cache_ttl_ms)?;
+                if !(1..=tiangz_dbproxy_storage::MAX_LEASE_REQUEST_RETENTION_SECS)
+                    .contains(&lease_request_retention_secs)
+                {
+                    return Err(ConfigError(format!(
+                        "storage.leaseRequestRetentionSecs must be between 1 and {}",
+                        tiangz_dbproxy_storage::MAX_LEASE_REQUEST_RETENTION_SECS
+                    )));
+                }
+                if !(1..=tiangz_dbproxy_storage::MAX_LEASE_REQUEST_PURGE_BATCH_SIZE)
+                    .contains(&lease_request_purge_batch_size)
+                {
+                    return Err(ConfigError(format!(
+                        "storage.leaseRequestPurgeBatchSize must be between 1 and {}",
+                        tiangz_dbproxy_storage::MAX_LEASE_REQUEST_PURGE_BATCH_SIZE
+                    )));
+                }
+                if !(1..=tiangz_dbproxy_storage::MAX_LEASE_REQUEST_PURGE_INTERVAL_SECS)
+                    .contains(&lease_request_purge_interval_secs)
+                {
+                    return Err(ConfigError(format!(
+                        "storage.leaseRequestPurgeIntervalSecs must be between 1 and {}",
+                        tiangz_dbproxy_storage::MAX_LEASE_REQUEST_PURGE_INTERVAL_SECS
+                    )));
+                }
                 let redis_url = required_environment(&environment, &redis_url_env)?;
                 let cache_redis_url = match cache_redis_url_env {
                     Some(name) => required_environment(&environment, &name)?,
@@ -854,11 +1002,25 @@ impl DbProxyConfig {
                     cache_stale_while_revalidate_ms,
                     cache_embedded_revision,
                     producer_watermark_purge_enabled,
+                    producer_watermark_enabled,
+                    lease_fencing_enabled,
+                    lease_request_purge_enabled,
+                    lease_request_retention_secs,
+                    lease_request_purge_batch_size,
+                    lease_request_purge_interval_secs,
                 }
             }
-            StorageSection::Memory { shards } => {
+            StorageSection::Memory {
+                shards,
+                producer_watermark_enabled,
+                lease_fencing_enabled,
+            } => {
                 require_positive("storage.shards", shards)?;
-                ResolvedStorage::Memory { shards }
+                ResolvedStorage::Memory {
+                    shards,
+                    producer_watermark_enabled,
+                    lease_fencing_enabled,
+                }
             }
         };
         validate_environment_name(&self.logging.filter_env)?;
@@ -981,6 +1143,26 @@ const fn default_retired_operation_retention_days() -> u16 {
 
 const fn default_producer_watermark_purge_enabled() -> bool {
     true
+}
+
+const fn default_durable_capability_enabled() -> bool {
+    true
+}
+
+const fn default_lease_request_purge_enabled() -> bool {
+    true
+}
+
+const fn default_lease_request_retention_secs() -> u64 {
+    tiangz_dbproxy_storage::DEFAULT_LEASE_REQUEST_RETENTION_SECS
+}
+
+const fn default_lease_request_purge_batch_size() -> u64 {
+    tiangz_dbproxy_storage::DEFAULT_LEASE_REQUEST_PURGE_BATCH_SIZE
+}
+
+const fn default_lease_request_purge_interval_secs() -> u64 {
+    tiangz_dbproxy_storage::DEFAULT_LEASE_REQUEST_PURGE_INTERVAL_SECS
 }
 
 const fn default_storage_shards() -> usize {
@@ -2155,6 +2337,149 @@ mod tests {
             assert!(
                 !error.contains(secret_fragment),
                 "config error leaked raw value `{secret_fragment}`: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_toggles_bind_to_storage_durability_and_validate_lease_purge_settings() {
+        // 1. Memory backend defaults both durable capabilities to false.
+        let mem_default_path = write_config(
+            r#"{
+              "configVersion": 1,
+              "server": { "listenAddr": "127.0.0.1:7800", "authTokenEnv": "AUTH" },
+              "storage": { "backend": "memory", "shards": 2 }
+            }"#,
+        );
+        let mem_default = load_config_with(&mem_default_path, |name| {
+            (name == "AUTH").then(|| "0123456789abcdef".to_string())
+        })
+        .unwrap();
+        fs::remove_file(mem_default_path).unwrap();
+        assert!(!mem_default.storage.producer_watermark_enabled());
+        assert!(!mem_default.storage.lease_fencing_enabled());
+        assert!(!mem_default.storage.lease_request_purge_enabled());
+        assert!(mem_default.storage.lease_request_purge_policy().is_none());
+
+        // 2. Memory backend allows explicit test opt-in.
+        let mem_opt_in_path = write_config(
+            r#"{
+              "configVersion": 1,
+              "server": { "listenAddr": "127.0.0.1:7800", "authTokenEnv": "AUTH" },
+              "storage": {
+                "backend": "memory",
+                "shards": 2,
+                "producerWatermarkEnabled": true,
+                "leaseFencingEnabled": true
+              }
+            }"#,
+        );
+        let mem_opt_in = load_config_with(&mem_opt_in_path, |name| {
+            (name == "AUTH").then(|| "0123456789abcdef".to_string())
+        })
+        .unwrap();
+        fs::remove_file(mem_opt_in_path).unwrap();
+        assert!(mem_opt_in.storage.producer_watermark_enabled());
+        assert!(mem_opt_in.storage.lease_fencing_enabled());
+
+        // 3. PostgresRedis defaults both durable capabilities and lease purge to enabled, and allows explicit disabling.
+        let pg_default_path = write_config(
+            r#"{
+              "configVersion": 1,
+              "server": { "listenAddr": "127.0.0.1:7800", "authTokenEnv": "AUTH" },
+              "storage": {
+                "backend": "postgresRedis",
+                "postgresUrlEnv": "PG",
+                "redisUrlEnv": "REDIS"
+              }
+            }"#,
+        );
+        let pg_default = load_config_with(&pg_default_path, |name| match name {
+            "AUTH" => Some("0123456789abcdef".to_string()),
+            "PG" => Some("postgres://ok".to_string()),
+            "REDIS" => Some("redis://ok".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        fs::remove_file(pg_default_path).unwrap();
+        assert!(pg_default.storage.producer_watermark_enabled());
+        assert!(pg_default.storage.lease_fencing_enabled());
+        assert!(pg_default.storage.lease_request_purge_enabled());
+        assert_eq!(
+            pg_default.storage.lease_request_purge_policy().unwrap(),
+            crate::LeaseRequestPurgePolicy::default()
+        );
+
+        let pg_disabled_path = write_config(
+            r#"{
+              "configVersion": 1,
+              "server": { "listenAddr": "127.0.0.1:7800", "authTokenEnv": "AUTH" },
+              "storage": {
+                "backend": "postgresRedis",
+                "postgresUrlEnv": "PG",
+                "redisUrlEnv": "REDIS",
+                "producerWatermarkEnabled": false,
+                "leaseFencingEnabled": false,
+                "leaseRequestPurgeEnabled": false,
+                "leaseRequestRetentionSecs": 3600,
+                "leaseRequestPurgeBatchSize": 250,
+                "leaseRequestPurgeIntervalSecs": 15
+              }
+            }"#,
+        );
+        let pg_disabled = load_config_with(&pg_disabled_path, |name| match name {
+            "AUTH" => Some("0123456789abcdef".to_string()),
+            "PG" => Some("postgres://ok".to_string()),
+            "REDIS" => Some("redis://ok".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        fs::remove_file(pg_disabled_path).unwrap();
+        assert!(!pg_disabled.storage.producer_watermark_enabled());
+        assert!(!pg_disabled.storage.lease_fencing_enabled());
+        assert!(!pg_disabled.storage.lease_request_purge_enabled());
+        assert_eq!(
+            pg_disabled.storage.lease_request_purge_policy().unwrap(),
+            crate::LeaseRequestPurgePolicy {
+                retention: Duration::from_secs(3600),
+                batch_size: 250,
+                interval: Duration::from_secs(15),
+            }
+        );
+
+        // 4. Out-of-bounds lease purge settings fail before secret lookup.
+        for bad_field in [
+            r#""leaseRequestRetentionSecs": 0"#,
+            r#""leaseRequestRetentionSecs": 315360001"#,
+            r#""leaseRequestPurgeBatchSize": 0"#,
+            r#""leaseRequestPurgeBatchSize": 10001"#,
+            r#""leaseRequestPurgeIntervalSecs": 0"#,
+            r#""leaseRequestPurgeIntervalSecs": 86401"#,
+        ] {
+            let bad_path = write_config(&format!(
+                r#"{{
+                  "configVersion": 1,
+                  "server": {{ "listenAddr": "127.0.0.1:7800", "authTokenEnv": "AUTH" }},
+                  "storage": {{
+                    "backend": "postgresRedis",
+                    "postgresUrlEnv": "PG",
+                    "redisUrlEnv": "REDIS",
+                    {bad_field}
+                  }}
+                }}"#
+            ));
+            let err = load_config_with(&bad_path, |name| {
+                if name == "AUTH" {
+                    Some("0123456789abcdef".to_string())
+                } else {
+                    panic!("invalid lease purge config must fail before reading storage secrets")
+                }
+            })
+            .unwrap_err();
+            fs::remove_file(bad_path).unwrap();
+            assert!(
+                err.to_string().contains("leaseRequest"),
+                "unexpected error for {bad_field}: {err}"
             );
         }
     }

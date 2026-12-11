@@ -464,6 +464,7 @@ class RealTcpWireTransport {
     if (req.enforcementMode !== undefined) {
       parts.push(fieldVarint(4, req.enforcementMode === "observe_only" ? 2 : 1));
     }
+    if (req.streamEra !== undefined) parts.push(fieldVarint(5, req.streamEra));
     const resp = await this.sendRawRequest(24, concatBytes(parts));
     const reply = decodeFields(firstBytes(resp, 24));
     const s = decodeFields(firstBytes(reply, 1));
@@ -477,6 +478,7 @@ class RealTcpWireTransport {
       maxUnackedWindow: firstVarint(s, 7),
       enforcementMode: firstVarint(s, 8) === 2n ? "observe_only" : "enforce",
       highestRecordedSeq: firstVarint(s, 9),
+      streamEra: s.has(10) ? firstVarint(s, 10) : 1n,
     };
   }
 
@@ -490,6 +492,7 @@ class RealTcpWireTransport {
       ...req.writes.map((w) => fieldBytes(6, encodeTransactionalRecordWrite(w))),
     ];
     if (req.result.byteLength > 0) parts.push(fieldBytes(7, req.result));
+    if (req.streamEra !== undefined) parts.push(fieldVarint(9, req.streamEra));
     const resp = await this.sendRawRequest(25, concatBytes(parts));
     const r = decodeFields(firstBytes(resp, 25));
     const status = decodeStatus(firstVarint(r, 2));
@@ -507,6 +510,7 @@ class RealTcpWireTransport {
   async getProducerStreamResult(req) {
     const parts = [fieldString(1, req.producerId), fieldVarint(2, req.epoch), fieldVarint(3, req.seq)];
     if (req.ownerEpoch !== undefined) parts.push(fieldVarint(4, req.ownerEpoch));
+    if (req.streamEra !== undefined) parts.push(fieldVarint(5, req.streamEra));
     const resp = await this.sendRawRequest(26, concatBytes(parts));
     const reply = decodeFields(firstBytes(resp, 26));
     if (!reply.has(1)) return undefined;
@@ -539,6 +543,7 @@ class RealTcpWireTransport {
       fieldVarint(4, req.seq),
       fieldString(5, req.reason),
     ];
+    if (req.streamEra !== undefined) parts.push(fieldVarint(6, req.streamEra));
     const resp = await this.sendRawRequest(27, concatBytes(parts));
     const r = decodeFields(firstBytes(resp, 27));
     const status = decodeStatus(firstVarint(r, 2));
@@ -558,6 +563,7 @@ class RealTcpWireTransport {
     const parts = [fieldString(1, req.producerId), fieldVarint(2, req.ownerEpoch), fieldVarint(3, req.epoch)];
     if (req.expectedW !== 0n) parts.push(fieldVarint(4, req.expectedW));
     if (req.newW !== 0n) parts.push(fieldVarint(5, req.newW));
+    if (req.streamEra !== undefined) parts.push(fieldVarint(6, req.streamEra));
     const resp = await this.sendRawRequest(28, concatBytes(parts));
     const r = decodeFields(firstBytes(resp, 28));
     return {
@@ -570,12 +576,25 @@ class RealTcpWireTransport {
   async sealProducerEpoch(req) {
     const parts = [fieldString(1, req.producerId), fieldVarint(2, req.ownerEpoch), fieldVarint(3, req.epoch)];
     if (req.lastSeq !== 0n) parts.push(fieldVarint(4, req.lastSeq));
+    if (req.streamEra !== undefined) parts.push(fieldVarint(5, req.streamEra));
     const resp = await this.sendRawRequest(29, concatBytes(parts));
     const r = decodeFields(firstBytes(resp, 29));
     return {
       sealedMaxEpoch: firstVarint(r, 1),
       retiredThrough: firstVarint(r, 2),
       alreadySealed: firstVarint(r, 3) === 1n,
+    };
+  }
+
+  async rotateProducerStreamEra(req) {
+    const parts = [fieldString(1, req.reason)];
+    const resp = await this.sendRawRequest(36, concatBytes(parts));
+    const r = decodeFields(firstBytes(resp, 36));
+    return {
+      previousStreamEra: firstVarint(r, 1),
+      newStreamEra: firstVarint(r, 2),
+      isolatedStreams: firstVarint(r, 3),
+      rotatedAtUnixMs: firstVarint(r, 4),
     };
   }
 }
@@ -644,7 +663,7 @@ test("TypeScript SDK connects over real TCP to tiangz-dbproxy-server and execute
         authTokenEnv: "DBPROXY_E2E_TOKEN",
       },
       runtime: { workerThreads: 2 },
-      storage: { backend: "memory", shards: 4 },
+      storage: { backend: "memory", shards: 4, producerWatermarkEnabled: true },
       observability: { listenAddr: `127.0.0.1:${obsPort}` },
     }),
     "utf8",
@@ -820,6 +839,137 @@ test("TypeScript SDK connects over real TCP to tiangz-dbproxy-server and execute
       const epoch2 = await client.OpenProducerStream({ producerId: "ts-e2e-prod", ownerEpoch: 2n });
       assert.equal(epoch2.activeEpoch, 2n);
       assert.equal(epoch2.retiredThrough, 0n);
+      assert.equal(epoch2.streamEra, 1n);
+
+      // 7b. Seal epoch 2, then verify earlier sealed epoch 1 idempotency & conflict (P2-B4)
+      await client.WriteProducerMultiTransaction({
+        producerId: "ts-e2e-prod",
+        ownerEpoch: 2n,
+        epoch: 2n,
+        seq: 1n,
+        writes: [
+          {
+            record: { namespace: "wallet", key: "e2-k1" },
+            schema: "account.v1",
+            schemaVersion: 1,
+            expectedRevision: 0n,
+            payload: new Uint8Array([9]),
+            updatedAtUnixMs: 9n,
+          },
+        ],
+        result: new Uint8Array([9]),
+      });
+      const sealed2 = await client.SealProducerEpoch({
+        producerId: "ts-e2e-prod",
+        ownerEpoch: 2n,
+        epoch: 2n,
+        lastSeq: 1n,
+      });
+      assert.equal(sealed2.sealedMaxEpoch, 2n);
+      const replayEpoch1 = await client.SealProducerEpoch({
+        producerId: "ts-e2e-prod",
+        ownerEpoch: 2n,
+        epoch: 1n,
+        lastSeq: 3n,
+      });
+      assert.equal(replayEpoch1.alreadySealed, true);
+      assert.equal(replayEpoch1.retiredThrough, 3n);
+      await assert.rejects(
+        client.SealProducerEpoch({
+          producerId: "ts-e2e-prod",
+          ownerEpoch: 2n,
+          epoch: 1n,
+          lastSeq: 2n,
+        }),
+        (err) => err instanceof DbProxyRemoteError && err.code === DbProxyErrorCode.ProducerWatermarkConflict,
+      );
+
+      // 7c. Rotate producer stream_era -> stale era=1 / omitted writers isolated until reopened under era=2 (P2-B5 + P1-1)
+      const rotated = await client.RotateProducerStreamEra({ reason: "ts-rollback-recovery" });
+      assert.equal(rotated.previousStreamEra, 1n);
+      assert.equal(rotated.newStreamEra, 2n);
+      assert.equal(rotated.isolatedStreams, 1n);
+      // Same ownerEpoch with omitted streamEra -> rejected
+      await assert.rejects(
+        client.OpenProducerStream({ producerId: "ts-e2e-prod", ownerEpoch: 2n }),
+        (err) => err instanceof DbProxyRemoteError && err.code === DbProxyErrorCode.ProducerFenced,
+      );
+      // Bypass (a): higher ownerEpoch with omitted streamEra -> MUST be rejected and must not mutate ownerEpoch
+      await assert.rejects(
+        client.OpenProducerStream({ producerId: "ts-e2e-prod", ownerEpoch: 3n }),
+        (err) => err instanceof DbProxyRemoteError && err.code === DbProxyErrorCode.ProducerFenced,
+      );
+      // Bypass (b): brand-new post-backup stream with omitted streamEra -> MUST be rejected and not inserted
+      await assert.rejects(
+        client.OpenProducerStream({ producerId: "ts-new-post-backup", ownerEpoch: 1n }),
+        (err) => err instanceof DbProxyRemoteError && err.code === DbProxyErrorCode.ProducerFenced,
+      );
+      await assert.rejects(
+        client.GetProducerStreamResult({ producerId: "ts-new-post-backup", epoch: 1n, seq: 1n }),
+        (err) => err instanceof DbProxyRemoteError && err.code === DbProxyErrorCode.InvalidRequest,
+      );
+      const createdNewPostBackup = await client.OpenProducerStream({
+        producerId: "ts-new-post-backup",
+        ownerEpoch: 1n,
+        streamEra: 2n,
+      });
+      assert.equal(createdNewPostBackup.streamEra, 2n);
+      // Verify ts-e2e-prod ownerEpoch stayed 2n before advancing to 3n under explicit streamEra: 2n
+      const reopenedAtOldOwner = await client.OpenProducerStream({
+        producerId: "ts-e2e-prod",
+        ownerEpoch: 2n,
+        streamEra: 2n,
+      });
+      assert.equal(reopenedAtOldOwner.streamEra, 2n);
+      assert.equal(reopenedAtOldOwner.ownerEpoch, 2n);
+      assert.equal(reopenedAtOldOwner.activeEpoch, 3n);
+      const reopened = await client.OpenProducerStream({
+        producerId: "ts-e2e-prod",
+        ownerEpoch: 3n,
+        streamEra: 2n,
+      });
+      assert.equal(reopened.streamEra, 2n);
+      assert.equal(reopened.activeEpoch, 3n);
+      await assert.rejects(
+        client.WriteProducerMultiTransaction({
+          producerId: "ts-e2e-prod",
+          ownerEpoch: 3n,
+          epoch: 3n,
+          seq: 1n,
+          streamEra: 1n,
+          writes: [
+            {
+              record: { namespace: "wallet", key: "stale-era-k" },
+              schema: "account.v1",
+              schemaVersion: 1,
+              expectedRevision: 0n,
+              payload: new Uint8Array([7]),
+              updatedAtUnixMs: 10n,
+            },
+          ],
+          result: new Uint8Array([7]),
+        }),
+        (err) => err instanceof DbProxyRemoteError && err.code === DbProxyErrorCode.ProducerFenced,
+      );
+      const era2Write = await client.WriteProducerMultiTransaction({
+        producerId: "ts-e2e-prod",
+        ownerEpoch: 3n,
+        epoch: 3n,
+        seq: 1n,
+        streamEra: 2n,
+        writes: [
+          {
+            record: { namespace: "wallet", key: "era2-k1" },
+            schema: "account.v1",
+            schemaVersion: 1,
+            expectedRevision: 0n,
+            payload: new Uint8Array([8]),
+            updatedAtUnixMs: 11n,
+          },
+        ],
+        result: new Uint8Array([8]),
+      });
+      assert.equal(era2Write.status, "applied");
 
       // 8. Raw legacy ApplyMultiTransaction with reserved prefix rejected by server with InvalidRequest
       const rawLegacyBody = concatBytes([

@@ -21,8 +21,8 @@ use tiangz_dbproxy_protocol::{
     to_wire_lease_fences, wire, write_message,
 };
 use tiangz_dbproxy_server::{
-    DbProxyMetrics, DbProxyServer, LeaseAuthorityService, MemoryBackend,
-    MemoryLeaseAuthorityBackend, MemoryLeaseStore, ServerConfig,
+    DbProxyMetrics, DbProxyServer, LeaseAuthorityService, LeaseRequestPurgePolicy, MemoryBackend,
+    MemoryLeaseAuthorityBackend, MemoryLeaseStore, ServerConfig, run_lease_request_purge_worker,
 };
 use tokio::{net::TcpStream, sync::watch, task::JoinHandle};
 
@@ -57,7 +57,12 @@ impl TestServer {
     }
 
     async fn start() -> Self {
-        Self::start_with_backend(Arc::new(MemoryBackend::new(4).unwrap())).await
+        Self::start_with_backend(Arc::new(
+            MemoryBackend::with_producer_watermark_enabled(4, true)
+                .unwrap()
+                .with_lease_fencing_enabled(true),
+        ))
+        .await
     }
 
     async fn stop(self) {
@@ -320,6 +325,7 @@ async fn dual_owner_map_instance_race_stw_pause_takeover_and_zero_old_epoch_writ
             owner_epoch: 1,
             max_unacked_window: Some(32),
             enforcement_mode: None,
+            stream_era: None,
         })
         .await
         .unwrap();
@@ -1140,8 +1146,11 @@ async fn standalone_lease_authority_service_decoupled_from_data_plane_and_low_ca
     });
 
     // Service B: Separate DBProxy data plane sharing the same authoritative lease store
-    let data_backend =
-        Arc::new(MemoryBackend::with_shared_lease_store(4, Arc::clone(&shared_leases)).unwrap());
+    let data_backend = Arc::new(
+        MemoryBackend::with_shared_lease_store(4, Arc::clone(&shared_leases))
+            .unwrap()
+            .with_lease_fencing_enabled(true),
+    );
     let data_server = TestServer::start_with_backend(data_backend).await;
 
     let lease_client = connect_lease_client(&auth_endpoint, "control-plane-client").await;
@@ -1347,9 +1356,60 @@ async fn standalone_lease_authority_service_decoupled_from_data_plane_and_low_ca
 
 #[tokio::test]
 async fn legacy_fingerprint_compatibility_and_disabled_capability_fail_closed() {
-    // 1. Server with lease_fencing_enabled = false MUST fail closed on handshake and RPCs
+    // 0. Default MemoryBackend (non-durable) MUST NOT advertise durable capabilities and MUST reject them
+    let default_memory_server =
+        TestServer::start_with_backend(Arc::new(MemoryBackend::new(2).unwrap())).await;
+    let default_pw_err = DbProxyClient::connect(
+        ClientConfig::new(&default_memory_server.endpoint, TOKEN, "requires-pw")
+            .with_required_capability(PRODUCER_WATERMARK_CAPABILITY),
+    )
+    .await;
+    assert_remote_code(default_pw_err, wire::ErrorCode::UnsupportedCapability);
+    let default_lease_err = DbProxyClient::connect(
+        ClientConfig::new(&default_memory_server.endpoint, TOKEN, "requires-lease")
+            .with_required_capability(LEASE_FENCING_CAPABILITY),
+    )
+    .await;
+    assert_remote_code(default_lease_err, wire::ErrorCode::UnsupportedCapability);
+    let default_client = DbProxyClient::connect(ClientConfig::new(
+        &default_memory_server.endpoint,
+        TOKEN,
+        "default-memory",
+    ))
+    .await
+    .unwrap();
+    assert!(!default_client.supports_producer_watermark());
+    assert!(!default_client.supports_lease_fencing());
+    assert_remote_code(
+        default_client
+            .open_producer_stream(OpenProducerStreamRequest {
+                producer_id: "default-mem-blocked".into(),
+                owner_epoch: 1,
+                max_unacked_window: None,
+                enforcement_mode: None,
+                stream_era: None,
+            })
+            .await,
+        wire::ErrorCode::UnsupportedCapability,
+    );
+    assert_remote_code(
+        default_client
+            .acquire_lease(AcquireLeaseRequest {
+                resource_type: "map_instance".into(),
+                resource_id: "default-mem-r1".into(),
+                owner_instance: "node-1".into(),
+                ttl_ms: 10_000,
+                pending_ttl_ms: 2_000,
+                request_id: "default-mem-acq".into(),
+            })
+            .await,
+        wire::ErrorCode::UnsupportedCapability,
+    );
+    default_memory_server.stop().await;
+
+    // 1. Server with lease_fencing_enabled = false (while producer_watermark_enabled = true) MUST fail closed on lease RPCs
     let disabled_backend = Arc::new(
-        MemoryBackend::new(2)
+        MemoryBackend::with_producer_watermark_enabled(2, true)
             .unwrap()
             .with_lease_fencing_enabled(false),
     );
@@ -1452,4 +1512,175 @@ async fn legacy_fingerprint_compatibility_and_disabled_capability_fail_closed() 
         }
     }
     full_server.stop().await;
+}
+
+#[tokio::test]
+async fn lease_request_retention_purge_deletes_aged_rows_preserves_fresh_and_runs_in_worker() {
+    let server = TestServer::start().await;
+    let client = connect_lease_client(&server.endpoint, "lease-purge-client").await;
+
+    // 1. Create aged receipts (acquire, activate, renew #1, renew #2)
+    let acq = client
+        .acquire_lease(AcquireLeaseRequest {
+            resource_type: "map_instance".into(),
+            resource_id: "purge-zone".into(),
+            owner_instance: "node-a".into(),
+            ttl_ms: 60_000,
+            pending_ttl_ms: 10_000,
+            request_id: "aged-acq-1".into(),
+        })
+        .await
+        .unwrap();
+    let act = client
+        .activate_lease(ActivateLeaseRequest {
+            resource_type: "map_instance".into(),
+            resource_id: "purge-zone".into(),
+            authority_era: acq.lease.authority_era,
+            epoch: acq.lease.epoch,
+            owner_instance: "node-a".into(),
+            request_id: "aged-act-1".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(act.lease.state, LeaseState::Active);
+    for idx in 1..=2_u64 {
+        client
+            .renew_lease(RenewLeaseRequest {
+                resource_type: "map_instance".into(),
+                resource_id: "purge-zone".into(),
+                authority_era: acq.lease.authority_era,
+                epoch: acq.lease.epoch,
+                owner_instance: "node-a".into(),
+                ttl_ms: 120_000,
+                request_id: format!("aged-ren-{idx}"),
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(server.backend.lease_store().lease_request_count().await, 4);
+
+    // 2. Advance authoritative clock by 100s and record 2 fresh receipts (renew #3, renew #4)
+    server.backend.advance_lease_clock(Duration::from_secs(100));
+    let cutoff_ms = server.backend.lease_store().now_unix_ms() - 50_000;
+    for idx in 3..=4_u64 {
+        client
+            .renew_lease(RenewLeaseRequest {
+                resource_type: "map_instance".into(),
+                resource_id: "purge-zone".into(),
+                authority_era: acq.lease.authority_era,
+                epoch: acq.lease.epoch,
+                owner_instance: "node-a".into(),
+                ttl_ms: 120_000,
+                request_id: format!("fresh-ren-{idx}"),
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(server.backend.lease_store().lease_request_count().await, 6);
+
+    // 3. Bounded batch purge: 2 + 2 + 0 = 4 aged rows deleted, 2 fresh rows intact
+    assert_eq!(
+        server
+            .backend
+            .purge_expired_lease_requests(cutoff_ms, 2)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        server
+            .backend
+            .purge_expired_lease_requests(cutoff_ms, 2)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        server
+            .backend
+            .purge_expired_lease_requests(cutoff_ms, 2)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(server.backend.lease_store().lease_request_count().await, 2);
+
+    // Fresh receipt still replays idempotently
+    let fresh_replay = client
+        .renew_lease(RenewLeaseRequest {
+            resource_type: "map_instance".into(),
+            resource_id: "purge-zone".into(),
+            authority_era: acq.lease.authority_era,
+            epoch: acq.lease.epoch,
+            owner_instance: "node-a".into(),
+            ttl_ms: 120_000,
+            request_id: "fresh-ren-4".into(),
+        })
+        .await
+        .unwrap();
+    assert!(fresh_replay.idempotent_replay);
+
+    // 4. Verify background worker runs, purges newly aged receipts, preserves newer ones, and emits metrics
+    server.backend.advance_lease_clock(Duration::from_secs(100));
+    client
+        .renew_lease(RenewLeaseRequest {
+            resource_type: "map_instance".into(),
+            resource_id: "purge-zone".into(),
+            authority_era: acq.lease.authority_era,
+            epoch: acq.lease.epoch,
+            owner_instance: "node-a".into(),
+            ttl_ms: 120_000,
+            request_id: "worker-fresh-ren".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(server.backend.lease_store().lease_request_count().await, 3);
+
+    let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
+    let worker_metrics = Arc::new(DbProxyMetrics::default());
+    let worker_handle = tokio::spawn(run_lease_request_purge_worker(
+        Arc::clone(&server.backend),
+        "test-tenant".to_string(),
+        LeaseRequestPurgePolicy {
+            retention: Duration::from_secs(50),
+            batch_size: 10,
+            interval: Duration::from_millis(20),
+        },
+        Arc::clone(&worker_metrics),
+        worker_shutdown_rx,
+    ));
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if server.backend.lease_store().lease_request_count().await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("lease request purge worker must delete the 2 aged receipts while keeping 1 fresh");
+
+    let _ = worker_shutdown_tx.send(true);
+    worker_handle.await.unwrap();
+
+    let prom = worker_metrics.prometheus("memory");
+    assert!(prom.contains("dbproxy_lease_request_purge_deleted_total 2\n"));
+    assert!(prom.contains("dbproxy_lease_request_purge_failures_total 0\n"));
+
+    let newest_replay = client
+        .renew_lease(RenewLeaseRequest {
+            resource_type: "map_instance".into(),
+            resource_id: "purge-zone".into(),
+            authority_era: acq.lease.authority_era,
+            epoch: acq.lease.epoch,
+            owner_instance: "node-a".into(),
+            ttl_ms: 120_000,
+            request_id: "worker-fresh-ren".into(),
+        })
+        .await
+        .unwrap();
+    assert!(newest_replay.idempotent_replay);
+
+    server.stop().await;
 }

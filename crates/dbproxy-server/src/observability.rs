@@ -53,6 +53,7 @@ pub(crate) enum RpcOperation {
     SkipProducerStreamSeq,
     AdvanceProducerWatermark,
     SealProducerEpoch,
+    RotateProducerStreamEra,
     AcquireLease,
     ActivateLease,
     RenewLease,
@@ -63,7 +64,7 @@ pub(crate) enum RpcOperation {
 }
 
 impl RpcOperation {
-    pub(crate) const ALL: [Self; 27] = [
+    pub(crate) const ALL: [Self; 28] = [
         Self::LoadSnapshot,
         Self::LoadMultiSnapshot,
         Self::SaveSnapshot,
@@ -84,6 +85,7 @@ impl RpcOperation {
         Self::SkipProducerStreamSeq,
         Self::AdvanceProducerWatermark,
         Self::SealProducerEpoch,
+        Self::RotateProducerStreamEra,
         Self::AcquireLease,
         Self::ActivateLease,
         Self::RenewLease,
@@ -119,6 +121,7 @@ impl RpcOperation {
             Self::SkipProducerStreamSeq => "skip_producer_stream_seq",
             Self::AdvanceProducerWatermark => "advance_producer_watermark",
             Self::SealProducerEpoch => "seal_producer_epoch",
+            Self::RotateProducerStreamEra => "rotate_producer_stream_era",
             Self::AcquireLease => "acquire_lease",
             Self::ActivateLease => "activate_lease",
             Self::RenewLease => "renew_lease",
@@ -169,6 +172,9 @@ impl RpcOperation {
                 Self::AdvanceProducerWatermark
             }
             Some(wire::request_envelope::Body::SealProducerEpoch(_)) => Self::SealProducerEpoch,
+            Some(wire::request_envelope::Body::RotateProducerStreamEra(_)) => {
+                Self::RotateProducerStreamEra
+            }
             Some(wire::request_envelope::Body::AcquireLease(_)) => Self::AcquireLease,
             Some(wire::request_envelope::Body::ActivateLease(_)) => Self::ActivateLease,
             Some(wire::request_envelope::Body::RenewLease(_)) => Self::RenewLease,
@@ -352,6 +358,9 @@ pub struct DbProxyMetrics {
     lease_conflicts: AtomicU64,
     lease_authority_unavailable: AtomicU64,
     lease_result_unknown: AtomicU64,
+    lease_request_purge_batches: AtomicU64,
+    lease_request_purge_deleted: AtomicU64,
+    lease_request_purge_failures: AtomicU64,
     lease_grant_duration_micros: AtomicU64,
     lease_grant_duration_count: AtomicU64,
     lease_grant_duration_buckets: [AtomicU64; DURATION_BUCKETS_SECONDS.len()],
@@ -459,6 +468,9 @@ impl Default for DbProxyMetrics {
             lease_conflicts: AtomicU64::new(0),
             lease_authority_unavailable: AtomicU64::new(0),
             lease_result_unknown: AtomicU64::new(0),
+            lease_request_purge_batches: AtomicU64::new(0),
+            lease_request_purge_deleted: AtomicU64::new(0),
+            lease_request_purge_failures: AtomicU64::new(0),
             lease_grant_duration_micros: AtomicU64::new(0),
             lease_grant_duration_count: AtomicU64::new(0),
             lease_grant_duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -712,6 +724,23 @@ impl DbProxyMetrics {
     /// Records an ambiguous/unknown outcome for a lease mutation or lease-fenced write (low-cardinality).
     pub(crate) fn lease_result_unknown(&self) {
         self.lease_result_unknown.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 记录一批过期租约幂等回执清理结果；None 表示失败。
+    /// Records one bounded expired lease request receipt purge batch; None indicates failure.
+    pub fn lease_request_purge_completed(&self, deleted: Option<u64>) {
+        self.lease_request_purge_batches
+            .fetch_add(1, Ordering::Relaxed);
+        match deleted {
+            Some(count) => {
+                self.lease_request_purge_deleted
+                    .fetch_add(count, Ordering::Relaxed);
+            }
+            None => {
+                self.lease_request_purge_failures
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// 标记业务监听和存储后端已经就绪。 / Mark the business listener and storage backend ready.
@@ -1710,6 +1739,27 @@ impl DbProxyMetrics {
             "Lease requests rejected with LEASE_CONFLICT",
             "counter",
             &self.lease_conflicts,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_request_purge_batches_total",
+            "Expired lease request receipt purge batches",
+            "counter",
+            &self.lease_request_purge_batches,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_request_purge_deleted_total",
+            "Expired lease request receipts physically deleted",
+            "counter",
+            &self.lease_request_purge_deleted,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_request_purge_failures_total",
+            "Expired lease request receipt purge batch failures",
+            "counter",
+            &self.lease_request_purge_failures,
         );
         write_atomic_metric(
             &mut output,

@@ -17,6 +17,7 @@ export const DBPROXY_PRODUCER_WATERMARK_CAPABILITY = "producer_watermark_v1";
 export const DBPROXY_PRODUCER_OPERATION_ID_PREFIX = "tz:ps:v1:";
 export const DBPROXY_MAX_PRODUCER_ID_BYTES = 128;
 export const DBPROXY_MAX_PRODUCER_SKIP_REASON_BYTES = 256;
+export const DBPROXY_MAX_PRODUCER_ERA_ROTATION_REASON_BYTES = 256;
 export const DBPROXY_DEFAULT_MAX_UNACKED_WINDOW = 1_024n;
 export const DBPROXY_MAX_CONFIGURED_UNACKED_WINDOW = 65_536n;
 export const DBPROXY_PRODUCER_MULTI_TRANSACTION_OP_KIND = "apply_multi_transaction";
@@ -45,6 +46,7 @@ export interface DbProxyProducerStreamState {
   readonly maxUnackedWindow: bigint;
   readonly enforcementMode: DbProxyProducerEnforcementMode;
   readonly highestRecordedSeq: bigint;
+  readonly streamEra: bigint;
 }
 
 export interface DbProxyOpenProducerStreamRequest {
@@ -52,6 +54,7 @@ export interface DbProxyOpenProducerStreamRequest {
   readonly ownerEpoch: bigint;
   readonly maxUnackedWindow?: bigint;
   readonly enforcementMode?: DbProxyProducerEnforcementMode;
+  readonly streamEra?: bigint;
 }
 
 export interface DbProxyProducerMultiTransactionalWrite {
@@ -65,6 +68,8 @@ export interface DbProxyProducerMultiTransactionalWrite {
   readonly result: Uint8Array;
   /** 可选：携带跨机器租约写入凭证以在同事务内校验活跃未过期租约。 */
   readonly leaseFences?: readonly DbProxyLeaseFenceToken[];
+  /** 可选：服务端流权威代次；数据库回退旋转后旧代次或省略代次的写入方将被隔离拒绝。 */
+  readonly streamEra?: bigint;
 }
 
 export interface DbProxyResolvedProducerMultiTransactionalWrite
@@ -90,6 +95,7 @@ export interface DbProxyGetProducerStreamResultRequest {
   readonly epoch: bigint;
   readonly seq: bigint;
   readonly ownerEpoch?: bigint;
+  readonly streamEra?: bigint;
 }
 
 export type DbProxyProducerStreamResult =
@@ -121,6 +127,7 @@ export interface DbProxySkipProducerStreamSeqRequest {
   readonly epoch: bigint;
   readonly seq: bigint;
   readonly reason: string;
+  readonly streamEra?: bigint;
 }
 
 export type DbProxySkipProducerStreamSeqResult =
@@ -143,6 +150,7 @@ export interface DbProxyAdvanceProducerWatermarkRequest {
   readonly epoch: bigint;
   readonly expectedW: bigint;
   readonly newW: bigint;
+  readonly streamEra?: bigint;
 }
 
 export interface DbProxyAdvanceProducerWatermarkResult {
@@ -156,12 +164,24 @@ export interface DbProxySealProducerEpochRequest {
   readonly ownerEpoch: bigint;
   readonly epoch: bigint;
   readonly lastSeq: bigint;
+  readonly streamEra?: bigint;
 }
 
 export interface DbProxySealProducerEpochResult {
   readonly sealedMaxEpoch: bigint;
   readonly retiredThrough: bigint;
   readonly alreadySealed: boolean;
+}
+
+export interface DbProxyRotateProducerStreamEraRequest {
+  readonly reason: string;
+}
+
+export interface DbProxyRotateProducerStreamEraResult {
+  readonly previousStreamEra: bigint;
+  readonly newStreamEra: bigint;
+  readonly isolatedStreams: bigint;
+  readonly rotatedAtUnixMs: bigint;
 }
 
 export interface DbProxyCanonicalDigest {

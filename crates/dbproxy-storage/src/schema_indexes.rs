@@ -38,7 +38,12 @@ const PRIMARY_KEYS: &[(&str, &[&str])] = &[
     ("dbproxy_outbox_publishers", &["publisher_id"]),
     ("dbproxy_outbox_routes", &["route_key"]),
     ("dbproxy_outbox_admin_audit", &["id"]),
+    ("dbproxy_producer_authorities", &["tenant_id"]),
     ("dbproxy_producer_streams", &["tenant_id", "producer_id"]),
+    (
+        "dbproxy_producer_sealed_epochs",
+        &["tenant_id", "producer_id", "epoch"],
+    ),
     (
         "dbproxy_producer_results",
         &["tenant_id", "producer_id", "epoch", "seq"],

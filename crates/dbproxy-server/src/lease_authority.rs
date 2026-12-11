@@ -21,11 +21,19 @@ use tiangz_dbproxy_core::{
     SnapshotWrite, SnapshotWriteOutcome, StoreError, TransactionReceipt, TransactionalWrite,
     TransactionalWriteOutcome, normalize_lease_fences, validate_persisted_text,
 };
-use tiangz_dbproxy_storage::PostgresSnapshotStore;
-use tokio::sync::{Mutex, MutexGuard, watch};
+use tiangz_dbproxy_storage::{
+    DEFAULT_LEASE_REQUEST_PURGE_BATCH_SIZE, DEFAULT_LEASE_REQUEST_PURGE_INTERVAL_SECS,
+    DEFAULT_LEASE_REQUEST_RETENTION_SECS, MAX_LEASE_REQUEST_PURGE_BATCH_SIZE,
+    PostgresSnapshotStore, StorageError, validate_lease_request_purge_batch_size,
+};
+use tokio::{
+    sync::{Mutex, MutexGuard, watch},
+    time::sleep,
+};
 
 use crate::{
-    BackendError, DbProxyBackend, DbProxyServer, ServerConfig, ServerError, TenantBackend,
+    BackendError, DbProxyBackend, DbProxyMetrics, DbProxyServer, ServerConfig, ServerError,
+    TenantBackend,
 };
 
 /// DBProxy 服务运行模式：完整数据面+控制面，或仅暴露租约控制面（独立 LeaseAuthority 服务）。
@@ -104,6 +112,7 @@ struct MemoryLeaseRequestReceipt {
     result_owner_instance: String,
     result_expires_at_unix_ms: u64,
     result_revision: u64,
+    created_at_unix_ms: u64,
 }
 
 /// 内存租约权威状态（供 `MemoryBackend` 与独立 `LeaseAuthorityService` 共享同一线性化临界区）。
@@ -575,6 +584,7 @@ impl MemoryLeaseStore {
                 result_owner_instance: record.owner_instance.clone(),
                 result_expires_at_unix_ms: record.expires_at_unix_ms,
                 result_revision: record.revision,
+                created_at_unix_ms: now_unix_ms,
             },
         );
         Ok(LeaseMutationOutcome {
@@ -695,6 +705,7 @@ impl MemoryLeaseStore {
                 result_owner_instance: record.owner_instance.clone(),
                 result_expires_at_unix_ms: record.expires_at_unix_ms,
                 result_revision: record.revision,
+                created_at_unix_ms: now_unix_ms,
             },
         );
         Ok(LeaseMutationOutcome {
@@ -813,6 +824,7 @@ impl MemoryLeaseStore {
                 result_owner_instance: record.owner_instance.clone(),
                 result_expires_at_unix_ms: record.expires_at_unix_ms,
                 result_revision: record.revision,
+                created_at_unix_ms: now_unix_ms,
             },
         );
         Ok(LeaseMutationOutcome {
@@ -924,6 +936,7 @@ impl MemoryLeaseStore {
                 result_owner_instance: record.owner_instance.clone(),
                 result_expires_at_unix_ms: record.expires_at_unix_ms,
                 result_revision: record.revision,
+                created_at_unix_ms: now_unix_ms,
             },
         );
         Ok(LeaseMutationOutcome {
@@ -1011,18 +1024,54 @@ impl MemoryLeaseStore {
             rotated_at_unix_ms: now_unix_ms,
         })
     }
+
+    /// 有界分批清理严格早于 `cutoff_ms`（`created_at_unix_ms < cutoff_ms`）的过期租约幂等回执。
+    /// Bounded batch purge of expired lease request receipts strictly older than `cutoff_ms`.
+    pub async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, StorageError> {
+        if i64::try_from(cutoff_ms).is_err() {
+            return Err(StoreError::InvalidField("cutoff_ms").into());
+        }
+        let limit = validate_lease_request_purge_batch_size(batch_size)? as usize;
+        let mut state = self.state.lock().await;
+        let mut due: Vec<(u64, (String, String, String, String))> = state
+            .requests
+            .iter()
+            .filter(|(_, receipt)| receipt.created_at_unix_ms < cutoff_ms)
+            .map(|(key, receipt)| (receipt.created_at_unix_ms, key.clone()))
+            .collect();
+        due.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        due.truncate(limit);
+        let mut removed = 0_u64;
+        for (_, key) in due {
+            if state.requests.remove(&key).is_some() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// 返回当前内存中保留的租约幂等回执总数（用于验收与回归核对）。
+    /// Returns the number of currently retained lease request receipts in memory.
+    pub async fn lease_request_count(&self) -> usize {
+        self.state.lock().await.requests.len()
+    }
 }
 
 /// 仅承载租约控制面的纯 PostgreSQL 后端（不依赖 Redis），供独立 `tiangz-lease-authority` 进程使用。
 /// PostgreSQL-only lease authority backend (no Redis required) for standalone `tiangz-lease-authority`.
 pub struct PostgresLeaseAuthorityBackend {
     shards: Vec<PostgresSnapshotStore>,
+    maintenance: PostgresSnapshotStore,
     writable: Arc<AtomicBool>,
 }
 
 impl PostgresLeaseAuthorityBackend {
-    /// 连接 PostgreSQL、执行包含 020 租约表在内的迁移并建立固定连接分片。
-    /// Connects to PostgreSQL, applies migrations (including 020), and builds fixed connection shards.
+    /// 连接 PostgreSQL、执行包含 020 租约表在内的迁移并建立固定连接分片与独立维护连接。
+    /// Connects to PostgreSQL, applies migrations (including 020), and builds fixed shards plus a maintenance connection.
     pub async fn connect(postgres_url: &str, shard_count: usize) -> Result<Self, BackendError> {
         if shard_count == 0 {
             return Err(BackendError::InvalidConfig(
@@ -1041,7 +1090,28 @@ impl PostgresLeaseAuthorityBackend {
             store.identify_connection(Some(index)).await?;
             shards.push(store);
         }
-        Ok(Self { shards, writable })
+        let maintenance = PostgresSnapshotStore::connect_existing(postgres_url)
+            .await?
+            .with_lease_authority_writable(Arc::clone(&writable));
+        maintenance.identify_connection(None).await?;
+        Ok(Self {
+            shards,
+            maintenance,
+            writable,
+        })
+    }
+
+    /// 在独立维护连接上执行一批过期租约幂等回执清理。
+    /// Runs one bounded batch purge of expired `dbproxy_lease_requests` rows on the maintenance connection.
+    pub async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, BackendError> {
+        Ok(self
+            .maintenance
+            .purge_expired_lease_requests(cutoff_ms, batch_size)
+            .await?)
     }
 
     pub fn set_writable(&self, writable: bool) {
@@ -1166,6 +1236,17 @@ impl MemoryLeaseAuthorityBackend {
 
     pub fn store(&self) -> &Arc<MemoryLeaseStore> {
         &self.store
+    }
+
+    pub async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, BackendError> {
+        Ok(self
+            .store
+            .purge_expired_lease_requests(cutoff_ms, batch_size)
+            .await?)
     }
 }
 
@@ -1325,4 +1406,153 @@ pub(crate) fn require_lease_fencing_enabled(enabled: bool) -> Result<(), Backend
         ));
     }
     Ok(())
+}
+
+/// 过期租约幂等回执清理策略。
+/// Bounded background purge policy for expired `dbproxy_lease_requests` idempotency receipts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LeaseRequestPurgePolicy {
+    pub retention: Duration,
+    pub batch_size: u64,
+    pub interval: Duration,
+}
+
+impl Default for LeaseRequestPurgePolicy {
+    fn default() -> Self {
+        Self {
+            retention: Duration::from_secs(DEFAULT_LEASE_REQUEST_RETENTION_SECS),
+            batch_size: DEFAULT_LEASE_REQUEST_PURGE_BATCH_SIZE,
+            interval: Duration::from_secs(DEFAULT_LEASE_REQUEST_PURGE_INTERVAL_SECS),
+        }
+    }
+}
+
+/// 统一承载 `StorageBackend`、独立 `PostgresLeaseAuthorityBackend` 与内存后端的过期租约回执清理接口。
+/// Common purge interface shared by `StorageBackend`, `PostgresLeaseAuthorityBackend`, and in-memory stores.
+#[async_trait]
+pub trait LeaseRequestPurger: Send + Sync {
+    async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, BackendError>;
+
+    fn current_unix_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| {
+                duration.as_millis().min(u128::from(i64::MAX as u64)) as u64
+            })
+    }
+}
+
+#[async_trait]
+impl LeaseRequestPurger for PostgresLeaseAuthorityBackend {
+    async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, BackendError> {
+        Self::purge_expired_lease_requests(self, cutoff_ms, batch_size).await
+    }
+}
+
+#[async_trait]
+impl LeaseRequestPurger for MemoryLeaseAuthorityBackend {
+    async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, BackendError> {
+        Self::purge_expired_lease_requests(self, cutoff_ms, batch_size).await
+    }
+
+    fn current_unix_ms(&self) -> u64 {
+        self.store.now_unix_ms()
+    }
+}
+
+#[async_trait]
+impl LeaseRequestPurger for MemoryLeaseStore {
+    async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, BackendError> {
+        Ok(Self::purge_expired_lease_requests(self, cutoff_ms, batch_size).await?)
+    }
+
+    fn current_unix_ms(&self) -> u64 {
+        self.now_unix_ms()
+    }
+}
+
+/// 租约幂等回执过期分批清理后台任务：在 `dbproxy-server` 主模式与独立 `tiangz-lease-authority` 共用。
+/// 仅清理严格早于保留截止点（`created_at < cutoff`）的回执，满批加速追平，失败按退避重试。
+///
+/// Bounded background purge worker for expired `dbproxy_lease_requests` rows, shared by both
+/// `dbproxy-server` and standalone `tiangz-lease-authority`.
+pub async fn run_lease_request_purge_worker<P: LeaseRequestPurger + 'static>(
+    purger: Arc<P>,
+    tenant: String,
+    policy: LeaseRequestPurgePolicy,
+    metrics: Arc<DbProxyMetrics>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let batch_size = policy
+        .batch_size
+        .clamp(1, MAX_LEASE_REQUEST_PURGE_BATCH_SIZE);
+    let interval = policy.interval.max(Duration::from_millis(10));
+    let retention_ms = policy
+        .retention
+        .as_millis()
+        .min(u128::from(i64::MAX as u64)) as u64;
+    tracing::info!(
+        %tenant,
+        retention_secs = policy.retention.as_secs(),
+        batch_size,
+        interval_secs = interval.as_secs(),
+        "lease request receipt purge worker started"
+    );
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let cutoff_ms = purger.current_unix_ms().saturating_sub(retention_ms);
+        let delay = match purger
+            .purge_expired_lease_requests(cutoff_ms, batch_size)
+            .await
+        {
+            Ok(deleted) => {
+                metrics.lease_request_purge_completed(Some(deleted));
+                if deleted > 0 {
+                    tracing::info!(
+                        %tenant,
+                        deleted,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "expired lease request receipts purged"
+                    );
+                }
+                if deleted == batch_size {
+                    Duration::from_secs(1).min(interval)
+                } else {
+                    interval
+                }
+            }
+            Err(error) => {
+                metrics.lease_request_purge_completed(None);
+                tracing::warn!(
+                    %tenant,
+                    %error,
+                    "expired lease request receipt purge failed; retrying after backoff"
+                );
+                Duration::from_secs(60).max(interval)
+            }
+        };
+        tokio::select! {
+            _ = sleep(delay) => {},
+            _ = shutdown.changed() => { if *shutdown.borrow() || shutdown.has_changed().is_err() { return; } }
+        }
+    }
 }

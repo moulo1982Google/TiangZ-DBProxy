@@ -343,6 +343,8 @@ message ProducerStreamState {
   uint64 max_unacked_window = 7;
   ProducerEnforcementMode enforcement_mode = 8;
   uint64 highest_recorded_seq = 9;
+  // 服务端单调递增的流权威代次（回退隔离）；缺省/0 按 1 处理以保持旧线缆兼容。
+  uint64 stream_era = 10;
 }
 
 message OpenProducerStreamRequest {
@@ -350,6 +352,7 @@ message OpenProducerStreamRequest {
   uint64 owner_epoch = 2;
   optional uint64 max_unacked_window = 3;
   optional ProducerEnforcementMode enforcement_mode = 4;
+  optional uint64 stream_era = 5;
 }
 
 message OpenProducerStreamResponse {
@@ -365,6 +368,7 @@ message WriteProducerMultiTransactionRequest {
   repeated TransactionalRecordWrite writes = 6;
   bytes result = 7;
   repeated LeaseFenceToken lease_fences = 8;
+  optional uint64 stream_era = 9;
 }
 
 message WriteProducerMultiTransactionResponse {
@@ -380,6 +384,7 @@ message GetProducerStreamResultRequest {
   uint64 epoch = 2;
   uint64 seq = 3;
   optional uint64 owner_epoch = 4;
+  optional uint64 stream_era = 5;
 }
 
 message ProducerStreamResult {
@@ -405,6 +410,7 @@ message SkipProducerStreamSeqRequest {
   uint64 epoch = 3;
   uint64 seq = 4;
   string reason = 5;
+  optional uint64 stream_era = 6;
 }
 
 message SkipProducerStreamSeqResponse {
@@ -422,6 +428,7 @@ message AdvanceProducerWatermarkRequest {
   uint64 epoch = 3;
   uint64 expected_w = 4;
   uint64 new_w = 5;
+  optional uint64 stream_era = 6;
 }
 
 message AdvanceProducerWatermarkResponse {
@@ -435,12 +442,24 @@ message SealProducerEpochRequest {
   uint64 owner_epoch = 2;
   uint64 epoch = 3;
   uint64 last_seq = 4;
+  optional uint64 stream_era = 5;
 }
 
 message SealProducerEpochResponse {
   uint64 sealed_max_epoch = 1;
   uint64 retired_through = 2;
   bool already_sealed = 3;
+}
+
+message RotateProducerStreamEraRequest {
+  string reason = 1;
+}
+
+message RotateProducerStreamEraResponse {
+  uint64 previous_stream_era = 1;
+  uint64 new_stream_era = 2;
+  uint64 isolated_streams = 3;
+  uint64 rotated_at_unix_ms = 4;
 }
 
 enum LeaseState {
@@ -580,6 +599,7 @@ message RequestEnvelope {
     ReleaseLeaseRequest release_lease = 33;
     GetLeaseRequest get_lease = 34;
     RotateLeaseAuthorityEraRequest rotate_lease_authority_era = 35;
+    RotateProducerStreamEraRequest rotate_producer_stream_era = 36;
   }
 }
 
@@ -613,6 +633,7 @@ message ResponseEnvelope {
     ReleaseLeaseResponse release_lease = 33;
     GetLeaseResponse get_lease = 34;
     RotateLeaseAuthorityEraResponse rotate_lease_authority_era = 35;
+    RotateProducerStreamEraResponse rotate_producer_stream_era = 36;
   }
 }
 

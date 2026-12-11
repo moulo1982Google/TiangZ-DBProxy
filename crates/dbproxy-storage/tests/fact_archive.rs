@@ -5,14 +5,18 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use tiangz_dbproxy_core::{
-    AppendFactOutcome, AppendRecord, ArchivePartitionKey, FactArchiveDetachPolicy,
-    FactArchivePartitionState, FactArchiveVerificationInput, FactStorageTier, RecordKey,
-    StoreError,
+    AppendFactOutcome, AppendRecord, ArchivePartitionKey, CommitEffects, FactArchiveDetachPolicy,
+    FactArchivePartitionState, FactArchiveVerificationInput, FactStorageTier,
+    MultiRecordTransactionalWrite, RecordKey, Revision, StoreError, TransactionalRecordWrite,
 };
 use tiangz_dbproxy_storage::{
     ColdArtifactLocations, DEFAULT_OPERATION_RECEIPT_RETENTION, FactColdStore,
@@ -89,6 +93,98 @@ impl FactColdStore for FailOnceColdStore {
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
         self.inner.read_data_slice(data_uri, offset, len).await
+    }
+
+    async fn read_data_all(&self, data_uri: &str) -> Result<Vec<u8>, StorageError> {
+        self.inner.read_data_all(data_uri).await
+    }
+
+    async fn list_primary_manifests(&self) -> Result<Vec<String>, StorageError> {
+        self.inner.list_primary_manifests().await
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MidDetachTamperMode {
+    DeleteColdData,
+    CorruptColdData,
+}
+
+/// 在事务外冷读探针刚完成、尚未进入事务内二次校验的确定性间隙里删除或篡改冷副本，
+/// 证明 `detach_verified_archive_partition` 的事务内二次校验能够拦截并完整保留热行。
+struct MidDetachTamperingColdStore {
+    inner: LocalFileColdStore,
+    root: PathBuf,
+    trigger_after_slice_reads: usize,
+    slice_reads: AtomicUsize,
+    tampered: AtomicBool,
+    mode: MidDetachTamperMode,
+}
+
+impl MidDetachTamperingColdStore {
+    fn new(
+        inner: LocalFileColdStore,
+        root: PathBuf,
+        trigger_after_slice_reads: usize,
+        mode: MidDetachTamperMode,
+    ) -> Self {
+        Self {
+            inner,
+            root,
+            trigger_after_slice_reads,
+            slice_reads: AtomicUsize::new(0),
+            tampered: AtomicBool::new(false),
+            mode,
+        }
+    }
+
+    fn did_tamper(&self) -> bool {
+        self.tampered.load(Ordering::Acquire)
+    }
+}
+
+#[async_trait]
+impl FactColdStore for MidDetachTamperingColdStore {
+    async fn write_partition_artifacts(
+        &self,
+        partition: &ArchivePartitionKey,
+        data_bytes: &[u8],
+        manifest_json: &[u8],
+    ) -> Result<ColdArtifactLocations, StorageError> {
+        self.inner
+            .write_partition_artifacts(partition, data_bytes, manifest_json)
+            .await
+    }
+
+    async fn read_manifest(&self, manifest_uri: &str) -> Result<Vec<u8>, StorageError> {
+        self.inner.read_manifest(manifest_uri).await
+    }
+
+    async fn read_data_slice(
+        &self,
+        data_uri: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        let bytes = self.inner.read_data_slice(data_uri, offset, len).await?;
+        let seen = self.slice_reads.fetch_add(1, Ordering::AcqRel) + 1;
+        if seen == self.trigger_after_slice_reads && !self.tampered.swap(true, Ordering::AcqRel) {
+            let target_path = self.root.join(data_uri);
+            match self.mode {
+                MidDetachTamperMode::DeleteColdData => {
+                    fs::remove_file(&target_path).expect("delete cold data file between probes");
+                }
+                MidDetachTamperMode::CorruptColdData => {
+                    let mut corrupted =
+                        fs::read(&target_path).expect("read cold data file before corrupt");
+                    let last = corrupted.len() - 1;
+                    corrupted[last] ^= 0xff;
+                    fs::write(&target_path, &corrupted)
+                        .expect("write tampered cold data between probes");
+                }
+            }
+        }
+        Ok(bytes)
     }
 
     async fn read_data_all(&self, data_uri: &str) -> Result<Vec<u8>, StorageError> {
@@ -1302,4 +1398,383 @@ async fn postgres_immutable_fact_archive_triggers_five_stage_detach_cold_read_an
     assert_eq!(rebuilt.verified_cold_partitions, 1);
     assert_eq!(rebuilt.rebuilt_hot_entries, 0);
     assert_eq!(rebuilt.rebuilt_cold_entries, 0);
+}
+
+#[tokio::test]
+async fn memory_detach_rejects_cold_copy_tampered_between_probe_and_commit() {
+    for (label, mode) in [
+        ("mem-mid-delete", MidDetachTamperMode::DeleteColdData),
+        ("mem-mid-corrupt", MidDetachTamperMode::CorruptColdData),
+    ] {
+        let temp = TempColdDir::new(label);
+        let cold = LocalFileColdStore::new(&temp.path).unwrap();
+        let store = InMemoryFactArchiveStore::new();
+        let p1 = ArchivePartitionKey::new(format!("{label}-p1"), 1).unwrap();
+        let p2 = ArchivePartitionKey::new(format!("{label}-p2"), 1).unwrap();
+        store.open_archive_partition(p1.clone()).await.unwrap();
+
+        let written_at = 1_771_000_000_000_u64;
+        for i in 1..=3_u64 {
+            store
+                .append_hot_fact(
+                    p1.clone(),
+                    make_append("mid_tamper", &format!("k-{i}"), written_at + i, b"intact"),
+                    &format!("{label}-op-{i}"),
+                    written_at + i * 1_000,
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .seal_archive_partition(p1.clone(), p2, written_at + 10_000)
+            .await
+            .unwrap();
+        store
+            .export_archive_partition_to_cold(p1.clone(), &cold)
+            .await
+            .unwrap();
+        store
+            .verify_cold_archive_partition(
+                p1.clone(),
+                &cold,
+                FactArchiveVerificationInput {
+                    outbox_published_verified: true,
+                    consumer_ack_verified: true,
+                    reconciliation_verified: true,
+                    sample_size: 3,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .run_archive_recovery_drill(p1.clone(), &cold)
+            .await
+            .unwrap();
+
+        let tampering = MidDetachTamperingColdStore::new(
+            LocalFileColdStore::new(&temp.path).unwrap(),
+            temp.path.clone(),
+            2,
+            mode,
+        );
+        let err = store
+            .detach_verified_archive_partition(
+                p1.clone(),
+                &tampering,
+                FactArchiveDetachPolicy {
+                    allow_physical_detach: true,
+                    require_consumer_ack: true,
+                    min_hot_retention_ms: 1_000,
+                    now_unix_ms: written_at + 50_000,
+                    cold_read_probe_samples: 2,
+                },
+            )
+            .await;
+        assert!(
+            tampering.did_tamper(),
+            "fault injector must trigger between out-of-tx probe and in-lock verification"
+        );
+        assert!(
+            matches!(
+                err,
+                Err(StorageError::Core(
+                    StoreError::FactArchiveIntegrityError { .. }
+                ))
+            ),
+            "unexpected detach outcome for {label}: {err:?}"
+        );
+        // 热副本必须完整保留，分区仍处于 verified 状态，且所有事实仍可从热层正常读取。
+        assert_eq!(store.hot_row_count(&p1).await, 3);
+        let part = store.partition_metadata(&p1).await.unwrap();
+        assert_eq!(part.state, FactArchivePartitionState::Verified);
+        let loaded = store
+            .load_archived_fact(&RecordKey::new("mid_tamper", "k-2").unwrap(), &cold)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.payload, b"intact");
+    }
+}
+
+#[tokio::test]
+#[ignore = "fresh isolated PG; P2-B8(a) cold copy deleted/tampered between out-of-tx probe and in-tx secondary verification"]
+async fn postgres_detach_rejects_cold_copy_tampered_between_probe_and_commit() {
+    let (mut store, _maintenance, sql) = pg_fixture().await;
+
+    for (label, mode) in [
+        ("pg-mid-delete", MidDetachTamperMode::DeleteColdData),
+        ("pg-mid-corrupt", MidDetachTamperMode::CorruptColdData),
+    ] {
+        let temp = TempColdDir::new(label);
+        let cold = LocalFileColdStore::new(&temp.path).unwrap();
+        let p1 = ArchivePartitionKey::new(format!("{label}-2026-01"), 1).unwrap();
+        let p2 = ArchivePartitionKey::new(format!("{label}-2026-02"), 1).unwrap();
+        store.open_archive_partition(p1.clone()).await.unwrap();
+
+        let written_at = 1_772_000_000_000_u64;
+        for i in 1..=3_u64 {
+            store
+                .append_hot_fact(
+                    p1.clone(),
+                    make_append(label, &format!("k-{i}"), written_at + i, b"pg-intact"),
+                    &format!("{label}-op-{i}"),
+                    written_at + i * 1_000,
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .seal_archive_partition(p1.clone(), p2, written_at + 10_000)
+            .await
+            .unwrap();
+        store
+            .export_archive_partition_to_cold(p1.clone(), &cold)
+            .await
+            .unwrap();
+        store
+            .verify_cold_archive_partition(
+                p1.clone(),
+                &cold,
+                FactArchiveVerificationInput {
+                    outbox_published_verified: true,
+                    consumer_ack_verified: true,
+                    reconciliation_verified: true,
+                    sample_size: 3,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .run_archive_recovery_drill(p1.clone(), &cold)
+            .await
+            .unwrap();
+
+        let tampering = MidDetachTamperingColdStore::new(
+            LocalFileColdStore::new(&temp.path).unwrap(),
+            temp.path.clone(),
+            2,
+            mode,
+        );
+        let err = store
+            .detach_verified_archive_partition(
+                p1.clone(),
+                &tampering,
+                FactArchiveDetachPolicy {
+                    allow_physical_detach: true,
+                    require_consumer_ack: true,
+                    min_hot_retention_ms: 1_000,
+                    now_unix_ms: written_at + 50_000,
+                    cold_read_probe_samples: 2,
+                },
+            )
+            .await;
+        assert!(
+            tampering.did_tamper(),
+            "PG fault injector must trigger between out-of-tx probe and in-tx verification"
+        );
+        assert!(
+            matches!(
+                err,
+                Err(StorageError::Core(
+                    StoreError::FactArchiveIntegrityError { .. }
+                ))
+            ),
+            "unexpected PG detach outcome for {label}: {err:?}"
+        );
+
+        let hot_rows: i64 = sql
+            .query_one(
+                "SELECT count(*) FROM dbproxy_append_fact_hot_entries WHERE partition_id = $1 AND partition_generation = 1",
+                &[&p1.partition_id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(hot_rows, 3, "hot rows must remain intact after rollback");
+        let state_str: String = sql
+            .query_one(
+                "SELECT state FROM dbproxy_fact_archive_partitions WHERE partition_id = $1 AND partition_generation = 1",
+                &[&p1.partition_id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(state_str, "verified");
+    }
+}
+
+#[tokio::test]
+#[ignore = "fresh isolated PG; P2-B8(b) backfill_legacy_append_records interleaved with concurrent CommitRecords"]
+async fn postgres_backfill_legacy_append_records_interleaved_with_concurrent_commit_records() {
+    let url = std::env::var("DBPROXY_TEST_POSTGRES_URL").unwrap();
+    let (mut store, _maintenance, sql) = pg_fixture().await;
+    let ns = "pg_b8b_legacy";
+    let backfill_part = ArchivePartitionKey::new("pg-b8b-backfill-2026", 1).unwrap();
+    store
+        .open_archive_partition(backfill_part.clone())
+        .await
+        .unwrap();
+
+    // 1. 先通过旧 CommitRecords 写入 10 条历史 append_records。
+    for i in 1..=10_u64 {
+        store
+            .commit_records(
+                MultiRecordTransactionalWrite {
+                    operation_id: format!("b8b-seed-op-{i}"),
+                    writes: vec![TransactionalRecordWrite {
+                        record: RecordKey::new(ns, format!("snap-seed-{i}")).unwrap(),
+                        schema: "snap.v1".into(),
+                        schema_version: 1,
+                        expected_revision: Revision(0),
+                        payload: format!("seed-{i}").into_bytes(),
+                        updated_at_unix_ms: 1_773_000_000_000 + i,
+                    }],
+                    result: b"seed".to_vec(),
+                },
+                CommitEffects {
+                    appends: vec![make_append(
+                        ns,
+                        &format!("append-seed-{i:03}"),
+                        1_773_000_000_000 + i,
+                        format!("payload-seed-{i}").as_bytes(),
+                    )],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // 2. 并发启动 4 路 CommitRecords 持续追加新旧表事实，同时交错执行多轮 backfill_legacy_append_records。
+    let url_arc = Arc::new(url);
+    let barrier = Arc::new(tokio::sync::Barrier::new(5));
+    let mut writers = Vec::new();
+    for worker in 0..4_u64 {
+        let pg_url = Arc::clone(&url_arc);
+        let b = Arc::clone(&barrier);
+        writers.push(tokio::spawn(async move {
+            let mut conn = PostgresSnapshotStore::connect_existing(&pg_url)
+                .await
+                .unwrap();
+            b.wait().await;
+            for step in 1..=8_u64 {
+                conn.commit_records(
+                    MultiRecordTransactionalWrite {
+                        operation_id: format!("b8b-live-op-{worker}-{step}"),
+                        writes: vec![TransactionalRecordWrite {
+                            record: RecordKey::new(ns, format!("snap-live-{worker}-{step}"))
+                                .unwrap(),
+                            schema: "snap.v1".into(),
+                            schema_version: 1,
+                            expected_revision: Revision(0),
+                            payload: format!("live-{worker}-{step}").into_bytes(),
+                            updated_at_unix_ms: 1_773_000_100_000 + worker * 100 + step,
+                        }],
+                        result: b"live".to_vec(),
+                    },
+                    CommitEffects {
+                        appends: vec![make_append(
+                            ns,
+                            &format!("append-live-{worker}-{step:03}"),
+                            1_773_000_100_000 + worker * 100 + step,
+                            format!("payload-live-{worker}-{step}").as_bytes(),
+                        )],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        }));
+    }
+
+    let b_bf = Arc::clone(&barrier);
+    let bf_part = backfill_part.clone();
+    let backfill_task = tokio::spawn(async move {
+        b_bf.wait().await;
+        let mut total_inserted = 0_u64;
+        for round in 0..6_u64 {
+            let rep = store
+                .backfill_legacy_append_records(bf_part.clone(), 1_773_000_500_000 + round * 1_000)
+                .await
+                .unwrap();
+            total_inserted += rep.inserted_rows;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (store, total_inserted)
+    });
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for w in writers {
+            w.await.unwrap();
+        }
+    })
+    .await
+    .expect("concurrent CommitRecords writers must finish without deadlock");
+
+    let (mut store, during_inserted) = tokio::time::timeout(Duration::from_secs(20), backfill_task)
+        .await
+        .expect("concurrent backfill_legacy_append_records must finish without deadlock")
+        .unwrap();
+
+    // 3. 写入结束后执行一次追平回填，再执行一次空跑校验幂等性。
+    let catchup = store
+        .backfill_legacy_append_records(backfill_part.clone(), 1_773_000_600_000)
+        .await
+        .unwrap();
+    let total_backfilled = during_inserted + catchup.inserted_rows;
+
+    let idempotent_noop = store
+        .backfill_legacy_append_records(backfill_part.clone(), 1_773_000_700_000)
+        .await
+        .unwrap();
+    assert_eq!(idempotent_noop.scanned_rows, 0);
+    assert_eq!(idempotent_noop.inserted_rows, 0);
+
+    // 4. 逐条核对旧表 dbproxy_append_records 与永久索引/热表 100% 一致（10 seed + 4*8 live = 42 条）。
+    let expected_total = 10_i64 + 4 * 8;
+    let legacy_count: i64 = sql
+        .query_one(
+            "SELECT count(*) FROM dbproxy_append_records WHERE namespace = $1",
+            &[&ns],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let indexed_count: i64 = sql
+        .query_one(
+            "SELECT count(*) FROM dbproxy_fact_archive_index WHERE namespace = $1",
+            &[&ns],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let hot_count: i64 = sql
+        .query_one(
+            "SELECT count(*) FROM dbproxy_append_fact_hot_entries WHERE namespace = $1",
+            &[&ns],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let mismatched_count: i64 = sql
+        .query_one(
+            r#"
+SELECT count(*)
+FROM dbproxy_append_records AS a
+LEFT JOIN dbproxy_append_fact_hot_entries AS h
+  ON h.namespace = a.namespace AND h.record_key = a.record_key
+WHERE a.namespace = $1
+  AND (h.record_key IS NULL OR h.payload <> a.payload OR h.operation_id <> a.operation_id)
+"#,
+            &[&ns],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(legacy_count, expected_total);
+    assert_eq!(indexed_count, expected_total);
+    assert_eq!(hot_count, expected_total);
+    assert_eq!(mismatched_count, 0);
+    assert!(total_backfilled >= expected_total as u64);
 }

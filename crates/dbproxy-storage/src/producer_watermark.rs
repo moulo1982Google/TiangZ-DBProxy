@@ -1,11 +1,13 @@
 //! PostgreSQL 生产者幂等回执水位线事务判定、固定锁序与有界分批清理。
 //! PostgreSQL producer idempotency watermark evaluation, fixed lock ordering, and bounded batch purge.
 //!
-//! 固定锁序：所有流写与控制事务一律先以 `SELECT ... FOR UPDATE` 锁定 `dbproxy_producer_streams` 行，
-//! 再访问 `dbproxy_producer_results`、`dbproxy_operation_claims` 及按 `(namespace, key)` 排序的业务快照表。
-//! Fixed lock ordering: every stream write and control transaction first locks the
-//! `dbproxy_producer_streams` row via `SELECT ... FOR UPDATE`, then accesses
-//! `dbproxy_producer_results`, `dbproxy_operation_claims`, and snapshots in sorted `(namespace, key)` order.
+//! 固定锁序：所有流写与控制事务一律先对 `dbproxy_producer_authorities` 加 `FOR SHARE`（旋转代次加 `FOR UPDATE`），
+//! 再以 `SELECT ... FOR UPDATE` 锁定 `dbproxy_producer_streams` 行，
+//! 再访问 `dbproxy_producer_sealed_epochs`、`dbproxy_producer_results`、`dbproxy_operation_claims` 及按 `(namespace, key)` 排序的业务快照表。
+//! Fixed lock ordering: stream write/control transactions take `FOR SHARE` on `dbproxy_producer_authorities`
+//! (`FOR UPDATE` for `rotate_producer_stream_era`), then lock `dbproxy_producer_streams` via `SELECT ... FOR UPDATE`,
+//! then access `dbproxy_producer_sealed_epochs`, `dbproxy_producer_results`, `dbproxy_operation_claims`,
+//! and snapshots in sorted `(namespace, key)` order.
 
 use std::collections::HashMap;
 
@@ -14,12 +16,13 @@ use tiangz_dbproxy_core::{
     LeaseFenceToken, OpenProducerStreamRequest, PRODUCER_DIGEST_BYTES,
     PRODUCER_MULTI_TRANSACTION_OP_KIND, PRODUCER_SKIP_OP_KIND, ProducerEnforcementMode,
     ProducerEpochSealOutcome, ProducerMultiTransactionOutcome, ProducerMultiTransactionalWrite,
-    ProducerStreamResultOutcome, ProducerStreamResultRecord, ProducerStreamState,
-    ProducerWatermarkAdvanceOutcome, ProducerWatermarkStats, Revision, SealProducerEpochRequest,
+    ProducerSealedEpochRecord, ProducerStreamResultOutcome, ProducerStreamResultRecord,
+    ProducerStreamState, ProducerWatermarkAdvanceOutcome, ProducerWatermarkStats, Revision,
+    RotateProducerStreamEraOutcome, RotateProducerStreamEraRequest, SealProducerEpochRequest,
     SkipProducerSeqOutcome, SkipProducerStreamSeqRequest, StoreError, TransactionRecordReceipt,
     compute_producer_skip_digest, decode_producer_result_outcome, encode_producer_result_outcome,
     format_producer_operation_id, normalize_lease_fences, validate_max_unacked_window,
-    validate_persisted_text,
+    validate_persisted_text, validate_positive_persisted_u64, validate_producer_id,
 };
 use tokio_postgres::Transaction;
 
@@ -48,6 +51,7 @@ pub struct ProducerStreamObservation {
 
 #[derive(Clone, Debug)]
 struct StreamRow {
+    stream_era: u64,
     owner_epoch: u64,
     active_epoch: u64,
     retired_through: u64,
@@ -106,17 +110,88 @@ fn digest_from_pg(bytes: Vec<u8>) -> Result<[u8; PRODUCER_DIGEST_BYTES], Storage
 }
 
 fn parse_stream_row(row: &tokio_postgres::Row, offset: usize) -> Result<StreamRow, StorageError> {
-    let enforcement_raw: String = row.get(offset + 7);
+    let enforcement_raw: String = row.get(offset + 8);
     Ok(StreamRow {
-        owner_epoch: u64_from_pg_i64(row.get(offset), "owner_epoch")?,
-        active_epoch: u64_from_pg_i64(row.get(offset + 1), "active_epoch")?,
-        retired_through: u64_from_pg_i64(row.get(offset + 2), "retired_through")?,
-        observed_retired_through: u64_from_pg_i64(row.get(offset + 3), "observed_retired_through")?,
-        sealed_max_epoch: u64_from_pg_i64(row.get(offset + 4), "sealed_max_epoch")?,
-        sealed_last_seq: u64_from_pg_i64(row.get(offset + 5), "sealed_last_seq")?,
-        max_unacked_window: u64_from_pg_i64(row.get(offset + 6), "max_unacked_window")?,
+        stream_era: u64_from_pg_i64(row.get(offset), "stream_era")?,
+        owner_epoch: u64_from_pg_i64(row.get(offset + 1), "owner_epoch")?,
+        active_epoch: u64_from_pg_i64(row.get(offset + 2), "active_epoch")?,
+        retired_through: u64_from_pg_i64(row.get(offset + 3), "retired_through")?,
+        observed_retired_through: u64_from_pg_i64(row.get(offset + 4), "observed_retired_through")?,
+        sealed_max_epoch: u64_from_pg_i64(row.get(offset + 5), "sealed_max_epoch")?,
+        sealed_last_seq: u64_from_pg_i64(row.get(offset + 6), "sealed_last_seq")?,
+        max_unacked_window: u64_from_pg_i64(row.get(offset + 7), "max_unacked_window")?,
         enforcement_mode: ProducerEnforcementMode::parse_str(&enforcement_raw)?,
     })
+}
+
+async fn ensure_and_lock_authority_for_share(
+    transaction: &Transaction<'_>,
+    tenant_id: &str,
+) -> Result<u64, StorageError> {
+    if let Some(row) = transaction
+        .query_opt(
+            "SELECT stream_era FROM dbproxy_producer_authorities WHERE tenant_id = $1 FOR SHARE",
+            &[&tenant_id],
+        )
+        .await?
+    {
+        return u64_from_pg_i64(row.get(0), "stream_era");
+    }
+    transaction
+        .execute(
+            "INSERT INTO dbproxy_producer_authorities (tenant_id) VALUES ($1) ON CONFLICT (tenant_id) DO NOTHING",
+            &[&tenant_id],
+        )
+        .await?;
+    let row = transaction
+        .query_one(
+            "SELECT stream_era FROM dbproxy_producer_authorities WHERE tenant_id = $1 FOR SHARE",
+            &[&tenant_id],
+        )
+        .await?;
+    u64_from_pg_i64(row.get(0), "stream_era")
+}
+
+async fn lock_existing_authority_for_share(
+    transaction: &Transaction<'_>,
+    tenant_id: &str,
+) -> Result<u64, StorageError> {
+    match transaction
+        .query_opt(
+            "SELECT stream_era FROM dbproxy_producer_authorities WHERE tenant_id = $1 FOR SHARE",
+            &[&tenant_id],
+        )
+        .await?
+    {
+        Some(row) => u64_from_pg_i64(row.get(0), "stream_era"),
+        None => Ok(1),
+    }
+}
+
+fn verify_writer_stream_era(
+    producer_id: &str,
+    authority_stream_era: u64,
+    stream_era: u64,
+    request_stream_era: Option<u64>,
+) -> Result<(), StorageError> {
+    if stream_era != authority_stream_era {
+        return Err(StoreError::ProducerStreamEraStale {
+            producer_id: producer_id.to_string(),
+            expected: request_stream_era.unwrap_or(stream_era),
+            actual: authority_stream_era,
+        }
+        .into());
+    }
+    let effective_req_era = request_stream_era.unwrap_or(1);
+    if effective_req_era != authority_stream_era {
+        return Err(StoreError::ProducerStreamEraStale {
+            producer_id: producer_id.to_string(),
+            expected: effective_req_era,
+            actual: authority_stream_era,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 async fn lock_stream_for_update(
@@ -127,7 +202,7 @@ async fn lock_stream_for_update(
     let row = transaction
         .query_opt(
             r#"
-SELECT owner_epoch, active_epoch, retired_through, observed_retired_through,
+SELECT stream_era, owner_epoch, active_epoch, retired_through, observed_retired_through,
        sealed_max_epoch, sealed_last_seq, max_unacked_window, enforcement_mode
 FROM dbproxy_producer_streams
 WHERE tenant_id = $1 AND producer_id = $2
@@ -235,6 +310,20 @@ impl PostgresSnapshotStore {
         let _kind_timer = self.metrics.latency.start(Stage::PostgresWriteOperation);
         client.ensure_connected().await?;
         let transaction = client.transaction().await?;
+        let authority_stream_era =
+            ensure_and_lock_authority_for_share(&transaction, tenant_id).await?;
+        // 省略 stream_era 按 1 判定：未旋转（== 1）保持向后兼容；旋转后（>= 2）在任何 INSERT 或流修改前拒绝省略或过期代次。
+        // Treat omitted stream_era as 1: backward-compatible when unrotated (== 1); once rotated (>= 2),
+        // reject every omitted or mismatched open before any INSERT or stream mutation.
+        let effective_era = request.stream_era.unwrap_or(1);
+        if effective_era != authority_stream_era {
+            return Err(StoreError::ProducerStreamEraStale {
+                producer_id: request.producer_id,
+                expected: effective_era,
+                actual: authority_stream_era,
+            }
+            .into());
+        }
         let initial_window = validate_max_unacked_window(
             request
                 .max_unacked_window
@@ -247,16 +336,17 @@ impl PostgresSnapshotStore {
             .execute(
                 r#"
 INSERT INTO dbproxy_producer_streams (
-    tenant_id, producer_id, owner_epoch, active_epoch,
+    tenant_id, producer_id, stream_era, owner_epoch, active_epoch,
     retired_through, observed_retired_through, sealed_max_epoch, sealed_last_seq,
     max_unacked_window, enforcement_mode
 )
-VALUES ($1, $2, $3, 1, 0, 0, 0, 0, $4, $5)
+VALUES ($1, $2, $3, $4, 1, 0, 0, 0, 0, $5, $6)
 ON CONFLICT (tenant_id, producer_id) DO NOTHING
 "#,
                 &[
                     &tenant_id,
                     &request.producer_id,
+                    &pg_i64_from_u64(authority_stream_era, "stream_era")?,
                     &pg_i64_from_u64(request.owner_epoch, "owner_epoch")?,
                     &pg_i64_from_u64(initial_window, "max_unacked_window")?,
                     &initial_mode.as_str(),
@@ -265,6 +355,9 @@ ON CONFLICT (tenant_id, producer_id) DO NOTHING
             .await?;
         let mut stream =
             lock_stream_for_update(&transaction, tenant_id, &request.producer_id).await?;
+        // 前置校验已确认 effective_era == authority_stream_era（旋转后必为显式 Some(authority_stream_era)），
+        // 允许在后续校验全部通过后将旧代次流解锁至最新权威代次。
+        stream.stream_era = authority_stream_era;
         if request.owner_epoch < stream.owner_epoch {
             return Err(StoreError::ProducerOwnerEpochStale {
                 producer_id: request.producer_id,
@@ -327,18 +420,20 @@ ON CONFLICT (tenant_id, producer_id) DO NOTHING
             .execute(
                 r#"
 UPDATE dbproxy_producer_streams
-SET owner_epoch = $3,
-    active_epoch = $4,
-    retired_through = $5,
-    observed_retired_through = $6,
-    max_unacked_window = $7,
-    enforcement_mode = $8,
+SET stream_era = $3,
+    owner_epoch = $4,
+    active_epoch = $5,
+    retired_through = $6,
+    observed_retired_through = $7,
+    max_unacked_window = $8,
+    enforcement_mode = $9,
     updated_at = clock_timestamp()
 WHERE tenant_id = $1 AND producer_id = $2
 "#,
                 &[
                     &tenant_id,
                     &request.producer_id,
+                    &pg_i64_from_u64(stream.stream_era, "stream_era")?,
                     &pg_i64_from_u64(stream.owner_epoch, "owner_epoch")?,
                     &pg_i64_from_u64(stream.active_epoch, "active_epoch")?,
                     &pg_i64_from_u64(stream.retired_through, "retired_through")?,
@@ -375,6 +470,7 @@ WHERE tenant_id = $1 AND producer_id = $2 AND epoch = $3
             max_unacked_window: stream.max_unacked_window,
             enforcement_mode: stream.enforcement_mode,
             highest_recorded_seq,
+            stream_era: stream.stream_era,
         })
     }
 
@@ -427,7 +523,15 @@ WHERE tenant_id = $1 AND producer_id = $2 AND epoch = $3
             )
             .await?;
         }
+        let authority_stream_era =
+            lock_existing_authority_for_share(&transaction, tenant_id).await?;
         let stream = lock_stream_for_update(&transaction, tenant_id, &request.producer_id).await?;
+        verify_writer_stream_era(
+            &request.producer_id,
+            authority_stream_era,
+            stream.stream_era,
+            request.stream_era,
+        )?;
         if request.owner_epoch != stream.owner_epoch {
             return Err(StoreError::ProducerOwnerEpochStale {
                 producer_id: request.producer_id,
@@ -651,10 +755,13 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, 'applied', $8)
         let row = client
             .query_opt(
                 r#"
-SELECT ps.owner_epoch, ps.active_epoch, ps.retired_through, ps.observed_retired_through,
+SELECT ps.stream_era, ps.owner_epoch, ps.active_epoch, ps.retired_through, ps.observed_retired_through,
        ps.sealed_max_epoch, ps.sealed_last_seq, ps.max_unacked_window, ps.enforcement_mode,
+       COALESCE(pa.stream_era, 1)::BIGINT AS authority_stream_era,
        pr.operation_id, pr.op_kind, pr.request_digest, pr.outcome_status, pr.outcome_payload
 FROM dbproxy_producer_streams AS ps
+LEFT JOIN dbproxy_producer_authorities AS pa
+  ON pa.tenant_id = ps.tenant_id
 LEFT JOIN dbproxy_producer_results AS pr
   ON pr.tenant_id = ps.tenant_id
  AND pr.producer_id = ps.producer_id
@@ -669,6 +776,17 @@ WHERE ps.tenant_id = $1 AND ps.producer_id = $2
                 producer_id: request.producer_id.clone(),
             })?;
         let stream = parse_stream_row(&row, 0)?;
+        let authority_stream_era = u64_from_pg_i64(row.get(9), "authority_stream_era")?;
+        if let Some(expected_era) = request.stream_era
+            && (expected_era != authority_stream_era || expected_era != stream.stream_era)
+        {
+            return Err(StoreError::ProducerStreamEraStale {
+                producer_id: request.producer_id,
+                expected: expected_era,
+                actual: authority_stream_era,
+            }
+            .into());
+        }
         if let Some(expected_owner) = request.owner_epoch
             && expected_owner != stream.owner_epoch
         {
@@ -698,7 +816,7 @@ WHERE ps.tenant_id = $1 AND ps.producer_id = $2
                 == ProducerEnforcementMode::ObserveOnly
                 && request.seq <= stream.observed_retired_through,
         };
-        let stored_op_id: Option<String> = row.get(8);
+        let stored_op_id: Option<String> = row.get(10);
         let Some(stored_op_id) = stored_op_id else {
             let window_base = stream.effective_window_watermark();
             let window_limit = window_base.saturating_add(stream.max_unacked_window);
@@ -714,10 +832,10 @@ WHERE ps.tenant_id = $1 AND ps.producer_id = $2
             }
             return Ok((None, observation));
         };
-        let op_kind: String = row.get(9);
-        let request_digest = digest_from_pg(row.get(10))?;
-        let status: String = row.get(11);
-        let payload: Vec<u8> = row.get(12);
+        let op_kind: String = row.get(11);
+        let request_digest = digest_from_pg(row.get(12))?;
+        let status: String = row.get(13);
+        let payload: Vec<u8> = row.get(14);
         let outcome = decode_producer_result_outcome(&payload)?;
         let status_matches = matches!(
             (status.as_str(), &outcome),
@@ -762,7 +880,15 @@ WHERE ps.tenant_id = $1 AND ps.producer_id = $2
         let _kind_timer = self.metrics.latency.start(Stage::PostgresWriteOperation);
         client.ensure_connected().await?;
         let transaction = client.transaction().await?;
+        let authority_stream_era =
+            lock_existing_authority_for_share(&transaction, tenant_id).await?;
         let stream = lock_stream_for_update(&transaction, tenant_id, &request.producer_id).await?;
+        verify_writer_stream_era(
+            &request.producer_id,
+            authority_stream_era,
+            stream.stream_era,
+            request.stream_era,
+        )?;
         if request.owner_epoch != stream.owner_epoch {
             return Err(StoreError::ProducerOwnerEpochStale {
                 producer_id: request.producer_id,
@@ -887,7 +1013,15 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, 'skipped', $8)
         let _kind_timer = self.metrics.latency.start(Stage::PostgresWriteOperation);
         client.ensure_connected().await?;
         let transaction = client.transaction().await?;
+        let authority_stream_era =
+            lock_existing_authority_for_share(&transaction, tenant_id).await?;
         let stream = lock_stream_for_update(&transaction, tenant_id, &request.producer_id).await?;
+        verify_writer_stream_era(
+            &request.producer_id,
+            authority_stream_era,
+            stream.stream_era,
+            request.stream_era,
+        )?;
         if request.owner_epoch != stream.owner_epoch {
             return Err(StoreError::ProducerOwnerEpochStale {
                 producer_id: request.producer_id,
@@ -1013,7 +1147,15 @@ WHERE tenant_id = $1 AND producer_id = $2
         let _kind_timer = self.metrics.latency.start(Stage::PostgresWriteOperation);
         client.ensure_connected().await?;
         let transaction = client.transaction().await?;
+        let authority_stream_era =
+            lock_existing_authority_for_share(&transaction, tenant_id).await?;
         let stream = lock_stream_for_update(&transaction, tenant_id, &request.producer_id).await?;
+        verify_writer_stream_era(
+            &request.producer_id,
+            authority_stream_era,
+            stream.stream_era,
+            request.stream_era,
+        )?;
         if request.owner_epoch != stream.owner_epoch {
             return Err(StoreError::ProducerOwnerEpochStale {
                 producer_id: request.producer_id,
@@ -1022,15 +1164,53 @@ WHERE tenant_id = $1 AND producer_id = $2
             }
             .into());
         }
-        if request.epoch == stream.sealed_max_epoch && request.last_seq == stream.sealed_last_seq {
-            transaction.commit().await?;
-            return Ok(ProducerEpochSealOutcome {
-                sealed_max_epoch: stream.sealed_max_epoch,
-                retired_through: stream.sealed_last_seq,
-                already_sealed: true,
-            });
-        }
+        let pg_epoch = pg_i64_from_u64(request.epoch, "epoch")?;
         if request.epoch <= stream.sealed_max_epoch {
+            if let Some(sealed_row) = transaction
+                .query_opt(
+                    r#"
+SELECT last_seq
+FROM dbproxy_producer_sealed_epochs
+WHERE tenant_id = $1 AND producer_id = $2 AND epoch = $3
+"#,
+                    &[&tenant_id, &request.producer_id, &pg_epoch],
+                )
+                .await?
+            {
+                let recorded_last_seq = u64_from_pg_i64(sealed_row.get(0), "last_seq")?;
+                if recorded_last_seq == request.last_seq {
+                    transaction.commit().await?;
+                    return Ok(ProducerEpochSealOutcome {
+                        sealed_max_epoch: stream.sealed_max_epoch,
+                        retired_through: recorded_last_seq,
+                        already_sealed: true,
+                    });
+                }
+                return Err(StoreError::ProducerSealedEpochConflict {
+                    producer_id: request.producer_id,
+                    epoch: request.epoch,
+                    requested_last_seq: request.last_seq,
+                    sealed_last_seq: recorded_last_seq,
+                }
+                .into());
+            }
+            if request.epoch == stream.sealed_max_epoch {
+                if request.last_seq == stream.sealed_last_seq {
+                    transaction.commit().await?;
+                    return Ok(ProducerEpochSealOutcome {
+                        sealed_max_epoch: stream.sealed_max_epoch,
+                        retired_through: stream.sealed_last_seq,
+                        already_sealed: true,
+                    });
+                }
+                return Err(StoreError::ProducerSealedEpochConflict {
+                    producer_id: request.producer_id,
+                    epoch: request.epoch,
+                    requested_last_seq: request.last_seq,
+                    sealed_last_seq: stream.sealed_last_seq,
+                }
+                .into());
+            }
             return Err(StoreError::OperationExpired {
                 operation_id: format!(
                     "{}{}:{}:seal",
@@ -1064,7 +1244,6 @@ WHERE tenant_id = $1 AND producer_id = $2
             }
             .into());
         }
-        let pg_epoch = pg_i64_from_u64(request.epoch, "epoch")?;
         let max_row = transaction
             .query_one(
                 r#"
@@ -1105,6 +1284,25 @@ WHERE tenant_id = $1 AND producer_id = $2 AND epoch = $3
         }
 
         let next_observed = stream.observed_retired_through.max(request.last_seq);
+        let pg_last_seq = pg_i64_from_u64(request.last_seq, "last_seq")?;
+        let pg_owner_epoch = pg_i64_from_u64(request.owner_epoch, "owner_epoch")?;
+        transaction
+            .execute(
+                r#"
+INSERT INTO dbproxy_producer_sealed_epochs (
+    tenant_id, producer_id, epoch, owner_epoch, last_seq
+)
+VALUES ($1, $2, $3, $4, $5)
+"#,
+                &[
+                    &tenant_id,
+                    &request.producer_id,
+                    &pg_epoch,
+                    &pg_owner_epoch,
+                    &pg_last_seq,
+                ],
+            )
+            .await?;
         transaction
             .execute(
                 r#"
@@ -1120,7 +1318,7 @@ WHERE tenant_id = $1 AND producer_id = $2
                     &tenant_id,
                     &request.producer_id,
                     &pg_epoch,
-                    &pg_i64_from_u64(request.last_seq, "last_seq")?,
+                    &pg_last_seq,
                     &pg_i64_from_u64(next_observed, "observed_retired_through")?,
                 ],
             )
@@ -1130,6 +1328,158 @@ WHERE tenant_id = $1 AND producer_id = $2
             sealed_max_epoch: request.epoch,
             retired_through: request.last_seq,
             already_sealed: false,
+        })
+    }
+
+    /// 查询某生产者流指定已封代次的持久封口记录（`dbproxy_producer_sealed_epochs`）。
+    /// Queries the persisted seal record for a specific sealed epoch of a producer stream.
+    pub async fn get_producer_sealed_epoch(
+        &self,
+        tenant_id: &str,
+        producer_id: &str,
+        epoch: u64,
+    ) -> Result<Option<ProducerSealedEpochRecord>, StorageError> {
+        validate_tenant_id(tenant_id)?;
+        validate_producer_id(producer_id)?;
+        let pg_epoch = validate_positive_persisted_u64(epoch, "epoch must be in 1..=i64::MAX")?;
+        let mut client = self
+            .read_client("get_producer_sealed_epoch", Some(producer_id), 1)
+            .await?;
+        let _postgres_timer = self.metrics.latency.start(Stage::PostgresOperation);
+        let _kind_timer = self.metrics.latency.start(Stage::PostgresReadOperation);
+        client.ensure_connected().await?;
+        let row = client
+            .query_opt(
+                r#"
+SELECT epoch, owner_epoch, last_seq,
+       GREATEST(FLOOR(EXTRACT(EPOCH FROM sealed_at) * 1000)::BIGINT, 0)
+FROM dbproxy_producer_sealed_epochs
+WHERE tenant_id = $1 AND producer_id = $2 AND epoch = $3
+"#,
+                &[&tenant_id, &producer_id, &pg_epoch],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(ProducerSealedEpochRecord {
+            producer_id: producer_id.to_string(),
+            epoch: u64_from_pg_i64(row.get(0), "epoch")?,
+            owner_epoch: u64_from_pg_i64(row.get(1), "owner_epoch")?,
+            last_seq: u64_from_pg_i64(row.get(2), "last_seq")?,
+            sealed_at_unix_ms: u64_from_pg_i64(row.get(3), "sealed_at_unix_ms")?,
+        }))
+    }
+
+    /// 按代次升序查询某生产者流的全部已封代次记录（`dbproxy_producer_sealed_epochs`）。
+    /// Lists all persisted sealed epoch records for a producer stream in ascending epoch order.
+    pub async fn list_producer_sealed_epochs(
+        &self,
+        tenant_id: &str,
+        producer_id: &str,
+    ) -> Result<Vec<ProducerSealedEpochRecord>, StorageError> {
+        validate_tenant_id(tenant_id)?;
+        validate_producer_id(producer_id)?;
+        let mut client = self
+            .read_client("list_producer_sealed_epochs", Some(producer_id), 1)
+            .await?;
+        let _postgres_timer = self.metrics.latency.start(Stage::PostgresOperation);
+        let _kind_timer = self.metrics.latency.start(Stage::PostgresReadOperation);
+        client.ensure_connected().await?;
+        let rows = client
+            .query(
+                r#"
+SELECT epoch, owner_epoch, last_seq,
+       GREATEST(FLOOR(EXTRACT(EPOCH FROM sealed_at) * 1000)::BIGINT, 0)
+FROM dbproxy_producer_sealed_epochs
+WHERE tenant_id = $1 AND producer_id = $2
+ORDER BY epoch ASC
+"#,
+                &[&tenant_id, &producer_id],
+            )
+            .await?;
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            records.push(ProducerSealedEpochRecord {
+                producer_id: producer_id.to_string(),
+                epoch: u64_from_pg_i64(row.get(0), "epoch")?,
+                owner_epoch: u64_from_pg_i64(row.get(1), "owner_epoch")?,
+                last_seq: u64_from_pg_i64(row.get(2), "last_seq")?,
+                sealed_at_unix_ms: u64_from_pg_i64(row.get(3), "sealed_at_unix_ms")?,
+            });
+        }
+        Ok(records)
+    }
+
+    /// 旋转租户的生产者流权威代次（`stream_era`）：以 `FOR UPDATE` 锁定权威行并单调递增 `stream_era`，
+    /// 既有流保持旧 `stream_era` 从而立即隔离旧写入方，直至恢复方重新打开流并核对前缀。
+    ///
+    /// Monotonically increments the tenant's authoritative `stream_era` under `FOR UPDATE`; existing
+    /// streams retain their prior `stream_era`, immediately isolating stale writers until re-opened.
+    pub async fn rotate_producer_stream_era(
+        &self,
+        tenant_id: &str,
+        request: RotateProducerStreamEraRequest,
+    ) -> Result<RotateProducerStreamEraOutcome, StorageError> {
+        validate_tenant_id(tenant_id)?;
+        request.validate_persisted()?;
+        let mut client = self
+            .request_client("rotate_producer_stream_era", Some(tenant_id), 1)
+            .await?;
+        let _postgres_timer = self.metrics.latency.start(Stage::PostgresOperation);
+        let _kind_timer = self.metrics.latency.start(Stage::PostgresWriteOperation);
+        client.ensure_connected().await?;
+        let transaction = client.transaction().await?;
+        transaction
+            .execute(
+                "INSERT INTO dbproxy_producer_authorities (tenant_id) VALUES ($1) ON CONFLICT (tenant_id) DO NOTHING",
+                &[&tenant_id],
+            )
+            .await?;
+        let row = transaction
+            .query_one(
+                "SELECT stream_era FROM dbproxy_producer_authorities WHERE tenant_id = $1 FOR UPDATE",
+                &[&tenant_id],
+            )
+            .await?;
+        let previous_stream_era = u64_from_pg_i64(row.get(0), "stream_era")?;
+        let new_stream_era = previous_stream_era.checked_add(1).ok_or_else(|| {
+            StoreError::ProducerStreamEraExhausted {
+                tenant_id: tenant_id.to_string(),
+            }
+        })?;
+        let pg_new_era =
+            i64::try_from(new_stream_era).map_err(|_| StoreError::ProducerStreamEraExhausted {
+                tenant_id: tenant_id.to_string(),
+            })?;
+        let updated = transaction
+            .query_one(
+                r#"
+UPDATE dbproxy_producer_authorities
+SET stream_era = $2,
+    last_rotation_reason = $3,
+    last_rotated_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE tenant_id = $1
+RETURNING GREATEST(FLOOR(EXTRACT(EPOCH FROM last_rotated_at) * 1000)::BIGINT, 0)
+"#,
+                &[&tenant_id, &pg_new_era, &request.reason],
+            )
+            .await?;
+        let rotated_at_unix_ms = u64_from_pg_i64(updated.get(0), "rotated_at_unix_ms")?;
+        let isolated_row = transaction
+            .query_one(
+                "SELECT COUNT(*)::BIGINT FROM dbproxy_producer_streams WHERE tenant_id = $1 AND stream_era < $2",
+                &[&tenant_id, &pg_new_era],
+            )
+            .await?;
+        let isolated_streams = u64_from_pg_i64(isolated_row.get(0), "isolated_streams")?;
+        transaction.commit().await?;
+        Ok(RotateProducerStreamEraOutcome {
+            previous_stream_era,
+            new_stream_era,
+            isolated_streams,
+            rotated_at_unix_ms,
         })
     }
 
@@ -1374,6 +1724,37 @@ impl TieredSnapshotStore {
     ) -> Result<ProducerEpochSealOutcome, StorageError> {
         self.postgres.seal_producer_epoch(tenant_id, request).await
     }
+
+    pub async fn get_producer_sealed_epoch(
+        &self,
+        tenant_id: &str,
+        producer_id: &str,
+        epoch: u64,
+    ) -> Result<Option<ProducerSealedEpochRecord>, StorageError> {
+        self.postgres
+            .get_producer_sealed_epoch(tenant_id, producer_id, epoch)
+            .await
+    }
+
+    pub async fn list_producer_sealed_epochs(
+        &self,
+        tenant_id: &str,
+        producer_id: &str,
+    ) -> Result<Vec<ProducerSealedEpochRecord>, StorageError> {
+        self.postgres
+            .list_producer_sealed_epochs(tenant_id, producer_id)
+            .await
+    }
+
+    pub async fn rotate_producer_stream_era(
+        &self,
+        tenant_id: &str,
+        request: RotateProducerStreamEraRequest,
+    ) -> Result<RotateProducerStreamEraOutcome, StorageError> {
+        self.postgres
+            .rotate_producer_stream_era(tenant_id, request)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -1383,10 +1764,14 @@ mod tests {
     #[test]
     fn migration_018_enforces_schema_and_observe_only_red_line() {
         let sql = include_str!("../migrations/018_producer_watermarks.sql");
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS dbproxy_producer_authorities"));
+        assert!(sql.contains("stream_era BIGINT NOT NULL DEFAULT 1 CHECK (stream_era >= 1)"));
         assert!(sql.contains("CREATE TABLE IF NOT EXISTS dbproxy_producer_streams"));
         assert!(sql.contains("PRIMARY KEY (tenant_id, producer_id)"));
         assert!(sql.contains("enforcement_mode = 'enforce'"));
         assert!(sql.contains("retired_through = 0 AND sealed_max_epoch = 0"));
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS dbproxy_producer_sealed_epochs"));
+        assert!(sql.contains("PRIMARY KEY (tenant_id, producer_id, epoch)"));
         assert!(sql.contains("CREATE TABLE IF NOT EXISTS dbproxy_producer_results"));
         assert!(sql.contains("PRIMARY KEY (tenant_id, producer_id, epoch, seq)"));
         assert!(

@@ -53,19 +53,20 @@ pub use multi_transaction::{
 };
 pub use producer_watermark::{
     AdvanceProducerWatermarkRequest, DEFAULT_MAX_UNACKED_WINDOW, GetProducerStreamResultRequest,
-    MAX_CONFIGURED_UNACKED_WINDOW, MAX_PRODUCER_ID_BYTES, MAX_PRODUCER_SKIP_REASON_BYTES,
-    OpenProducerStreamRequest, PRODUCER_DIGEST_BYTES, PRODUCER_MULTI_TRANSACTION_OP_KIND,
-    PRODUCER_OPERATION_ID_PREFIX, PRODUCER_SKIP_OP_KIND, PRODUCER_WATERMARK_CAPABILITY,
-    ProducerEnforcementMode, ProducerEpochSealOutcome, ProducerMultiTransactionOutcome,
-    ProducerMultiTransactionalWrite, ProducerStreamResultOutcome, ProducerStreamResultRecord,
-    ProducerStreamState, ProducerWatermarkAdvanceOutcome, ProducerWatermarkStats,
-    SealProducerEpochRequest, SkipProducerSeqOutcome, SkipProducerStreamSeqRequest,
-    compute_producer_multi_transaction_digest, compute_producer_skip_digest,
-    decode_producer_result_outcome, encode_producer_result_outcome, format_digest_hex,
-    format_producer_operation_id, is_reserved_producer_operation_id, normalize_producer_writes,
-    parse_digest_hex, parse_producer_operation_id, reject_reserved_producer_operation_id,
-    validate_max_unacked_window, validate_positive_persisted_u64, validate_producer_id,
-    validate_producer_skip_reason,
+    MAX_CONFIGURED_UNACKED_WINDOW, MAX_PRODUCER_ERA_ROTATION_REASON_BYTES, MAX_PRODUCER_ID_BYTES,
+    MAX_PRODUCER_SKIP_REASON_BYTES, OpenProducerStreamRequest, PRODUCER_DIGEST_BYTES,
+    PRODUCER_MULTI_TRANSACTION_OP_KIND, PRODUCER_OPERATION_ID_PREFIX, PRODUCER_SKIP_OP_KIND,
+    PRODUCER_WATERMARK_CAPABILITY, ProducerEnforcementMode, ProducerEpochSealOutcome,
+    ProducerMultiTransactionOutcome, ProducerMultiTransactionalWrite, ProducerSealedEpochRecord,
+    ProducerStreamResultOutcome, ProducerStreamResultRecord, ProducerStreamState,
+    ProducerWatermarkAdvanceOutcome, ProducerWatermarkStats, RotateProducerStreamEraOutcome,
+    RotateProducerStreamEraRequest, SealProducerEpochRequest, SkipProducerSeqOutcome,
+    SkipProducerStreamSeqRequest, compute_producer_multi_transaction_digest,
+    compute_producer_skip_digest, decode_producer_result_outcome, encode_producer_result_outcome,
+    format_digest_hex, format_producer_operation_id, is_reserved_producer_operation_id,
+    normalize_producer_writes, parse_digest_hex, parse_producer_operation_id,
+    reject_reserved_producer_operation_id, validate_max_unacked_window,
+    validate_positive_persisted_u64, validate_producer_id, validate_producer_skip_reason,
 };
 pub use relay::{EventEnvelope, RELAY_TOPIC_PREFIX};
 pub use trade::{
@@ -245,6 +246,16 @@ pub enum StoreError {
         actual: u64,
     },
     #[error(
+        "producer {producer_id} stream_era {expected} is isolated by authoritative stream_era {actual}; re-open stream after recovery"
+    )]
+    ProducerStreamEraStale {
+        producer_id: String,
+        expected: u64,
+        actual: u64,
+    },
+    #[error("producer stream_era exhausted for tenant {tenant_id}")]
+    ProducerStreamEraExhausted { tenant_id: String },
+    #[error(
         "producer {producer_id} epoch {epoch} has not been allocated (active epoch {active_epoch})"
     )]
     ProducerEpochNotAllocated {
@@ -288,6 +299,15 @@ pub enum StoreError {
         epoch: u64,
         last_seq: u64,
         highest_recorded_seq: u64,
+    },
+    #[error(
+        "producer {producer_id} epoch {epoch} was already sealed at last_seq {sealed_last_seq}, conflicting with requested last_seq {requested_last_seq}"
+    )]
+    ProducerSealedEpochConflict {
+        producer_id: String,
+        epoch: u64,
+        requested_last_seq: u64,
+        sealed_last_seq: u64,
     },
     #[error(
         "producer {producer_id} cannot switch to observe_only after committing watermark {retired_through} or sealed epoch {sealed_max_epoch}"

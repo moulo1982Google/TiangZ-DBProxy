@@ -726,7 +726,7 @@ test("TypeScript SDK connects over real TCP to tiangz-dbproxy-server and tiangz-
       configVersion: 1,
       server: { listenAddr: `127.0.0.1:${tcpPort}`, authTokenEnv: "DBPROXY_LEASE_E2E_TOKEN" },
       runtime: { workerThreads: 2 },
-      storage: { backend: "memory", shards: 2 },
+      storage: { backend: "memory", shards: 2, leaseFencingEnabled: true, producerWatermarkEnabled: true },
       observability: { listenAddr: `127.0.0.1:${obsPort}` },
     }),
     "utf8",

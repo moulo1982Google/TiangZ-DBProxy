@@ -12,6 +12,7 @@ export type { DbProxyRequestOptions } from "./request-budget.js";
 import {
   ComputeProducerMultiTransactionDigest,
   DBPROXY_MAX_PRODUCER_ID_BYTES,
+  DBPROXY_MAX_PRODUCER_ERA_ROTATION_REASON_BYTES,
   DBPROXY_PRODUCER_DIGEST_BYTES,
   DBPROXY_PRODUCER_WATERMARK_CAPABILITY,
   FormatProducerOperationId,
@@ -33,6 +34,8 @@ import {
   type DbProxyProducerStreamResult,
   type DbProxyProducerStreamState,
   type DbProxyResolvedProducerMultiTransactionalWrite,
+  type DbProxyRotateProducerStreamEraRequest,
+  type DbProxyRotateProducerStreamEraResult,
   type DbProxySealProducerEpochRequest,
   type DbProxySealProducerEpochResult,
   type DbProxySkipProducerStreamSeqRequest,
@@ -43,6 +46,7 @@ export {
   ComputeProducerSkipDigest,
   DBPROXY_DEFAULT_MAX_UNACKED_WINDOW,
   DBPROXY_MAX_CONFIGURED_UNACKED_WINDOW,
+  DBPROXY_MAX_PRODUCER_ERA_ROTATION_REASON_BYTES,
   DBPROXY_MAX_PRODUCER_ID_BYTES,
   DBPROXY_MAX_PRODUCER_SKIP_REASON_BYTES,
   DBPROXY_PRODUCER_DIGEST_BYTES,
@@ -68,6 +72,8 @@ export {
   type DbProxyProducerStreamResult,
   type DbProxyProducerStreamState,
   type DbProxyResolvedProducerMultiTransactionalWrite,
+  type DbProxyRotateProducerStreamEraRequest,
+  type DbProxyRotateProducerStreamEraResult,
   type DbProxySealProducerEpochRequest,
   type DbProxySealProducerEpochResult,
   type DbProxySkipProducerStreamSeqRequest,
@@ -477,6 +483,10 @@ export interface DbProxyTransport {
     request: DbProxySealProducerEpochRequest,
     options?: DbProxyRequestOptions,
   ): Promise<DbProxySealProducerEpochResult>;
+  rotateProducerStreamEra?(
+    request: DbProxyRotateProducerStreamEraRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxyRotateProducerStreamEraResult>;
   load(record: DbProxyRecordKey, options?: DbProxyRequestOptions): Promise<DbProxySnapshotEnvelope | undefined>;
   loadMulti(
     records: readonly DbProxyRecordKey[],
@@ -896,6 +906,9 @@ export class DbProxyClient {
       enforcementMode: request.enforcementMode === undefined
         ? undefined
         : requireEnforcementMode(request.enforcementMode, "producer.enforcementMode"),
+      ...(request.streamEra === undefined
+        ? {}
+        : { streamEra: requirePositivePersistedInt64(request.streamEra, "producer.streamEra") }),
     };
     return this.transport.openProducerStream(stable, ...this.requestOptions()).then((state) => {
       const cloned = cloneProducerStreamState(state);
@@ -953,6 +966,9 @@ export class DbProxyClient {
       writes,
       result,
       ...(leaseFences ? { leaseFences } : {}),
+      ...(request.streamEra === undefined
+        ? {}
+        : { streamEra: requirePositivePersistedInt64(request.streamEra, "producer.streamEra") }),
     };
     return this.transport
       .writeProducerMultiTransaction(stable, ...this.requestOptions())
@@ -1012,6 +1028,9 @@ export class DbProxyClient {
       ownerEpoch: request.ownerEpoch === undefined
         ? undefined
         : requirePositivePersistedInt64(request.ownerEpoch, "producer.ownerEpoch"),
+      ...(request.streamEra === undefined
+        ? {}
+        : { streamEra: requirePositivePersistedInt64(request.streamEra, "producer.streamEra") }),
     };
     const expectedOperationId = FormatProducerOperationId(stable.producerId, stable.epoch, stable.seq);
     return this.transport
@@ -1050,6 +1069,9 @@ export class DbProxyClient {
       epoch: requirePositivePersistedInt64(request.epoch, "producer.epoch"),
       seq: requirePositivePersistedInt64(request.seq, "producer.seq"),
       reason: requireSkipReason(request.reason, "skip.reason"),
+      ...(request.streamEra === undefined
+        ? {}
+        : { streamEra: requirePositivePersistedInt64(request.streamEra, "producer.streamEra") }),
     };
     const expectedOperationId = FormatProducerOperationId(stable.producerId, stable.epoch, stable.seq);
     return this.transport
@@ -1107,6 +1129,9 @@ export class DbProxyClient {
       epoch: requirePositivePersistedInt64(request.epoch, "producer.epoch"),
       expectedW,
       newW,
+      ...(request.streamEra === undefined
+        ? {}
+        : { streamEra: requirePositivePersistedInt64(request.streamEra, "producer.streamEra") }),
     };
     return this.transport
       .advanceProducerWatermark(stable, ...this.requestOptions())
@@ -1143,6 +1168,9 @@ export class DbProxyClient {
       ownerEpoch: requirePositivePersistedInt64(request.ownerEpoch, "producer.ownerEpoch"),
       epoch: requirePositivePersistedInt64(request.epoch, "producer.epoch"),
       lastSeq: requireNonNegativePersistedInt64(request.lastSeq, "seal.lastSeq"),
+      ...(request.streamEra === undefined
+        ? {}
+        : { streamEra: requirePositivePersistedInt64(request.streamEra, "producer.streamEra") }),
     };
     return this.transport
       .sealProducerEpoch(stable, ...this.requestOptions())
@@ -1154,6 +1182,58 @@ export class DbProxyClient {
           sealedMaxEpoch: requirePositivePersistedInt64(reply.sealedMaxEpoch, "seal.sealedMaxEpoch"),
           retiredThrough: requireNonNegativePersistedInt64(reply.retiredThrough, "seal.retiredThrough"),
           alreadySealed: reply.alreadySealed,
+        };
+      });
+  }
+
+  /** 旋转租户生产者流权威代次（`streamEra`），隔离数据库回退前的旧写入方直至重新打开流。 */
+  RotateProducerStreamEra(
+    request: DbProxyRotateProducerStreamEraRequest,
+  ): Promise<DbProxyRotateProducerStreamEraResult> {
+    if (
+      this.transport.supportsProducerWatermark !== true
+      || !this.transport.rotateProducerStreamEra
+    ) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not verified ${DBPROXY_PRODUCER_WATERMARK_CAPABILITY} support`,
+      );
+    }
+    const stable: DbProxyRotateProducerStreamEraRequest = {
+      reason: requireText(
+        request.reason,
+        "producerEraRotation.reason",
+        DBPROXY_MAX_PRODUCER_ERA_ROTATION_REASON_BYTES,
+      ),
+    };
+    return this.transport
+      .rotateProducerStreamEra(stable, ...this.requestOptions())
+      .then((reply) => {
+        if (!reply || typeof reply !== "object") {
+          throw new TypeError("rotateProducerStreamEra returned an invalid payload");
+        }
+        const previousStreamEra = requirePositivePersistedInt64(
+          reply.previousStreamEra,
+          "producerEraRotation.previousStreamEra",
+        );
+        const newStreamEra = requirePositivePersistedInt64(
+          reply.newStreamEra,
+          "producerEraRotation.newStreamEra",
+        );
+        if (newStreamEra <= previousStreamEra) {
+          throw new RangeError("rotateProducerStreamEra did not advance streamEra");
+        }
+        return {
+          previousStreamEra,
+          newStreamEra,
+          isolatedStreams: requireNonNegativePersistedInt64(
+            reply.isolatedStreams,
+            "producerEraRotation.isolatedStreams",
+          ),
+          rotatedAtUnixMs: requireNonNegativePersistedInt64(
+            reply.rotatedAtUnixMs,
+            "producerEraRotation.rotatedAtUnixMs",
+          ),
         };
       });
   }
@@ -1335,6 +1415,9 @@ function cloneProducerStreamState(state: DbProxyProducerStreamState): DbProxyPro
       state.highestRecordedSeq,
       "stream.highestRecordedSeq",
     ),
+    streamEra: state.streamEra === undefined
+      ? 1n
+      : requirePositivePersistedInt64(state.streamEra, "stream.streamEra"),
   };
 }
 

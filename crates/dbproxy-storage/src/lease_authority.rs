@@ -28,6 +28,39 @@ use crate::{
     PostgresSnapshotStore, StorageError, TieredSnapshotStore, advisory_lock_key, latency::Stage,
 };
 
+/// 租约幂等回执默认保留时长（秒；默认 24 小时）。
+/// Default retention duration for `dbproxy_lease_requests` idempotency receipts (24 hours).
+pub const DEFAULT_LEASE_REQUEST_RETENTION_SECS: u64 = 86_400;
+
+/// 租约幂等回执最大允许配置的保留时长（秒；10 年上限）。
+/// Upper bound for configurable `dbproxy_lease_requests` retention duration (10 years).
+pub const MAX_LEASE_REQUEST_RETENTION_SECS: u64 = 315_360_000;
+
+/// 单批清理过期租约幂等回执的默认上限。
+/// Default bounded batch size for purging expired `dbproxy_lease_requests` rows.
+pub const DEFAULT_LEASE_REQUEST_PURGE_BATCH_SIZE: u64 = 500;
+
+/// 单批清理过期租约幂等回执的硬上限。
+/// Upper bound on a single `dbproxy_lease_requests` purge batch.
+pub const MAX_LEASE_REQUEST_PURGE_BATCH_SIZE: u64 = 10_000;
+
+/// 过期租约幂等回执清理后台任务默认轮询间隔（秒）。
+/// Default polling interval in seconds for the expired lease request purge worker.
+pub const DEFAULT_LEASE_REQUEST_PURGE_INTERVAL_SECS: u64 = 30;
+
+/// 过期租约幂等回执清理后台任务最大轮询间隔（秒；24 小时）。
+/// Upper bound for configurable expired lease request purge worker polling interval (24 hours).
+pub const MAX_LEASE_REQUEST_PURGE_INTERVAL_SECS: u64 = 86_400;
+
+/// 校验过期租约幂等回执清理的批量大小。
+/// Validates the batch size for `purge_expired_lease_requests`.
+pub fn validate_lease_request_purge_batch_size(limit: u64) -> Result<i64, StorageError> {
+    if !(1..=MAX_LEASE_REQUEST_PURGE_BATCH_SIZE).contains(&limit) {
+        return Err(StorageError::InvalidLeaseRequestPurgeBatchSize { limit });
+    }
+    Ok(limit as i64)
+}
+
 #[derive(Clone, Debug)]
 struct PersistedLeaseRow {
     authority_era: u64,
@@ -1514,6 +1547,38 @@ SET writable = EXCLUDED.writable,
         transaction.commit().await?;
         Ok(())
     }
+
+    /// 有界分批清理严格早于 `cutoff_ms`（`created_at < cutoff`）的过期租约幂等回执。
+    /// 使用独立维护连接与 `FOR UPDATE SKIP LOCKED`，崩溃后可幂等重入，不阻塞在线租约操作。
+    ///
+    /// Bounded batch purge of expired `dbproxy_lease_requests` rows strictly older than `cutoff_ms`
+    /// (`created_at < cutoff`). Uses the dedicated maintenance connection with `FOR UPDATE SKIP LOCKED`.
+    pub async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, StorageError> {
+        let pg_cutoff_ms = pg_i64_from_u64(cutoff_ms, "cutoff_ms")?;
+        let pg_batch_size = validate_lease_request_purge_batch_size(batch_size)?;
+        let mut client = self
+            .client
+            .lock_for("purge_expired_lease_requests", None, 0, None)
+            .await
+            .expect("unbounded maintenance lock");
+        client.ensure_connected().await?;
+        let transaction = client.transaction().await?;
+        transaction
+            .batch_execute("SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='100ms'")
+            .await?;
+        let row = transaction
+            .query_one(
+                include_str!("lease_request_purge.sql"),
+                &[&pg_cutoff_ms, &pg_batch_size],
+            )
+            .await?;
+        transaction.commit().await?;
+        u64_from_pg_i64(row.get(0), "purged_lease_requests")
+    }
 }
 
 impl TieredSnapshotStore {
@@ -1616,6 +1681,41 @@ mod tests {
         assert!(sql.contains("PRIMARY KEY (tenant_id, resource_type, resource_id, request_id)"));
         assert!(sql.contains("dbproxy_resource_leases_state_expiry"));
         assert!(sql.contains("dbproxy_lease_requests_created_at"));
+    }
+
+    #[test]
+    fn lease_request_purge_sql_enforces_strict_cutoff_index_order_and_skip_locked() {
+        let sql = include_str!("lease_request_purge.sql");
+        assert!(sql.contains("FROM dbproxy_lease_requests"));
+        assert!(sql.contains("WHERE created_at <"));
+        assert!(!sql.contains("WHERE created_at <="));
+        assert!(
+            sql.contains("ORDER BY created_at, tenant_id, resource_type, resource_id, request_id")
+        );
+        assert!(sql.contains("FOR UPDATE SKIP LOCKED"));
+        assert!(sql.contains("LIMIT $2"));
+        assert!(sql.contains("DELETE FROM dbproxy_lease_requests"));
+    }
+
+    #[test]
+    fn lease_request_purge_batch_size_bounds_are_enforced() {
+        assert_eq!(
+            validate_lease_request_purge_batch_size(DEFAULT_LEASE_REQUEST_PURGE_BATCH_SIZE)
+                .unwrap(),
+            DEFAULT_LEASE_REQUEST_PURGE_BATCH_SIZE as i64
+        );
+        assert_eq!(
+            validate_lease_request_purge_batch_size(MAX_LEASE_REQUEST_PURGE_BATCH_SIZE).unwrap(),
+            MAX_LEASE_REQUEST_PURGE_BATCH_SIZE as i64
+        );
+        assert!(matches!(
+            validate_lease_request_purge_batch_size(0),
+            Err(StorageError::InvalidLeaseRequestPurgeBatchSize { limit: 0 })
+        ));
+        assert!(matches!(
+            validate_lease_request_purge_batch_size(MAX_LEASE_REQUEST_PURGE_BATCH_SIZE + 1),
+            Err(StorageError::InvalidLeaseRequestPurgeBatchSize { .. })
+        ));
     }
 
     #[test]

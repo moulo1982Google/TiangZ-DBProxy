@@ -59,6 +59,12 @@ mod redis_durability;
 #[cfg(test)]
 mod redis_durability_fixture;
 mod schema_indexes;
+pub use lease_authority::{
+    DEFAULT_LEASE_REQUEST_PURGE_BATCH_SIZE, DEFAULT_LEASE_REQUEST_PURGE_INTERVAL_SECS,
+    DEFAULT_LEASE_REQUEST_RETENTION_SECS, MAX_LEASE_REQUEST_PURGE_BATCH_SIZE,
+    MAX_LEASE_REQUEST_PURGE_INTERVAL_SECS, MAX_LEASE_REQUEST_RETENTION_SECS,
+    validate_lease_request_purge_batch_size,
+};
 pub use operation_retirement::{
     DEFAULT_OPERATION_RECEIPT_RETENTION, DEFAULT_RETIRED_OPERATION_RETENTION,
     MAX_OPERATION_RECEIPT_RETENTION, MAX_RETIRED_OPERATION_RETENTION,
@@ -519,6 +525,8 @@ pub enum StorageError {
     InvalidRetiredOperationRetention { seconds: u64 },
     #[error("producer result purge batch size must be between 1 and 10000; got {limit}")]
     InvalidProducerPurgeBatchSize { limit: u64 },
+    #[error("lease request purge batch size must be between 1 and 10000; got {limit}")]
+    InvalidLeaseRequestPurgeBatchSize { limit: u64 },
     #[error("PostgreSQL reconnect cooldown must be representable and at least one millisecond")]
     InvalidPostgresReconnectCooldown,
     #[error(

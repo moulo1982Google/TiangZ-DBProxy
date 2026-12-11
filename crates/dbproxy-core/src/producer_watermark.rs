@@ -29,6 +29,10 @@ pub const MAX_PRODUCER_ID_BYTES: usize = 128;
 /// Maximum UTF-8 byte length of a skip reason.
 pub const MAX_PRODUCER_SKIP_REASON_BYTES: usize = 256;
 
+/// 生产者流权威代次旋转原因的最大 UTF-8 字节数。
+/// Maximum UTF-8 byte length of a producer stream era rotation reason.
+pub const MAX_PRODUCER_ERA_ROTATION_REASON_BYTES: usize = 256;
+
 /// 单一生产者默认的未确认窗口宽度上限。
 /// Default maximum unacknowledged sequence window width per producer stream.
 pub const DEFAULT_MAX_UNACKED_WINDOW: u64 = 1_024;
@@ -342,6 +346,58 @@ pub struct ProducerStreamState {
     pub max_unacked_window: u64,
     pub enforcement_mode: ProducerEnforcementMode,
     pub highest_recorded_seq: u64,
+    /// 服务端单调递增的流权威代次；数据库回退后通过 `rotate_producer_stream_era` 递增以隔离旧写入方。
+    /// Server-side monotonic stream authority era incremented on DB rollback recovery to isolate stale writers.
+    #[serde(default = "default_stream_era")]
+    pub stream_era: u64,
+}
+
+const fn default_stream_era() -> u64 {
+    1
+}
+
+/// 按代次持久保存的封代记录（`dbproxy_producer_sealed_epochs`）。
+/// Per-epoch persistent seal record (`dbproxy_producer_sealed_epochs`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProducerSealedEpochRecord {
+    pub producer_id: String,
+    pub epoch: u64,
+    pub owner_epoch: u64,
+    pub last_seq: u64,
+    pub sealed_at_unix_ms: u64,
+}
+
+/// 旋转租户生产者流权威代次（`stream_era`）的恢复请求；用于数据库回退后隔离旧写入方。
+/// Request to rotate the tenant producer stream authority era after database rollback recovery.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RotateProducerStreamEraRequest {
+    pub reason: String,
+}
+
+impl RotateProducerStreamEraRequest {
+    pub fn validate_persisted(&self) -> Result<(), StoreError> {
+        validate_persisted_text(
+            &self.reason,
+            StoreError::InvalidField("producer stream era rotation reason is empty"),
+            "producer stream era rotation reason contains NUL",
+        )?;
+        if self.reason.len() > MAX_PRODUCER_ERA_ROTATION_REASON_BYTES {
+            return Err(StoreError::InvalidField(
+                "producer stream era rotation reason exceeds 256 UTF-8 bytes",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 旋转租户生产者流权威代次的执行结果。
+/// Result of rotating the tenant producer stream authority era.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RotateProducerStreamEraOutcome {
+    pub previous_stream_era: u64,
+    pub new_stream_era: u64,
+    pub isolated_streams: u64,
+    pub rotated_at_unix_ms: u64,
 }
 
 /// 打开或接管生产者写入流请求。
@@ -352,14 +408,26 @@ pub struct OpenProducerStreamRequest {
     pub owner_epoch: u64,
     pub max_unacked_window: Option<u64>,
     pub enforcement_mode: Option<ProducerEnforcementMode>,
+    /// 可选：调用方声明期望打开的 `stream_era`；省略时按 1 判定，权威代次旋转后（>= 2）省略或过期值均被拒绝。
+    /// Optional caller-asserted `stream_era`; defaults to 1 when omitted, so rotated authorities (>= 2) reject omitted or stale values.
+    #[serde(default)]
+    pub stream_era: Option<u64>,
 }
 
 impl OpenProducerStreamRequest {
+    pub fn with_stream_era(mut self, stream_era: u64) -> Self {
+        self.stream_era = Some(stream_era);
+        self
+    }
+
     pub fn validate_persisted(&self) -> Result<(), StoreError> {
         validate_producer_id(&self.producer_id)?;
         validate_positive_persisted_u64(self.owner_epoch, "owner_epoch must be in 1..=i64::MAX")?;
         if let Some(window) = self.max_unacked_window {
             validate_max_unacked_window(window)?;
+        }
+        if let Some(era) = self.stream_era {
+            validate_positive_persisted_u64(era, "stream_era must be in 1..=i64::MAX")?;
         }
         Ok(())
     }
@@ -376,6 +444,10 @@ pub struct ProducerMultiTransactionalWrite {
     pub request_digest: [u8; PRODUCER_DIGEST_BYTES],
     pub writes: Vec<TransactionalRecordWrite>,
     pub result: Vec<u8>,
+    /// 可选：写入方持有的服务端 `stream_era`；省略时按 1 判定，流代次旋转后旧写入方将被隔离拒绝。
+    /// Optional `stream_era` held by writer; defaults to 1 when omitted so rotated streams isolate stale writers.
+    #[serde(default)]
+    pub stream_era: Option<u64>,
 }
 
 impl ProducerMultiTransactionalWrite {
@@ -399,9 +471,15 @@ impl ProducerMultiTransactionalWrite {
             request_digest,
             writes,
             result,
+            stream_era: None,
         };
         write.validate_persisted()?;
         Ok(write)
+    }
+
+    pub fn with_stream_era(mut self, stream_era: u64) -> Self {
+        self.stream_era = Some(stream_era);
+        self
     }
 
     /// 推导该写入对应的保留命名空间操作号。
@@ -418,6 +496,9 @@ impl ProducerMultiTransactionalWrite {
         validate_positive_persisted_u64(self.owner_epoch, "owner_epoch must be in 1..=i64::MAX")?;
         validate_positive_persisted_u64(self.epoch, "epoch must be in 1..=i64::MAX")?;
         validate_positive_persisted_u64(self.seq, "seq must be in 1..=i64::MAX")?;
+        if let Some(era) = self.stream_era {
+            validate_positive_persisted_u64(era, "stream_era must be in 1..=i64::MAX")?;
+        }
         let normalized = normalize_producer_writes(&self.writes)?;
         let expected = compute_producer_multi_transaction_digest(&normalized, &self.result)?;
         if expected != self.request_digest {
@@ -459,15 +540,25 @@ pub struct GetProducerStreamResultRequest {
     pub epoch: u64,
     pub seq: u64,
     pub owner_epoch: Option<u64>,
+    #[serde(default)]
+    pub stream_era: Option<u64>,
 }
 
 impl GetProducerStreamResultRequest {
+    pub fn with_stream_era(mut self, stream_era: u64) -> Self {
+        self.stream_era = Some(stream_era);
+        self
+    }
+
     pub fn validate_persisted(&self) -> Result<(), StoreError> {
         validate_producer_id(&self.producer_id)?;
         validate_positive_persisted_u64(self.epoch, "epoch must be in 1..=i64::MAX")?;
         validate_positive_persisted_u64(self.seq, "seq must be in 1..=i64::MAX")?;
         if let Some(owner_epoch) = self.owner_epoch {
             validate_positive_persisted_u64(owner_epoch, "owner_epoch must be in 1..=i64::MAX")?;
+        }
+        if let Some(era) = self.stream_era {
+            validate_positive_persisted_u64(era, "stream_era must be in 1..=i64::MAX")?;
         }
         Ok(())
     }
@@ -508,15 +599,25 @@ pub struct SkipProducerStreamSeqRequest {
     pub epoch: u64,
     pub seq: u64,
     pub reason: String,
+    #[serde(default)]
+    pub stream_era: Option<u64>,
 }
 
 impl SkipProducerStreamSeqRequest {
+    pub fn with_stream_era(mut self, stream_era: u64) -> Self {
+        self.stream_era = Some(stream_era);
+        self
+    }
+
     pub fn validate_persisted(&self) -> Result<(), StoreError> {
         validate_producer_id(&self.producer_id)?;
         validate_positive_persisted_u64(self.owner_epoch, "owner_epoch must be in 1..=i64::MAX")?;
         validate_positive_persisted_u64(self.epoch, "epoch must be in 1..=i64::MAX")?;
         validate_positive_persisted_u64(self.seq, "seq must be in 1..=i64::MAX")?;
         validate_producer_skip_reason(&self.reason)?;
+        if let Some(era) = self.stream_era {
+            validate_positive_persisted_u64(era, "stream_era must be in 1..=i64::MAX")?;
+        }
         Ok(())
     }
 }
@@ -550,9 +651,16 @@ pub struct AdvanceProducerWatermarkRequest {
     pub epoch: u64,
     pub expected_w: u64,
     pub new_w: u64,
+    #[serde(default)]
+    pub stream_era: Option<u64>,
 }
 
 impl AdvanceProducerWatermarkRequest {
+    pub fn with_stream_era(mut self, stream_era: u64) -> Self {
+        self.stream_era = Some(stream_era);
+        self
+    }
+
     pub fn validate_persisted(&self) -> Result<(), StoreError> {
         validate_producer_id(&self.producer_id)?;
         validate_positive_persisted_u64(self.owner_epoch, "owner_epoch must be in 1..=i64::MAX")?;
@@ -563,6 +671,9 @@ impl AdvanceProducerWatermarkRequest {
             return Err(StoreError::InvalidField(
                 "new_w must be greater than or equal to expected_w",
             ));
+        }
+        if let Some(era) = self.stream_era {
+            validate_positive_persisted_u64(era, "stream_era must be in 1..=i64::MAX")?;
         }
         Ok(())
     }
@@ -585,14 +696,24 @@ pub struct SealProducerEpochRequest {
     pub owner_epoch: u64,
     pub epoch: u64,
     pub last_seq: u64,
+    #[serde(default)]
+    pub stream_era: Option<u64>,
 }
 
 impl SealProducerEpochRequest {
+    pub fn with_stream_era(mut self, stream_era: u64) -> Self {
+        self.stream_era = Some(stream_era);
+        self
+    }
+
     pub fn validate_persisted(&self) -> Result<(), StoreError> {
         validate_producer_id(&self.producer_id)?;
         validate_positive_persisted_u64(self.owner_epoch, "owner_epoch must be in 1..=i64::MAX")?;
         validate_positive_persisted_u64(self.epoch, "epoch must be in 1..=i64::MAX")?;
         validate_persisted_i64(self.last_seq, "last_seq exceeds i64::MAX")?;
+        if let Some(era) = self.stream_era {
+            validate_positive_persisted_u64(era, "stream_era must be in 1..=i64::MAX")?;
+        }
         Ok(())
     }
 }

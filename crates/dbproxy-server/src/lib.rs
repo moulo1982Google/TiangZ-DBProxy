@@ -24,8 +24,9 @@ pub mod relay_config;
 pub mod relay_metrics;
 
 pub use lease_authority::{
-    DbProxyServiceMode, LeaseAuthorityService, MemoryLeaseAuthorityBackend, MemoryLeaseSnapshot,
-    MemoryLeaseStore, PostgresLeaseAuthorityBackend,
+    DbProxyServiceMode, LeaseAuthorityService, LeaseRequestPurgePolicy, LeaseRequestPurger,
+    MemoryLeaseAuthorityBackend, MemoryLeaseSnapshot, MemoryLeaseStore,
+    PostgresLeaseAuthorityBackend, run_lease_request_purge_worker,
 };
 pub use memory_backend::{MemoryBackend, MemoryDurableSnapshot};
 pub use observability::{DbProxyMetrics, ObservabilityServer};
@@ -56,11 +57,11 @@ use tiangz_dbproxy_core::{
     ProducerMultiTransactionalWrite, ProducerStreamResultRecord, ProducerStreamState,
     ProducerWatermarkAdvanceOutcome, ProducerWatermarkStats, RecordKey, ReleaseLeaseRequest,
     RenewLeaseRequest, Revision, RotateLeaseAuthorityEraOutcome, RotateLeaseAuthorityEraRequest,
-    SealProducerEpochRequest, SkipProducerSeqOutcome, SkipProducerStreamSeqRequest,
-    SnapshotEnvelope, SnapshotWrite, SnapshotWriteOutcome, StoreError, TradeEnvelope, TradeReceipt,
-    TradeTransaction, TradeTransactionOutcome, TransactionReceipt, TransactionalRecordWrite,
-    TransactionalWrite, TransactionalWriteOutcome, format_producer_operation_id,
-    reject_reserved_producer_operation_id,
+    RotateProducerStreamEraOutcome, RotateProducerStreamEraRequest, SealProducerEpochRequest,
+    SkipProducerSeqOutcome, SkipProducerStreamSeqRequest, SnapshotEnvelope, SnapshotWrite,
+    SnapshotWriteOutcome, StoreError, TradeEnvelope, TradeReceipt, TradeTransaction,
+    TradeTransactionOutcome, TransactionReceipt, TransactionalRecordWrite, TransactionalWrite,
+    TransactionalWriteOutcome, format_producer_operation_id, reject_reserved_producer_operation_id,
 };
 use tiangz_dbproxy_protocol::{
     DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_PAYLOAD_BYTES, MAX_AUTH_TOKEN_BYTES,
@@ -307,6 +308,16 @@ pub trait DbProxyBackend: Send + Sync + 'static {
         tenant_id: &str,
         request: SealProducerEpochRequest,
     ) -> Result<ProducerEpochSealOutcome, BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            PRODUCER_WATERMARK_CAPABILITY,
+        ))
+    }
+    async fn rotate_producer_stream_era(
+        &self,
+        tenant_id: &str,
+        request: RotateProducerStreamEraRequest,
+    ) -> Result<RotateProducerStreamEraOutcome, BackendError> {
         let _ = (tenant_id, request);
         Err(BackendError::UnsupportedCapability(
             PRODUCER_WATERMARK_CAPABILITY,
@@ -731,6 +742,19 @@ impl StorageBackend {
         Ok(self
             .receipt_cleanup
             .purge_retired_producer_results(limit)
+            .await?)
+    }
+
+    /// 在维护连接上执行一批过期租约幂等回执清理。
+    /// Runs one bounded batch purge of expired lease request receipts on the maintenance connection.
+    pub async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, BackendError> {
+        Ok(self
+            .receipt_cleanup
+            .purge_expired_lease_requests(cutoff_ms, batch_size)
             .await?)
     }
 
@@ -1363,6 +1387,20 @@ impl DbProxyBackend for StorageBackend {
         }
         let mut store = self.shard_for_operation(&request.producer_id);
         Ok(store.seal_producer_epoch(tenant_id, request).await?)
+    }
+
+    async fn rotate_producer_stream_era(
+        &self,
+        tenant_id: &str,
+        request: RotateProducerStreamEraRequest,
+    ) -> Result<RotateProducerStreamEraOutcome, BackendError> {
+        if !self.producer_watermark_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                PRODUCER_WATERMARK_CAPABILITY,
+            ));
+        }
+        let store = self.shard_for_operation(tenant_id);
+        Ok(store.rotate_producer_stream_era(tenant_id, request).await?)
     }
 
     async fn producer_watermark_stats(&self) -> Result<ProducerWatermarkStats, BackendError> {
@@ -2923,6 +2961,7 @@ fn is_read_only_response_body(body: &wire::response_envelope::Body) -> bool {
         | Body::SkipProducerStreamSeq(_)
         | Body::AdvanceProducerWatermark(_)
         | Body::SealProducerEpoch(_)
+        | Body::RotateProducerStreamEra(_)
         | Body::AcquireLease(_)
         | Body::ActivateLease(_)
         | Body::RenewLease(_)
@@ -3088,6 +3127,7 @@ enum OrderKey {
     Operation(String),
     Trade(String),
     Producer(String),
+    ProducerAuthority,
     LeaseResource(String, String),
     LeaseAuthority,
 }
@@ -3219,6 +3259,9 @@ fn order_keys(body: Option<&wire::request_envelope::Body>) -> HashSet<OrderKey> 
         Some(Body::SealProducerEpoch(request)) => {
             keys.insert(OrderKey::Producer(request.producer_id.clone()));
         }
+        Some(Body::RotateProducerStreamEra(_)) => {
+            keys.insert(OrderKey::ProducerAuthority);
+        }
         Some(Body::AcquireLease(request)) => {
             keys.insert(OrderKey::LeaseResource(
                 request.resource_type.clone(),
@@ -3284,6 +3327,9 @@ fn is_lease_mutating_or_fenced_write(body: Option<&wire::request_envelope::Body>
 /// Remembers only the completion signal of the latest request per key; a request drops its sender when done.
 struct RequestOrdering {
     tails: HashMap<OrderKey, watch::Receiver<()>>,
+    /// 同连接上最新一次 `RotateProducerStreamEra` 的屏障尾节点；与所有 `Producer` 请求互为先后屏障。
+    /// Latest `RotateProducerStreamEra` barrier tail on this connection; serializes with all `Producer` requests.
+    producer_authority_tail: Option<watch::Receiver<()>>,
     /// 同连接上最新一次 `RotateLeaseAuthorityEra` 的屏障尾节点；与所有 `LeaseResource` 请求互为先后屏障。
     /// Latest `RotateLeaseAuthorityEra` barrier tail on this connection; serializes with all `LeaseResource` requests.
     lease_authority_tail: Option<watch::Receiver<()>>,
@@ -3294,6 +3340,7 @@ impl Default for RequestOrdering {
     fn default() -> Self {
         Self {
             tails: HashMap::new(),
+            producer_authority_tail: None,
             lease_authority_tail: None,
             prune_at: ORDERING_PRUNE_FLOOR,
         }
@@ -3313,6 +3360,24 @@ impl RequestOrdering {
                 list.push(candidate);
             }
         };
+        let is_producer_authority_barrier = keys.contains(&OrderKey::ProducerAuthority);
+        let touches_producer = keys.iter().any(|key| matches!(key, OrderKey::Producer(_)));
+        if is_producer_authority_barrier {
+            for (existing_key, tail) in &self.tails {
+                if matches!(existing_key, OrderKey::Producer(_)) {
+                    push_unique(&mut predecessors, tail.clone());
+                }
+            }
+            if let Some(previous_barrier) = self.producer_authority_tail.replace(done.clone()) {
+                push_unique(&mut predecessors, previous_barrier);
+            }
+        } else if touches_producer && let Some(barrier) = self.producer_authority_tail.as_ref() {
+            if barrier.has_changed().is_ok() {
+                push_unique(&mut predecessors, barrier.clone());
+            } else {
+                self.producer_authority_tail = None;
+            }
+        }
         let is_authority_barrier = keys.contains(&OrderKey::LeaseAuthority);
         let touches_lease_resource = keys
             .iter()
@@ -4190,6 +4255,18 @@ async fn dispatch_body(
                 outcome.into(),
             ))
         }
+        wire::request_envelope::Body::RotateProducerStreamEra(request) => {
+            require_producer_watermark_capability(backend)?;
+            let request: RotateProducerStreamEraRequest =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let outcome = backend
+                .rotate_producer_stream_era(tenant_id, request)
+                .await
+                .map_err(|error| record_producer_error(metrics, error))?;
+            Ok(wire::response_envelope::Body::RotateProducerStreamEra(
+                outcome.into(),
+            ))
+        }
         wire::request_envelope::Body::AcquireLease(request) => {
             require_lease_fencing_capability(backend)?;
             let request: AcquireLeaseRequest =
@@ -4596,14 +4673,16 @@ impl RpcFailure {
                 tracing::error!(%error, "DBProxy fact archive integrity or index check failed");
                 Self::internal("fact archive integrity verification failed")
             }
-            StoreError::ProducerOwnerEpochStale { .. } => Self {
+            StoreError::ProducerOwnerEpochStale { .. }
+            | StoreError::ProducerStreamEraStale { .. } => Self {
                 code: wire::ErrorCode::ProducerFenced,
                 public_message: error.to_string(),
                 actual_revision: None,
             },
             StoreError::ProducerWatermarkConflict { .. }
             | StoreError::ProducerWatermarkGap { .. }
-            | StoreError::ProducerSealExceedsLastSeq { .. } => Self {
+            | StoreError::ProducerSealExceedsLastSeq { .. }
+            | StoreError::ProducerSealedEpochConflict { .. } => Self {
                 code: wire::ErrorCode::ProducerWatermarkConflict,
                 public_message: error.to_string(),
                 actual_revision: None,
@@ -4678,6 +4757,7 @@ impl RpcFailure {
             },
             StoreError::RevisionExhausted { .. }
             | StoreError::TradeVersionExhausted { .. }
+            | StoreError::ProducerStreamEraExhausted { .. }
             | StoreError::LeaseEpochExhausted { .. }
             | StoreError::LeaseRevisionExhausted { .. }
             | StoreError::LeaseEraExhausted { .. } => {
@@ -4921,6 +5001,17 @@ pub async fn run_producer_result_purge_worker(
             _ = sleep(delay) => {},
             _ = shutdown.changed() => { if *shutdown.borrow() || shutdown.has_changed().is_err() { return; } }
         }
+    }
+}
+
+#[async_trait]
+impl LeaseRequestPurger for StorageBackend {
+    async fn purge_expired_lease_requests(
+        &self,
+        cutoff_ms: u64,
+        batch_size: u64,
+    ) -> Result<u64, BackendError> {
+        Self::purge_expired_lease_requests(self, cutoff_ms, batch_size).await
     }
 }
 
