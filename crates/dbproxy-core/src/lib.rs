@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod commit;
+mod fact_archive;
 mod flush;
 mod multi_transaction;
 mod producer_watermark;
@@ -18,6 +19,18 @@ mod trade;
 mod transaction;
 
 pub use commit::{AppendRecord, CommitEffects, OutboxEvent};
+pub use fact_archive::{
+    AppendFactOutcome, ArchivePartitionKey, DEFAULT_COLD_READ_PROBE_SAMPLES,
+    DEFAULT_MIN_HOT_RETENTION_MS, DetachPartitionOutcome, FACT_ARCHIVE_DIGEST_BYTES,
+    FACT_ARCHIVE_MANIFEST_SCHEMA_VERSION, FactArchiveDetachPolicy, FactArchiveIndexEntry,
+    FactArchiveIndexRebuildReport, FactArchiveManifest, FactArchiveManifestEntry,
+    FactArchivePartitionMetadata, FactArchivePartitionState, FactArchiveRecord, FactArchiveStats,
+    FactArchiveVerificationInput, FactStorageTier, LegacyBackfillReport,
+    MAX_ARCHIVE_PARTITION_ID_BYTES, MAX_ARCHIVE_URI_BYTES, ReattachPartitionOutcome,
+    SealPartitionOutcome, VerifyColdPartitionOutcome, compute_fact_archive_digest,
+    decode_cold_fact_frame, encode_cold_fact_frame, sha256_hex, validate_archive_partition_id,
+    validate_archive_uri,
+};
 pub use flush::{
     DEFAULT_MAX_QUEUED_SNAPSHOTS, SnapshotFlushError, SnapshotFlushQueue, SnapshotFlushReport,
 };
@@ -271,6 +284,47 @@ pub enum StoreError {
         producer_id: String,
         retired_through: u64,
         sealed_max_epoch: u64,
+    },
+    #[error("fact archive partition {partition_id} generation {partition_generation} not found")]
+    FactArchivePartitionNotFound {
+        partition_id: String,
+        partition_generation: u64,
+    },
+    #[error(
+        "fact archive partition {partition_id} generation {partition_generation} cannot transition from {from} to {to}"
+    )]
+    FactArchiveInvalidTransition {
+        partition_id: String,
+        partition_generation: u64,
+        from: &'static str,
+        to: &'static str,
+    },
+    #[error(
+        "fact archive partition {partition_id} generation {partition_generation} is not open for hot writes (state {state})"
+    )]
+    FactArchivePartitionClosed {
+        partition_id: String,
+        partition_generation: u64,
+        state: &'static str,
+    },
+    #[error("fact archive integrity verification failed: {detail}")]
+    FactArchiveIntegrityError { detail: String },
+    #[error(
+        "fact archive permanent index incomplete for partition {partition_id} generation {partition_generation}: expected {expected_rows}, indexed {indexed_rows}"
+    )]
+    FactArchiveIndexMissing {
+        partition_id: String,
+        partition_generation: u64,
+        expected_rows: u64,
+        indexed_rows: u64,
+    },
+    #[error(
+        "fact archive physical detach blocked for partition {partition_id} generation {partition_generation}: {reason}"
+    )]
+    FactArchiveDetachBlocked {
+        partition_id: String,
+        partition_generation: u64,
+        reason: &'static str,
     },
     #[error("queued snapshot {record:?} must not carry an expected revision")]
     QueuedSnapshotRequiresUnconditionalWrite { record: RecordKey },

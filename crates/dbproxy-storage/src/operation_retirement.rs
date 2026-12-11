@@ -127,6 +127,10 @@ mod tests {
             "TTL retirement must exclude active producer stream results"
         );
         assert!(
+            sql.contains("dbproxy_fact_archive_index"),
+            "TTL retirement must exclude claims referenced by the permanent fact archive index"
+        );
+        assert!(
             sql.contains("claimed_at <"),
             "age must use the server-side claim time"
         );
@@ -151,6 +155,10 @@ mod tests {
         assert!(
             sql.contains("claim.operation_id NOT LIKE 'tz:ps:v1:%'"),
             "retired marker purge must exclude reserved producer watermark namespace"
+        );
+        assert!(
+            sql.contains("dbproxy_fact_archive_index"),
+            "retired marker purge must preserve claims referenced by the permanent fact archive index"
         );
         assert!(
             sql.contains("retired_at <"),

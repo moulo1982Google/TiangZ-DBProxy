@@ -43,6 +43,20 @@ const PRIMARY_KEYS: &[(&str, &[&str])] = &[
         "dbproxy_producer_results",
         &["tenant_id", "producer_id", "epoch", "seq"],
     ),
+    (
+        "dbproxy_fact_archive_partitions",
+        &["partition_id", "partition_generation"],
+    ),
+    ("dbproxy_fact_archive_index", &["namespace", "record_key"]),
+    (
+        "dbproxy_append_fact_hot_entries",
+        &[
+            "partition_id",
+            "partition_generation",
+            "namespace",
+            "record_key",
+        ],
+    ),
 ];
 
 // 名称属于迁移契约；主键名称由 PG 决定，只校验结构。
@@ -191,6 +205,41 @@ const SECONDARY: &[RequiredIndex] = &[
         "dbproxy_producer_results",
         "dbproxy_producer_results_purge_scan",
         &["created_at", "tenant_id", "producer_id", "epoch", "seq"],
+        "",
+    ),
+    index(
+        "dbproxy_fact_archive_partitions",
+        "dbproxy_fact_archive_partitions_state",
+        &["state", "partition_id", "partition_generation"],
+        "",
+    ),
+    index(
+        "dbproxy_fact_archive_index",
+        "dbproxy_fact_archive_index_operation",
+        &["operation_id"],
+        "",
+    ),
+    index(
+        "dbproxy_fact_archive_index",
+        "dbproxy_fact_archive_index_partition",
+        &[
+            "partition_id",
+            "partition_generation",
+            "namespace",
+            "record_key",
+        ],
+        "",
+    ),
+    index(
+        "dbproxy_append_fact_hot_entries",
+        "dbproxy_append_fact_hot_entries_operation",
+        &["operation_id"],
+        "",
+    ),
+    index(
+        "dbproxy_append_fact_hot_entries",
+        "dbproxy_append_fact_hot_entries_key",
+        &["namespace", "record_key"],
         "",
     ),
 ];

@@ -38,8 +38,12 @@ use tracing::Instrument;
 mod backlog;
 mod cache_ack;
 pub use cache_ack::CacheRepairAcknowledgements;
+pub use fact_archive::{ColdArtifactLocations, FactColdStore, LocalFileColdStore};
+pub use fact_archive_memory::InMemoryFactArchiveStore;
 mod cache_repair;
 pub mod capacity;
+mod fact_archive;
+mod fact_archive_memory;
 mod latency;
 mod postgres_diagnostics;
 mod postgres_read_pool;
@@ -1892,6 +1896,13 @@ impl PostgresSnapshotStore {
             18,
             "producer-watermarks",
             include_str!("../migrations/018_producer_watermarks.sql"),
+        )
+        .await?;
+        apply_schema_migration(
+            &transaction,
+            19,
+            "immutable-fact-archive",
+            include_str!("../migrations/019_immutable_fact_archive.sql"),
         )
         .await?;
         schema_indexes::validate(&transaction).await?;

@@ -40,7 +40,7 @@ use thiserror::Error;
 use tiangz_dbproxy_core::CommitEffects;
 use tiangz_dbproxy_core::{
     AdvanceProducerWatermarkRequest, AsyncMultiRecordTransactionStore, AsyncSnapshotStore,
-    AsyncTradeStore, AsyncTransactionalStore, GetProducerStreamResultRequest,
+    AsyncTradeStore, AsyncTransactionalStore, FactArchiveStats, GetProducerStreamResultRequest,
     MultiRecordTransactionalWrite, MultiRecordTransactionalWriteOutcome, OpenProducerStreamRequest,
     PRODUCER_WATERMARK_CAPABILITY, ProducerEpochSealOutcome, ProducerMultiTransactionOutcome,
     ProducerMultiTransactionalWrite, ProducerStreamResultRecord, ProducerStreamState,
@@ -303,6 +303,9 @@ pub trait DbProxyBackend: Send + Sync + 'static {
     }
     async fn producer_watermark_stats(&self) -> Result<ProducerWatermarkStats, BackendError> {
         Ok(ProducerWatermarkStats::default())
+    }
+    async fn fact_archive_stats(&self) -> Result<FactArchiveStats, BackendError> {
+        Ok(FactArchiveStats::default())
     }
 }
 
@@ -1176,6 +1179,10 @@ impl DbProxyBackend for StorageBackend {
     async fn producer_watermark_stats(&self) -> Result<ProducerWatermarkStats, BackendError> {
         Ok(self.receipt_cleanup.producer_watermark_stats().await?)
     }
+
+    async fn fact_archive_stats(&self) -> Result<FactArchiveStats, BackendError> {
+        Ok(self.receipt_cleanup.fact_archive_stats().await?)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1557,6 +1564,12 @@ pub async fn run_storage_metrics_poller(
                     Err(error) => {
                         tracing::warn!(%error, "failed to sample producer watermark metrics")
                     }
+                }
+            }
+            match backend.fact_archive_stats().await {
+                Ok(stats) => metrics.fact_archive_stats_updated(stats),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to sample fact archive metrics")
                 }
             }
         }
@@ -3733,7 +3746,16 @@ impl RpcFailure {
             | StoreError::QueuedSnapshotRequiresUnconditionalWrite { .. }
             | StoreError::ReservedOperationIdNamespace { .. }
             | StoreError::ProducerStreamNotFound { .. }
-            | StoreError::ProducerEnforcementDowngrade { .. } => Self::invalid(error.to_string()),
+            | StoreError::ProducerEnforcementDowngrade { .. }
+            | StoreError::FactArchivePartitionNotFound { .. }
+            | StoreError::FactArchiveInvalidTransition { .. }
+            | StoreError::FactArchivePartitionClosed { .. }
+            | StoreError::FactArchiveDetachBlocked { .. } => Self::invalid(error.to_string()),
+            StoreError::FactArchiveIntegrityError { .. }
+            | StoreError::FactArchiveIndexMissing { .. } => {
+                tracing::error!(%error, "DBProxy fact archive integrity or index check failed");
+                Self::internal("fact archive integrity verification failed")
+            }
             StoreError::ProducerOwnerEpochStale { .. } => Self {
                 code: wire::ErrorCode::ProducerFenced,
                 public_message: error.to_string(),

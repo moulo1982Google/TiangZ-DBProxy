@@ -311,6 +311,11 @@ pub struct DbProxyMetrics {
     producer_result_purge_batches: AtomicU64,
     producer_result_purge_deleted: AtomicU64,
     producer_result_purge_failures: AtomicU64,
+    fact_archive_verified_cold_partitions: AtomicU64,
+    fact_archive_detached_cold_partitions: AtomicU64,
+    fact_archive_hot_table_bytes: AtomicU64,
+    fact_archive_hot_index_bytes: AtomicU64,
+    fact_archive_cold_copy_bytes: AtomicU64,
     backlog_committed: AtomicU64,
     backlog_quarantined_polls: AtomicU64,
     backlog_quarantined_items: AtomicU64,
@@ -397,6 +402,11 @@ impl Default for DbProxyMetrics {
             producer_result_purge_batches: AtomicU64::new(0),
             producer_result_purge_deleted: AtomicU64::new(0),
             producer_result_purge_failures: AtomicU64::new(0),
+            fact_archive_verified_cold_partitions: AtomicU64::new(0),
+            fact_archive_detached_cold_partitions: AtomicU64::new(0),
+            fact_archive_hot_table_bytes: AtomicU64::new(0),
+            fact_archive_hot_index_bytes: AtomicU64::new(0),
+            fact_archive_cold_copy_bytes: AtomicU64::new(0),
             backlog_committed: AtomicU64::new(0),
             backlog_quarantined_polls: AtomicU64::new(0),
             backlog_quarantined_items: AtomicU64::new(0),
@@ -513,6 +523,21 @@ impl DbProxyMetrics {
             .store(stats.purgeable_results, Ordering::Relaxed);
         self.producer_max_watermark_stall_ms
             .store(stats.max_watermark_stall_ms, Ordering::Relaxed);
+    }
+
+    /// 更新不可变事实冷热归档的低基数聚合指标（严禁分区 ID 或记录键标签）。
+    /// Updates low-cardinality aggregate immutable fact archive gauges (never per-partition labels).
+    pub fn fact_archive_stats_updated(&self, stats: tiangz_dbproxy_core::FactArchiveStats) {
+        self.fact_archive_verified_cold_partitions
+            .store(stats.verified_cold_partitions, Ordering::Relaxed);
+        self.fact_archive_detached_cold_partitions
+            .store(stats.detached_cold_partitions, Ordering::Relaxed);
+        self.fact_archive_hot_table_bytes
+            .store(stats.hot_table_bytes, Ordering::Relaxed);
+        self.fact_archive_hot_index_bytes
+            .store(stats.hot_index_bytes, Ordering::Relaxed);
+        self.fact_archive_cold_copy_bytes
+            .store(stats.cold_copy_bytes, Ordering::Relaxed);
     }
 
     /// 记录一批已退休生产者回执清理结果；None 表示失败。
@@ -1451,6 +1476,41 @@ impl DbProxyMetrics {
             "Retired producer result purge batch failures",
             "counter",
             &self.producer_result_purge_failures,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_fact_archive_verified_cold_partitions",
+            "Verified cold archive partitions (verified and detached)",
+            "gauge",
+            &self.fact_archive_verified_cold_partitions,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_fact_archive_detached_cold_partitions",
+            "Detached cold archive partitions whose hot copies have been released",
+            "gauge",
+            &self.fact_archive_detached_cold_partitions,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_fact_archive_hot_table_bytes",
+            "Physical hot table bytes occupied by archive-managed append facts",
+            "gauge",
+            &self.fact_archive_hot_table_bytes,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_fact_archive_hot_index_bytes",
+            "Physical hot index bytes occupied by archive-managed append facts and permanent index",
+            "gauge",
+            &self.fact_archive_hot_index_bytes,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_fact_archive_cold_copy_bytes",
+            "Cold archive copy bytes stored outside the hot database",
+            "gauge",
+            &self.fact_archive_cold_copy_bytes,
         );
         metric_header(
             &mut output,
@@ -2416,4 +2476,25 @@ fn operation_marker_purge_metrics_distinguish_deleted_empty_and_failed_batches()
     assert!(text.contains("dbproxy_operation_marker_purge_batches_total 3"));
     assert!(text.contains("dbproxy_operation_marker_purge_deleted_total 500"));
     assert!(text.contains("dbproxy_operation_marker_purge_failures_total 1"));
+}
+
+#[cfg(test)]
+#[test]
+fn fact_archive_metrics_expose_low_cardinality_storage_gauges() {
+    let metrics = DbProxyMetrics::default();
+    metrics.fact_archive_stats_updated(tiangz_dbproxy_core::FactArchiveStats {
+        verified_cold_partitions: 3,
+        detached_cold_partitions: 2,
+        hot_table_bytes: 16_384,
+        hot_index_bytes: 8_192,
+        cold_copy_bytes: 65_536,
+    });
+    let text = metrics.prometheus("postgresRedis");
+    assert!(text.contains("dbproxy_fact_archive_verified_cold_partitions 3\n"));
+    assert!(text.contains("dbproxy_fact_archive_detached_cold_partitions 2\n"));
+    assert!(text.contains("dbproxy_fact_archive_hot_table_bytes 16384\n"));
+    assert!(text.contains("dbproxy_fact_archive_hot_index_bytes 8192\n"));
+    assert!(text.contains("dbproxy_fact_archive_cold_copy_bytes 65536\n"));
+    assert!(!text.contains("partition_id="));
+    assert!(!text.contains("record_key="));
 }

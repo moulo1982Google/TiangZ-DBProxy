@@ -1370,6 +1370,7 @@ mod tests {
         assert!(sql.contains("DELETE FROM dbproxy_operation_claims"));
         assert!(sql.contains("AND NOT EXISTS ("));
         assert!(sql.contains("FROM dbproxy_producer_results AS rem"));
+        assert!(sql.contains("FROM dbproxy_fact_archive_index AS fact_index"));
         assert!(!sql.contains("observed_retired_through"));
         assert!(!sql.contains("updated_at_unix_ms"));
     }

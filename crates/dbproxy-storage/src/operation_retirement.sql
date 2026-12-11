@@ -18,6 +18,11 @@ WITH due AS MATERIALIZED (
           SELECT 1 FROM dbproxy_producer_results AS producer_result
           WHERE producer_result.operation_id = claim.operation_id
       )
+      -- Operations referenced by the permanent cross-tier fact archive index must never retire.
+      AND NOT EXISTS (
+          SELECT 1 FROM dbproxy_fact_archive_index AS fact_index
+          WHERE fact_index.operation_id = claim.operation_id
+      )
     ORDER BY claim.claimed_at, claim.operation_id
     -- A commit replaying this operation holds FOR SHARE on its claim; skip it and retire later.
     FOR UPDATE SKIP LOCKED

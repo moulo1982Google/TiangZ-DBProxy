@@ -63,6 +63,21 @@ const TABLES: &[(&str, &str, Option<&str>)] = &[
         Some("created_at"),
     ),
     (
+        "dbproxy_fact_archive_partitions",
+        "fact_archive_metadata",
+        Some("created_at"),
+    ),
+    (
+        "dbproxy_fact_archive_index",
+        "fact_archive_index",
+        Some("created_at"),
+    ),
+    (
+        "dbproxy_append_fact_hot_entries",
+        "append_fact_hot_partition",
+        None,
+    ),
+    (
         "dbproxy_schema_migrations",
         "schema_metadata",
         Some("applied_at"),

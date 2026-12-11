@@ -38,5 +38,11 @@ WITH due AS MATERIALIZED (
                   AND due.seq = rem.seq
             )
       )
+      -- 永久跨冷热事实索引引用的操作号不得删除，防止破坏外键约束。
+      AND NOT EXISTS (
+          SELECT 1
+          FROM dbproxy_fact_archive_index AS fact_index
+          WHERE fact_index.operation_id = claim.operation_id
+      )
 )
 SELECT COUNT(*)::BIGINT FROM deleted_results
