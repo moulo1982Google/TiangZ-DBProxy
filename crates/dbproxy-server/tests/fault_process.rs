@@ -299,8 +299,8 @@ async fn schema_catalog(sql: &tokio_postgres::Client) -> serde_json::Value {
         "SELECT count(*) FROM pg_inherits WHERE inhparent='dbproxy_snapshots'::regclass",
     )
     .await;
-    assert_eq!(migrations.len(), 15);
-    assert_eq!(primary, 18);
+    assert_eq!(migrations.len(), 20);
+    assert_eq!(primary, 28);
     assert_eq!(partitions, 32);
     serde_json::json!({"migrations":migrations,"indexes":indexes,"primary_keys":primary,"partitions":partitions})
 }
@@ -575,7 +575,7 @@ async fn a01_empty_database_and_restarts_preserve_schema_and_business() {
         drop(client_a);
         drop(server);
     }
-    let result = serde_json::json!({"run":env.run_id,"starts":3,"primary_keys":18,"partitions":32,"migration_rows":15,"catalog_unchanged":true,"business_revision":1});
+    let result = serde_json::json!({"run":env.run_id,"starts":3,"primary_keys":28,"partitions":32,"migration_rows":20,"catalog_unchanged":true,"business_revision":1});
     std::fs::write(
         dir.join("result.json"),
         serde_json::to_vec_pretty(&result).unwrap(),

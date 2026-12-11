@@ -48,7 +48,7 @@ async fn postgres_capacity_is_read_only_partition_aware_and_bounded() {
         .await
         .unwrap();
     assert!(snapshot.read_only);
-    assert_eq!(snapshot.tables.len(), 18);
+    assert_eq!(snapshot.tables.len(), TABLES.len());
     assert!(snapshot.tables.iter().all(|t| t.status == "measured"));
     let snapshots = table(&snapshot, "dbproxy_snapshots");
     assert_eq!(snapshots.physical_relations, 32);
