@@ -6,7 +6,7 @@
 
 | 日期 | 文档 | 主题与摘要 |
 | --- | --- | --- |
-| 2026-12-11 | [acceptance-v0.8-postgres-20261211.md](acceptance-v0.8-postgres-20261211.md) | v0.8 真实 PostgreSQL 18.6 验收报告（Wave R1-B：水位线/租约/归档/索引 14/14 用例与 P1-B1 负向证伪） |
+| 2026-12-11 | [acceptance-v0.8-postgres-20261211.md](acceptance-v0.8-postgres-20261211.md) | v0.8 真实 PostgreSQL 18.6 验收报告（冻结提交 `2fc9bad`、`v08_pg_accept_20261211_final`：水位线/租约/归档/索引 15/15 用例与 `P1-N1`/`P1-B1` 两项负向 SQL 证伪） |
 
 ## 2026-10：回执退休负载对照与云上 24h 故障长稳
 

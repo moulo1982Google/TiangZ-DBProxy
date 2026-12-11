@@ -4,7 +4,7 @@
 
 ## 归档与发布说明目录
 
-- [版本发布说明（docs/releases）](releases/README.md) — `v0.7.0-rc1` 至 `v0.7.8` 全部正式/候选发布记录
+- [版本发布说明（docs/releases）](releases/README.md) — `v0.7.0-rc1` 至 `v0.8.0` 全部正式/候选发布记录
 - [验收、长稳与诊断报告（docs/acceptance）](acceptance/README.md) — 按日期与主题整理的真实 PostgreSQL/Redis 验收、故障长稳、索引验证与复现记录（含 [v0.8 真实 PostgreSQL 18.6 验收报告](acceptance/acceptance-v0.8-postgres-20261211.md)）
 - [历史与已替代文档（docs/history）](history/README.md) — README 历史进度流水、早期路线图与已被新契约替代的方案记录
 
