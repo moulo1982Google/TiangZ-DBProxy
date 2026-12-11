@@ -61,6 +61,6 @@ v2计数会话 **7599.978ms**，最慢SQL分项 **2066.019ms**，同一快照及
 
 24小时完整报告42,756,991字节，源字节下载/复核，progress/intervals各17276、samples2942、faults/schedule120、generations26。实际尺寸和增长数组落在修正后的40.89MiB内存夹具覆盖范围内，但最终资格来自本轮真实运行与独审。
 
-本机入口为相邻engine `temp/v0.7-cloud-audit-r7-20261005/`：`qualified-1440-verified.json`、`qualified-1440m/report.json`、六份关键独审结果及`downloaded-manifest.json`、`completed-1440-intervals.raw.json`；各完整raw日志、资源/SQL/期限观测、AOF见证与SQLite证据继续保存在云端原目录。历史过程见[故障长稳记录](cloud-fault-soak-2026-10-02.md)，报告/夹具内存教训见相邻engine[控制内存专题](../../TiangZ-0.7/docs/design/v0.7-soak-control-memory.md)。
+本机入口为相邻engine `temp/v0.7-cloud-audit-r7-20261005/`：`qualified-1440-verified.json`、`qualified-1440m/report.json`、六份关键独审结果及`downloaded-manifest.json`、`completed-1440-intervals.raw.json`；各完整raw日志、资源/SQL/期限观测、AOF见证与SQLite证据继续保存在云端原目录。历史过程见[故障长稳记录](cloud-fault-soak-2026-10-02.md)，报告/夹具内存教训见主仓库[控制内存专题](https://github.com/moulo1982Google/TiangZ/blob/v0.7.15/docs/design/v0.7-soak-control-memory.md)。
 
 实际controller、两DP节点MainPID零且正常退出，三个本轮容器停止/退出零，测试资源和数据卷身份重新核验；云端guard timer停止，本机R7的30分钟探测Disabled。没有启动7日长稳，未修改旧失败、移动历史tag、push或发布。发行材料须继续绑定准确产品/依赖/包身份，旧RC套件不能自动继承这份资格。

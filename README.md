@@ -9,11 +9,9 @@
 [![tag](https://img.shields.io/github/v/tag/moulo1982Google/TiangZ-DBProxy?label=tag&sort=semver)](https://github.com/moulo1982Google/TiangZ-DBProxy/tags)
 [![license](https://img.shields.io/github/license/moulo1982Google/TiangZ-DBProxy?label=license)](LICENSE)
 
-当前版本为 `0.7.8`（正式版），服务与 Rust/TypeScript SDK 使用相同版本；相对 0.7.7 仅更新 `Cargo.lock` 中的 `serde_json` 至 `1.0.157` 以修复安全公告（见 [RELEASE-v0.7.8.md](RELEASE-v0.7.8.md)），代码、协议与迁移不变；0.7.7 相对 0.7.6 收口全仓审计 P0/P1/P2 修复与多轮复审改动（见 [RELEASE-v0.7.7.md](RELEASE-v0.7.7.md)），协议与迁移不变；0.7.6 相对 0.7.5 新增退休标记的第二级保留期与迁移 017（见 [RELEASE-v0.7.6.md](RELEASE-v0.7.6.md)），协议与 SDK 不变；0.7.5 相对 0.7.4 修复缓存修复队列死锁与重复请求比对的排序规则（见 [RELEASE-v0.7.5.md](RELEASE-v0.7.5.md)），协议、SDK 与迁移不变；0.7.4 相对 0.7.3 新增崩溃诊断（默认关闭，见 [崩溃诊断](docs/crash-diagnostics.md)），协议、SDK 与迁移不变；0.7.3 相对 0.7.2 新增多记录事务回执退休、迁移 016 与错误码 `OPERATION_EXPIRED`（协议指纹改变，服务端仍接受 0.7.0–0.7.2 客户端）；0.7.1 引入迁移 013–015。此前候选（0.7.0-rc.2、v0.7.0-rc1、v0.7.0-rc2）的标签与验收历史保留在下文。0.7 的预算、租户与容量/恢复改进见现有专题。
+当前正式发布版本为 `0.7.8`，服务与 Rust/TypeScript SDK 使用相同版本；相对 0.7.7 仅更新 `Cargo.lock` 中的 `serde_json` 至 `1.0.157` 以修复安全公告（见 [RELEASE-v0.7.8.md](RELEASE-v0.7.8.md)），代码、协议与迁移不变；0.7.7 相对 0.7.6 收口全仓审计 P0/P1/P2 修复与多轮复审改动（见 [RELEASE-v0.7.7.md](RELEASE-v0.7.7.md)），协议与迁移不变；0.7.6 相对 0.7.5 新增退休标记的第二级保留期与迁移 017（见 [RELEASE-v0.7.6.md](RELEASE-v0.7.6.md)），协议与 SDK 不变；0.7.5 相对 0.7.4 修复缓存修复队列死锁与重复请求比对的排序规则（见 [RELEASE-v0.7.5.md](RELEASE-v0.7.5.md)），协议、SDK 与迁移不变；0.7.4 相对 0.7.3 新增崩溃诊断（默认关闭，见 [崩溃诊断](docs/crash-diagnostics.md)），协议、SDK 与迁移不变；0.7.3 相对 0.7.2 新增多记录事务回执退休、迁移 016 与错误码 `OPERATION_EXPIRED`（协议指纹改变，服务端仍接受 0.7.0–0.7.2 客户端）；0.7.1 引入迁移 013–015。
 
-> 验收进度请先读[当前剩余清单（2026-09-29）](docs/acceptance-remaining-20260929.md)，历史证据见[索引与验收交接](docs/handoff-index-acceptance-20260922.md)。两小时测试及多项补测已完成；综合验收仍有缺口，不能把历史交接的未完成状态当作当前结论。
-
-更早的验收流水与 0.7 开发期的专题说明已原样移到 [docs/readme-history.md](docs/readme-history.md)。
+当前 `main` 开发分支在 `0.7.8` 之上已合入 `v0.8` 演进能力：生产者幂等回执水位线（`producer_watermark_v1`、迁移 `018`、`stream_era` 回退隔离与按代封口记录）、不可变追加事实冷热归档存储层（迁移 `019`）与跨机器租约控制面及同事务写入凭证校验（`lease_fencing_v1`、迁移 `020`、独立 `tiangz-lease-authority` 二进制与 `dbproxy_lease_requests` 有界清理）。协议、迁移回退限制、独立控制面运维与真实 PostgreSQL 18.6 验收分别见 [网络协议说明](docs/network-protocol.md)、[迁移 018–020 与回退限制](docs/migrations-and-downgrade.md)、[LeaseAuthority 运维指南](docs/lease-authority-ops.md) 与 [v0.8 PostgreSQL 18.6 验收报告](docs/acceptance-v0.8-postgres-20261211.md)。更早的 `v0.6.x` 发布摘要、验收流水与 0.7 开发期专题说明已整理到 [docs/readme-history.md](docs/readme-history.md)。
 
 TiangZ DBProxy 是独立的 Rust 持久化服务项目。
 
@@ -31,14 +29,11 @@ DBProxy 不依赖 TiangZ Runtime，也不包含任何游戏玩法。TiangZ 只�
 
 ## 当前状态
 
-`v0.6.2` 是当前版本（2026-09-21 发布）。`v0.6.0` 起为同一轮能力；`v0.6.1` 补回停机完成日志 `TiangZ DBProxy stopped`；`v0.6.2` 修好标签验收里故障矩阵缺少缓存 Redis 的问题，并把版本号对齐为 0.6.2。它在已有快照、关键事务、多 Endpoint 和跨记录原子事务之上，增加持久缓存修复队列、AOF 确认与重连、交易托管状态机、不可变账本、PostgreSQL Outbox 和权威快照 HASH 分区：
+核心组件与持久化能力如下（较早的 `v0.6.x` 发布明细与 0.7 开发期流水已移至 [docs/readme-history.md](docs/readme-history.md)；历史验收进度见 [当前剩余清单（2026-09-29）](docs/acceptance-remaining-20260929.md) 与 [索引与验收交接](docs/handoff-index-acceptance-20260922.md)）：
 
-本次发布另外包含入队与连接层改动，协议格式不变，新旧客户端与服务端互相兼容：
-
-- 入队组提交：同一时刻到达的入队合并为一次脚本写入和一次确认，带排队上限4096与2秒排队期限，过载时快速返回可重试错误。
-- 入队确认档位 `backlog.enqueueAck`：`aof`（默认，等本地AOF落盘）或 `memory`（写入Redis内存即确认，Redis崩溃可能丢约1秒已确认入队）。整个部署统一生效。
-- 同一连接多请求在途：`server.maxInFlightPerConnection`（默认64）限制每条连接并发处理的请求；同一连接上共享RecordKey、operation ID或trade ID的请求按到达顺序执行，其余并发，响应按`rpc_id`对应。
-- 排队写落库防护序号：入队分配严格递增序号，落库只有序号更大才覆盖，迟到的旧值不再回写；配套迁移12给快照表加 `queued_sequence`。租约时间改用Redis `TIME`，落库事务带10秒语句超时。
+- 生产者幂等回执水位线（`producer_watermark_v1`）：按 `(tenant_id, producer_id, epoch, seq)` 唯一映射保留前缀 `tz:ps:v1:`，`dbproxy_producer_sealed_epochs` 按代记录 `last_seq`，`dbproxy_producer_authorities.stream_era` 与 `RotateProducerStreamEra` 提供回退隔离，后台分批清扫合格回执且支持 `storage.producerWatermarkEnabled` / `storage.producerWatermarkPurgeEnabled` 开关
+- 跨机器租约控制面与同事务写入凭证（`lease_fencing_v1`）：支持两段式 `pending → active` 租约、受保护写同事务 `LeaseFenceToken` 校验、只读/失主 fail-closed、`RotateLeaseAuthorityEra`、`dbproxy_lease_requests` 有界清理（`storage.leaseRequestRetentionSecs` 等）以及独立纯 PostgreSQL 二进制 `tiangz-lease-authority`，见 [LeaseAuthority 运维指南](docs/lease-authority-ops.md)
+- 不可变追加事实冷热归档存储引擎（迁移 `019`）：在 `PostgresSnapshotStore` 存储 API 层提供跨冷热永久唯一索引、五阶段状态机（`open → sealed → copied → verified → detached`）与受控摘除触发器；切换顺序与后续 RPC/CLI 规划见 [迁移 018–020 与回退限制](docs/migrations-and-downgrade.md)
 
 - `RecordKey`：`namespace + key`
 - `Revision`：由 DBProxy 生成的单调版本号
@@ -208,7 +203,7 @@ powershell -ExecutionPolicy Bypass -File tools/network_smoke.ps1
 
 2026-09-22 Outbox 后续：已采用少量候选优先、按组查找兜底的领取查询，无新增表或索引；九种积压分布和顺序并发通过实测，成本及剩余限制见[Outbox 查询验证](docs/outbox-hybrid-validation-20260922.md)。普通回执保留已通过迁移 015 和独立后台任务实现；2026-09-23 起保留期可配置（`storage.receiptRetentionHours`，默认 24 小时、下限 1 小时），旧回执从升级起再保留一个保留期，见[清理与重试边界](docs/record-deletion-and-receipt-retention.md)。
 
-全库索引清单与首批修复见[索引审查](docs/database-index-audit-20260922.md)和[实际验证](docs/database-index-validation-20260922.md)。正常启动会检查 18 张表与 32 个快照分区的关键索引；已有库也会检查，不只看迁移版本。只读巡检使用已配置的 `DBPROXY_POSTGRES_URL`：
+全库索引清单与首批修复见[索引审查](docs/database-index-audit-20260922.md)和[实际验证](docs/database-index-validation-20260922.md)。正常启动会检查 **28 张表主键、29 项辅助/唯一索引与 32 个快照分区主键**（包含迁移 `018`–`020` 新增表与索引，详见 [迁移 018–020 与回退限制](docs/migrations-and-downgrade.md)）；已有库也会检查，不只看迁移版本。只读巡检使用已配置的 `DBPROXY_POSTGRES_URL`：
 
 ```powershell
 cargo run -p tiangz-dbproxy-storage --example check_schema_indexes --locked
@@ -276,28 +271,41 @@ const snapshot = await client.Load({ namespace: "player", key: "1001" });
 
 ## 网络边界
 
-当前 v2 协议提供十四类 RPC（包含通用 `CommitRecords`）：
+当前 v2 协议提供**二十七类 RPC**（14 类基础快照/事务/交易 RPC、7 类 `producer_watermark_v1` 生产者水位线 RPC 与 6 类 `lease_fencing_v1` 租约权威 RPC，对应 `dbproxy.proto` oneof `10`–`36`）：
 
 ```text
-LoadSnapshot       读取已提交权威快照
-LoadMultiSnapshot  按请求顺序批量读取最多64条权威快照，缺失记录保留空位
-SaveSnapshot       同步写 PostgreSQL，再刷新 Redis；成功才表示本次提交完成
-SaveMultiSnapshot  最多64条普通快照按shard并行，逐记录返回revision或错误，不提供原子性
-EnqueueSnapshot    写入 Redis AOF backlog；成功只表示已可靠接收，不表示 PostgreSQL 已落库
-EnqueueMultiSnapshot 最多64条普通快照一次写入Redis backlog，禁止携带expectedRevision
-ApplyTransaction   提交单记录关键事务并保存原始业务结果
-LoadTransaction    按operationId与RecordKey读取已提交事务回执
-ApplyMultiTransaction  在一个 PostgreSQL 事务中原子提交多条记录
-LoadMultiTransaction   按operationId和记录集合读取跨记录事务回执
-CommitRecords          原子提交多记录快照、不可变追加事实、Outbox和业务回执
-ApplyTradeTransaction  原子提交交易状态、多记录、账本、Outbox和回执
-LoadTrade              读取交易当前版本、状态和不透明Payload
-LoadTradeTransaction   按operationId和tradeId读取已提交交易回执
+LoadSnapshot                   读取已提交权威快照
+LoadMultiSnapshot              按请求顺序批量读取最多64条权威快照，缺失记录保留空位
+SaveSnapshot                   同步写 PostgreSQL（可选 lease_fences），再刷新 Redis；成功才表示本次提交完成
+SaveMultiSnapshot              最多64条普通快照按shard并行（可选 lease_fences），逐记录返回revision或错误，不提供原子性
+EnqueueSnapshot                写入 Redis AOF backlog；成功只表示已可靠接收，不表示 PostgreSQL 已落库
+EnqueueMultiSnapshot           最多64条普通快照一次写入Redis backlog，禁止携带expectedRevision
+ApplyTransaction               提交单记录关键事务并保存原始业务结果（可选 lease_fences）
+LoadTransaction                按operationId与RecordKey读取已提交事务回执
+ApplyMultiTransaction          在一个 PostgreSQL 事务中原子提交多条记录（可选 lease_fences）
+LoadMultiTransaction           按operationId和记录集合读取旧多记录事务回执（不查生产者流回执）
+CommitRecords                  原子提交多记录快照、不可变追加事实、Outbox和业务回执（可选 lease_fences）
+ApplyTradeTransaction          原子提交交易状态、多记录、账本、Outbox和回执
+LoadTrade                      读取交易当前版本、状态和不透明Payload
+LoadTradeTransaction           按operationId和tradeId读取已提交交易回执
+OpenProducerStream             打开/接管生产者流，校验 stream_era 与 owner_epoch
+WriteProducerMultiTransaction  在生产者水位线流内提交多记录原子事务（可选 lease_fences）
+GetProducerStreamResult        按 (producerId, epoch, seq) 查询生产者流回执
+SkipProducerStreamSeq          显式将缺号 seq 占为 SKIPPED 终态
+AdvanceProducerWatermark       核对连续终态前缀后以 CAS 推进 retired_through 水位线
+SealProducerEpoch              封存当前代次并持久化每代 last_seq 到 dbproxy_producer_sealed_epochs
+RotateProducerStreamEra        数据库回档后递增租户 stream_era 隔离旧写入方
+AcquireLease                   两段式租约第一阶段：递增资源 epoch 并置为 pending
+ActivateLease                  两段式租约第二阶段：同代次条件切换 pending -> active
+RenewLease                     校验所有者与代次后按权威时钟续租
+ReleaseLease                   校验所有者与代次后释放租约，保留最后 epoch
+GetLease                       读取资源当前租约及权威 era/writable/clock
+RotateLeaseAuthorityEra        备份恢复后递增租户 authority_era 使全部既有租约失效
 ```
 
-每条连接先校验`protocol_version + protocol_fingerprint + auth_token`，之后才允许 RPC。帧使用大端四字节长度前缀，默认上限 8 MiB。一条连接可同时有多个在途请求（服务端`server.maxInFlightPerConnection`、客户端`max_in_flight`，默认均为64），同一连接上涉及同一记录、操作或交易的请求按到达顺序执行，其余并发，见[网络协议](docs/network-protocol.md#连接并发和-endpoint)；`DbProxyClientPool::connect`保持读写共享连接的兼容行为，`connect_split`可把读写分到独立连接组，避免慢写和 AOF ACK 阻塞读连接。两种模式都按`RecordKey`或 operation ID 稳定路由。服务端存储连接也按相同原则分片，避免所有玩家共享一个事务锁。
+每条连接先校验`protocol_version + protocol_fingerprint + auth_token`及可选`capabilities` / `required_capabilities`（能力名称为 `producer_watermark_v1`、`lease_fencing_v1`），之后才允许 RPC。帧使用大端四字节长度前缀，默认上限 8 MiB。一条连接可同时有多个在途请求（服务端`server.maxInFlightPerConnection`、客户端`max_in_flight`，默认均为64），同一连接上涉及同一记录、操作或交易的请求按到达顺序执行，其余并发，见[网络协议](docs/network-protocol.md#连接并发和-endpoint)；`DbProxyClientPool::connect`保持读写共享连接的兼容行为，`connect_split`可把读写分到独立连接组，避免慢写和 AOF ACK 阻塞读连接。两种模式都按`RecordKey`或 operation ID 稳定路由。服务端存储连接也按相同原则分片，避免所有玩家共享一个事务锁。
 
-详细错误码、ACK语义、Endpoint故障切换和跨记录限制见[网络协议说明](docs/network-protocol.md)。
+详细错误码、能力协商、ACK语义、Endpoint故障切换和跨记录限制见[网络协议说明](docs/network-protocol.md)；数据库迁移 `018`–`020` 与回退限制见[迁移 018–020 与回退限制](docs/migrations-and-downgrade.md)；独立租约控制面见[LeaseAuthority 运维指南](docs/lease-authority-ops.md)。
 
 `SnapshotFlushQueue`是 DBProxy 进程内的协调器；`RedisSnapshotBacklog`是独立的 Redis AOF 持久积压区。前者随进程消失，后者只有在入队脚本后通过 `WAITAOF` 才返回成功，DBProxy/Redis 重启后可以重新领取。同一时刻的入队按组提交合并为一次写入和一次 `WAITAOF`，并带排队上限和2秒排队期限，过载时快速返回可重试错误；部署配置`backlog.enqueueAck: "memory"`可改为写入Redis内存即确认（Redis崩溃可能丢约1秒已确认入队，默认`"aof"`），见[架构说明](docs/architecture.md#redis-aof-普通快照-backlog)。两者都只适合等级、任务进度、角色位置等允许小范围回退的数据；关键经济事务必须走 PostgreSQL 事务。AOF 和本地数据卷不等于 Redis 多副本高可用。
 
@@ -305,4 +313,4 @@ LoadTradeTransaction   按operationId和tradeId读取已提交交易回执
 
 Apache-2.0，Copyright 2025-2026 郑昕。
 
-SLG联合验收的辅助程序为`cargo build --bin dbproxy_acceptance_probe`：正式protobuf解码、显式缓存/版本栅栏与原子批量读探针，仅供隔离控制器使用，要求`DBPROXY_ACCEPTANCE_ISOLATED=1`。通过stdin/stdout JSON-lines传输，不输出Hello令牌；缓存修改限SLG/acceptance命名空间，连接目标由隔离控制器分配。它不是运维修复命令，不对业务数据运行。编排、覆盖范围及尚未执行项见[SLG权威读取验收](../TiangZ-Examples/packages/slg/docs/authoritative-read-acceptance.md)。
+SLG联合验收的辅助程序为`cargo build --bin dbproxy_acceptance_probe`：正式protobuf解码、显式缓存/版本栅栏与原子批量读探针，仅供隔离控制器使用，要求`DBPROXY_ACCEPTANCE_ISOLATED=1`。通过stdin/stdout JSON-lines传输，不输出Hello令牌；缓存修改限SLG/acceptance命名空间，连接目标由隔离控制器分配。它不是运维修复命令，不对业务数据运行。编排、覆盖范围及尚未执行项见[SLG权威读取验收](https://github.com/moulo1982Google/TiangZ-Examples/blob/v0.7.3/packages/slg/docs/authoritative-read-acceptance.md)。

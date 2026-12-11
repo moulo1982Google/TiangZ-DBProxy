@@ -443,3 +443,15 @@ cargo test -p tiangz-dbproxy-server --test receipt_cleanup_worker --locked -- --
 ### 标记的上限
 
 0.7.6 之前操作号标记随操作数线性增长、永不删除（每个操作约 175–310 字节，含索引与更新留下的旧行；苟道三国长稳 1000 个机器人约 3.3 GB/天）。第二级保留期之后，操作号表的稳态大小约为“每天操作数 × (回执保留天数 + 标记保留天数) × 每行大小”。
+
+---
+
+## 附录三：v0.8 迁移 018–020、租约与生产者回执清理及回退限制
+
+`v0.8` 演进在迁移 `018`–`020` 中新增了生产者水位线回执、不可变事实归档索引与跨机器租约控制面，其清理规则与既有退休任务的隔离边界如下（完整升级、回退与运维手册见 [迁移 018–020 与回退限制](migrations-and-downgrade.md)）：
+
+- **既有退休 SQL 的排除边界**：`operation_retirement.sql` 与 `operation_claim_purge.sql` 已排除保留前缀 `tz:ps:v1:%`（生产者流操作号）、仍存在于 `dbproxy_producer_results` 的操作号，以及被跨冷热永久索引 `dbproxy_fact_archive_index` 引用的操作号；上述两类操作号不参与按时间 TTL 的多记录事务退休。
+- **生产者水位线回执物理清理**：由 `producer_result_purge.sql` 在独立维护连接上分批清理（默认每批 500 行，`FOR UPDATE OF pr SKIP LOCKED`），只删除 `epoch <= sealed_max_epoch` 或 `epoch = active_epoch AND seq <= retired_through` 的合格回执，受 `storage.producerWatermarkPurgeEnabled`（默认 `true`）控制；关闭开关仅停止物理删除，绝不停止 `OPERATION_EXPIRED` 拒绝。
+- **`dbproxy_lease_requests` 租约回执有界保留清理**：`lease_request_purge.sql` 在独立维护连接上按 `dbproxy_lease_requests_created_at` 索引删除严格早于保留截止点（`created_at < cutoff`）的记录（`FOR UPDATE SKIP LOCKED LIMIT $2`，语句超时 5 秒、锁超时 100 ms）。`dbproxy-server` 配置项为 `storage.leaseRequestPurgeEnabled`（默认 `true`）、`storage.leaseRequestRetentionSecs`（默认 `86400`，范围 `1..=315360000`）、`storage.leaseRequestPurgeBatchSize`（默认 `500`，范围 `1..=10000`）、`storage.leaseRequestPurgeIntervalSecs`（默认 `30`，范围 `1..=86400`）；独立 `tiangz-lease-authority` 二进制使用对应 CLI 参数并共享同一清理任务与 Prometheus 指标（`dbproxy_lease_request_purge_*`）。
+- **禁止直接回退回 `0.7.x`**：迁移 `018`–`020` 无 DOWN 迁移；① 迁移 `019` 的 `dbproxy_fact_archive_index.operation_id` 与 `dbproxy_append_fact_hot_entries.operation_id` 引用 `dbproxy_operation_claims(operation_id)` 且未带 `ON DELETE`，回退到 `0.7.x` 后旧退休 SQL 未排除归档索引会导致整批 `DELETE` 外键失败并持续报错；② 旧 `0.7.x` 退休 SQL 未排除 `tz:ps:v1:%`，回退后会按 TTL 退休生产者 claim，破坏 `claim_operation` 的同 ID 跨种类冲突保护。
+- **事实归档切换与入口状态**：`dbproxy_fact_archive_index` 不检查旧表 `dbproxy_append_records` 同键，切换流量前须先通过 `backfill_legacy_append_records` 完成存量回填与增量追平（`CommitRecords` 接入归档表与归档服务端 RPC / CLI 归入后续里程碑）。

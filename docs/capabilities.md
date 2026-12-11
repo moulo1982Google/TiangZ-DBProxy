@@ -1,6 +1,6 @@
 # TiangZ DBProxy 能力清单
 
-本文面向架构评审、业务接入和技术交流，按当前工作版本 `v0.6.0` 的代码与协议整理 DBProxy 已具备的能力。
+本文面向架构评审、业务接入和技术交流，按当前 `main` 分支（基于正式版 `v0.7.8` 并合入 `v0.8` 演进能力）的代码与协议整理 DBProxy 已具备的能力。
 
 > 口径说明：本文中的“支持”表示协议、服务端、客户端和核心契约已经实现；凡是仍需真实 PostgreSQL/Redis、领域恢复或生产环境验收的部分，会单独标注，不把内存测试等同于生产承诺。
 
@@ -26,9 +26,12 @@ DBProxy 是一个独立的 Rust 持久化服务：它把业务服务提供的**�
 | 交易兼容原语 | 交易状态迁移、多记录 CAS、零和账本、Outbox 和回执原子提交 | 兼容现有 Trade API；新领域优先使用通用提交 |
 | 分层缓存 | 缓存命中、负缓存、过期后 stale-while-revalidate、受限回源和缓存修复 | 缓存故障时继续从 PostgreSQL 读取，不把缓存当最终真相 |
 | Outbox Relay | 事务内记录事件意图，后台按租约、顺序、重试和死信投递到 Redis Stream | 状态提交后发布领域事件，避免“状态成功但事件意图丢失” |
-| 网络与客户端 | Protobuf/TCP v2、协议指纹握手、Rust 异步客户端、连接池、Endpoint 故障切换、TypeScript SDK | Rust、Node/Deno/浏览器宿主或其他业务框架接入 |
+| 网络与客户端 | Protobuf/TCP v2（27 类 RPC）、协议指纹与能力协商握手、Rust 异步客户端、连接池、Endpoint 故障切换、TypeScript SDK | Rust、Node/Deno/浏览器宿主或其他业务框架接入 |
+| 生产者幂等回执水位线 | `producer_watermark_v1`（迁移 `018`）：`(tenant, producer, epoch, seq)` 连续前缀推进、`dbproxy_producer_sealed_epochs` 按代封口、`stream_era` 回退隔离与有界物理清扫 | 删去已确认历史回执的同时永久拦截任意迟到的旧写入，避免回执表无限膨胀 |
+| 跨机器租约控制面与写入凭证 | `lease_fencing_v1`（迁移 `020`）：两段式 `pending → active` 租约、受保护写同事务 `LeaseFenceToken` 校验、独立 `tiangz-lease-authority` 二进制、只读/失主 fail-closed 与 `dbproxy_lease_requests` 保留期清理 | 跨进程/跨机器单写所有权仲裁与脑裂写入防护 |
+| 不可变事实冷热归档（存储 API） | 迁移 `019`：跨冷热永久唯一索引、五阶段状态机（`open → sealed → copied → verified → detached`）与受控摘除触发器（当前位于 `PostgresSnapshotStore` 存储 API 层，服务端 RPC/CLI 归入后续里程碑） | 不可变追加事实转冷后仍保留唯一键防复活与透明冷读、对账和恢复演练能力 |
 | 多租户入口 v1 | 凭据绑定独立后端、租户连接预算及监控；不同 PostgreSQL database / Redis 逻辑 DB，真实存储隔离与恢复仍待验收 | 多游戏共享入口和物理实例；不承诺 CPU/内存或故障硬隔离，见[部署边界](multitenancy.md) |
-| 运行观测 | `/live`、`/ready`、`/dependencies`、Prometheus `/metrics`，覆盖 RPC、缓存、PG、队列和 Outbox | 健康检查、延迟归因、积压/死信告警和故障演练 |
+| 运行观测 | `/live`、`/ready`、`/dependencies`、Prometheus `/metrics`，覆盖 RPC、缓存、PG、队列、Outbox、生产者水位线与租约回执清理 | 健康检查、延迟归因、积压/死信告警和故障演练 |
 
 ## 整体数据流
 
@@ -337,13 +340,37 @@ outboxWorker:
 
 网络层当前具备：
 
-- Protobuf 协议 v2 和 SHA-256 protocol fingerprint；
-- 第一帧必须完成 `protocolVersion + fingerprint + authToken + clientName` 握手；
+- Protobuf 协议 v2（27 类 RPC）和 SHA-256 protocol fingerprint（精确兼容 8 个历史旧指纹）；
+- 第一帧必须完成 `protocolVersion + fingerprint + authToken + clientName + capabilities + required_capabilities` 握手；
+- 能力宣告绑定存储持久性：`MemoryBackend` 默认关闭 `producerWatermarkEnabled` / `leaseFencingEnabled`（`false`），`postgresRedis` 默认开启并支持通过配置开关显式灰度控制；
 - 4 字节大端长度前缀帧，默认 frame 上限 8 MiB；
 - 默认单个应用 Payload/Result 上限 1 MiB，所有文本字段和批量数量有界校验；
-- 错误码区分参数错误、协议错误、Revision/Operation/Trade 冲突、存储不可用和内部错误；
+- 错误码区分参数错误、能力不支持（`1004`）、协议错误、Revision/Operation/Trade 冲突、生产者栅栏/水位线/窗口冲突（`2008`–`2010`）、租约栅栏/冲突/不可用（`2011`、`2012`、`3002`）、存储不可用和内部错误；
 - 服务端认证令牌使用恒时比较，配置和调试输出不记录真实令牌；
 - 严格 JSON 配置，连接串和密钥通过环境变量注入，支持联网前的 `--check-config`。
+
+### 11.1 生产者幂等回执水位线（`producer_watermark_v1`）
+
+针对长周期高频多记录事务场景，迁移 `018` 与七类水位线 RPC（`OpenProducerStream`、`WriteProducerMultiTransaction`、`GetProducerStreamResult`、`SkipProducerStreamSeq`、`AdvanceProducerWatermark`、`SealProducerEpoch`、`RotateProducerStreamEra`）提供确定性的有界回执管理：
+
+- 操作号使用保留前缀 `tz:ps:v1:`（旧入口拒绝该前缀）；
+- 连续前缀终结后通过 CAS 推进 `retired_through`，再由后台维护连接分批清理合格回执（`storage.producerWatermarkPurgeEnabled`，默认 `true`）；关闭清扫开关仅停止物理删除，绝不停止 `OPERATION_EXPIRED` 拒绝；
+- `dbproxy_producer_sealed_epochs` 按代持久保存 `last_seq`：重封同一历史代次且 `last_seq` 一致返回幂等成功，不一致返回 `PRODUCER_WATERMARK_CONFLICT`（`2009`）；
+- `dbproxy_producer_authorities.stream_era` 与 `RotateProducerStreamEra` 提供备份回档后的旧写入方隔离（`stream_era >= 2` 后拒绝省略或过期 `stream_era` 的打开与写入）；
+- 生产者流回执保存在 `dbproxy_producer_results`，与旧 `LoadMultiTransaction` 相互独立、**不互查**。
+
+### 11.2 跨机器租约控制面与写入凭证（`lease_fencing_v1`）
+
+迁移 `020` 与六类租约控制面 RPC（`AcquireLease`、`ActivateLease`、`RenewLease`、`ReleaseLease`、`GetLease`、`RotateLeaseAuthorityEra`）既可由完整 `tiangz-dbproxy-server` 提供，也可由解耦的独立纯 PostgreSQL 二进制 `tiangz-lease-authority`（源码 [tiangz_lease_authority.rs](../crates/dbproxy-server/src/bin/tiangz_lease_authority.rs)）单独部署：
+
+- 两段式 `pending → active` 租约与单调不归零的资源 `epoch`；
+- 受保护写入（`SaveSnapshot`、`SaveMultiSnapshot`、`ApplyTransaction`、`ApplyMultiTransaction`、`CommitRecords`、`WriteProducerMultiTransaction`）可携带最多 32 个 `LeaseFenceToken`，在同事务内校验有效性与接管互斥；**携带 `lease_fences` 是调用方责任，空列表会跳过租约校验**；
+- 权威本地只读、`pg_is_in_recovery()` 或 `dbproxy_lease_authorities.writable = false` 时 fail-closed 返回 `LEASE_AUTHORITY_UNAVAILABLE`（`3002`），严禁降级为本地授予；
+- `dbproxy_lease_requests` 幂等回执由双二进制后台清理 worker 按保留期（`storage.leaseRequestRetentionSecs` / `--lease-request-retention-secs`，默认 `86400` 秒）有界清理，详见 [LeaseAuthority 运维指南](lease-authority-ops.md)。
+
+### 11.3 不可变追加事实冷热归档（迁移 `019`，存储 API 阶段）
+
+`PostgresSnapshotStore` 已落地跨冷热永久唯一索引（`dbproxy_fact_archive_index`）、五阶段冷热状态机（`open → sealed → copied → verified → detached`）、事务内二次冷副本完整性校验、受控摘除触发器及旧表 `dbproxy_append_records` 单向回填 `backfill_legacy_append_records`。当前该能力位于存储 API 层（[fact_archive.rs](../crates/dbproxy-storage/src/fact_archive.rs)），服务端 RPC、独立运维 CLI 以及 `CommitRecords` 切换至归档表归入后续里程碑；切换顺序与回退限制见 [迁移 018–020 与回退限制](migrations-and-downgrade.md)。
 
 这套认证是内部服务令牌边界；当前协议文档明确未覆盖 TLS/mTLS、租户隔离和配额，生产网络仍应通过内网、网络策略或外部安全层保护。
 
@@ -404,6 +431,8 @@ TypeScript SDK `@tiangz/dbproxy-sdk` 采用运行时无关的 Transport：
 | 多条记录必须同生共死 | `ApplyMultiTransaction` | PostgreSQL 内整组 CAS、整组提交/回滚 |
 | 记录 + 审计事实 + 事件一起提交 | `CommitRecords` | 效果也属于幂等指纹，修改效果的重试会冲突 |
 | 兼容现有交易状态/账本接口 | `ApplyTradeTransaction` | DBProxy 做存储侧安全校验，业务规则仍在领域层 |
+| 高频长周期可回收回执的多记录事务 | `OpenProducerStream` + `WriteProducerMultiTransaction` + `AdvanceProducerWatermark` | 需启用 `producer_watermark_v1`；通过 `GetProducerStreamResult` 恢复，不与 `LoadMultiTransaction` 互查 |
+| 跨进程/跨机器单写所有权与防脑裂 | `AcquireLease` → `ActivateLease` + 携带 `lease_fences` 写入 | 需启用 `lease_fencing_v1`；调用方必须为全部受保护写携带 `lease_fences`，空列表跳过校验 |
 
 ## 对外介绍时必须同时说明的边界
 
@@ -415,9 +444,13 @@ TypeScript SDK `@tiangz/dbproxy-sdk` 采用运行时无关的 Transport：
 | “Enqueue 成功就是数据库保存成功” | Enqueue 成功只是 Redis AOF backlog 已接收 |
 | “DBProxy 会校验游戏规则” | DBProxy 只校验 Revision、状态迁移、账本零和、ID 唯一性等通用/存储侧约束 |
 | “可以直接执行任意 SQL 或复杂查询” | 当前 API 以 RecordKey 快照和事务原语为主，没有任意 SQL、通用扫描或二级索引查询 API |
-| “内存后端可以用于正式数据” | MemoryBackend 是易失测试后端，重启即丢数据 |
+| “内存后端可以用于正式数据” | MemoryBackend 是易失测试后端，重启即丢数据；默认关闭 `producer_watermark_v1` 与 `lease_fencing_v1` |
+| “不带 `lease_fences` 也会自动受租约保护” | DBProxy 不维护资源到记录的映射表；`lease_fences` 为空时直接跳过校验，必须由调用方统一携带 |
+| “`LoadMultiTransaction` 可以查到生产者流事务” | 生产者流回执保存在 `dbproxy_producer_results`，与旧 `dbproxy_multi_transactions` 分表存储且不互查 |
+| “迁移 018–020 后可以直接回退到 0.7.x” | 无 DOWN 迁移；迁移 019 外键与旧退休 SQL 排除缺失会阻断回执退休并破坏 `tz:ps:v1:` 保护，见[迁移与回退限制](migrations-and-downgrade.md) |
+| “不可变事实归档已经具备服务端 RPC 与 CLI” | 当前五阶段归档与回填位于 `PostgresSnapshotStore` 存储 API 层，服务端 RPC、CLI 与 `CommitRecords` 切换归入后续里程碑 |
 | “已经支持 Kafka/RabbitMQ” | 配置可以离线声明未来能力，但当前已实现 Publisher 是 Redis Stream |
-| “已经完成完整持久托管迁移” | 旧 Trade API 可用；通用 CommitRecords 已实现，但新的真实存储验收、领域恢复闭环和生产发布门槛仍需单独完成 |
+| “已经完成完整持久托管迁移” | 旧 Trade API 可用；通用 CommitRecords 已实现，v0.8 真实 PG 18.6 存储集成测试已验收，但归档 RPC/CLI 与业务侧生产发布门槛仍需单独完成 |
 
 ## 代码与验证入口
 
@@ -427,8 +460,12 @@ TypeScript SDK `@tiangz/dbproxy-sdk` 采用运行时无关的 Transport：
 - TCP 服务端：[dbproxy-server/src/lib.rs](../crates/dbproxy-server/src/lib.rs)
 - Rust 异步客户端：[dbproxy-client/src/lib.rs](../crates/dbproxy-client/src/lib.rs)
 - TypeScript SDK：[sdk/typescript/src/index.ts](../sdk/typescript/src/index.ts)
+- 独立租约控制面入口：[tiangz_lease_authority.rs](../crates/dbproxy-server/src/bin/tiangz_lease_authority.rs)
 - 架构说明：[architecture.md](architecture.md)
 - 网络协议与错误语义：[network-protocol.md](network-protocol.md)
+- 迁移 018–020、回执清理与回退限制：[migrations-and-downgrade.md](migrations-and-downgrade.md)
+- LeaseAuthority 运维指南：[lease-authority-ops.md](lease-authority-ops.md)
+- v0.8 真实 PostgreSQL 18.6 验收报告：[acceptance-v0.8-postgres-20261211.md](acceptance-v0.8-postgres-20261211.md)
 - 交易安全与 Outbox：[trade-safety-and-outbox.md](trade-safety-and-outbox.md)
 - Outbox Relay：[outbox-relay.md](outbox-relay.md)
 - 持久化与故障恢复：[durability-recovery-runbook.md](durability-recovery-runbook.md)

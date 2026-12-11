@@ -26,6 +26,7 @@
     "codegen:typescript": "node tools/generate_typescript_protocol_lock.mjs",
     "build:typescript": "npm run codegen:typescript && tsc -p sdk/typescript/tsconfig.json",
     "test:typescript": "npm run build:typescript && node --test sdk/typescript/test/*.test.mjs",
+    "verify:doc-links": "node tools/verify_doc_links.mjs",
     "prepare": "npm run build:typescript"
   },
   "devDependencies": {
