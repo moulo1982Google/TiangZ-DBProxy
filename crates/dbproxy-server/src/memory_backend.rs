@@ -5,31 +5,40 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use tiangz_dbproxy_core::{
-    AdvanceProducerWatermarkRequest, AppendRecord, CommitEffects, DEFAULT_MAX_UNACKED_WINDOW,
-    GetProducerStreamResultRequest, MultiRecordTransactionReceipt, MultiRecordTransactionalWrite,
+    AcquireLeaseRequest, ActivateLeaseRequest, AdvanceProducerWatermarkRequest, AppendRecord,
+    CommitEffects, DEFAULT_MAX_UNACKED_WINDOW, GetLeaseOutcome, GetLeaseRequest,
+    GetProducerStreamResultRequest, LEASE_FENCING_CAPABILITY, LeaseFenceToken,
+    LeaseMutationOutcome, MultiRecordTransactionReceipt, MultiRecordTransactionalWrite,
     MultiRecordTransactionalWriteOutcome, OpenProducerStreamRequest, PRODUCER_DIGEST_BYTES,
     PRODUCER_MULTI_TRANSACTION_OP_KIND, PRODUCER_SKIP_OP_KIND, PRODUCER_WATERMARK_CAPABILITY,
     ProducerEnforcementMode, ProducerEpochSealOutcome, ProducerMultiTransactionOutcome,
     ProducerMultiTransactionalWrite, ProducerStreamResultOutcome, ProducerStreamResultRecord,
     ProducerStreamState, ProducerWatermarkAdvanceOutcome, ProducerWatermarkStats, RecordKey,
-    Revision, SealProducerEpochRequest, SkipProducerSeqOutcome, SkipProducerStreamSeqRequest,
-    SnapshotEnvelope, SnapshotWrite, SnapshotWriteOutcome, StoreError, TradeEnvelope, TradeReceipt,
-    TradeTransaction, TradeTransactionOutcome, TransactionReceipt, TransactionRecordReceipt,
-    TransactionalRecordWrite, TransactionalWrite, TransactionalWriteOutcome,
-    compute_producer_skip_digest, format_producer_operation_id, is_reserved_producer_operation_id,
-    normalize_trade_transaction, reject_reserved_producer_operation_id,
-    validate_max_unacked_window, validate_persisted_text,
+    ReleaseLeaseRequest, RenewLeaseRequest, Revision, RotateLeaseAuthorityEraOutcome,
+    RotateLeaseAuthorityEraRequest, SealProducerEpochRequest, SkipProducerSeqOutcome,
+    SkipProducerStreamSeqRequest, SnapshotEnvelope, SnapshotWrite, SnapshotWriteOutcome,
+    StoreError, TradeEnvelope, TradeReceipt, TradeTransaction, TradeTransactionOutcome,
+    TransactionReceipt, TransactionRecordReceipt, TransactionalRecordWrite, TransactionalWrite,
+    TransactionalWriteOutcome, compute_producer_skip_digest, format_producer_operation_id,
+    is_reserved_producer_operation_id, normalize_lease_fences, normalize_trade_transaction,
+    reject_reserved_producer_operation_id, validate_max_unacked_window, validate_persisted_text,
 };
 use tiangz_dbproxy_storage::{ProducerStreamObservation, validate_producer_purge_batch_size};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::{BackendError, DbProxyBackend};
+use crate::{
+    BackendError, DbProxyBackend,
+    lease_authority::{
+        MemoryLeaseSnapshot, MemoryLeaseStore, normalize_write_fences,
+        require_lease_fencing_enabled,
+    },
+};
 
 #[derive(Default)]
 struct MemoryShard {
@@ -92,6 +101,8 @@ pub struct MemoryDurableSnapshot {
     producer_operation_claims: Vec<String>,
     producer_watermark_enabled: bool,
     producer_purge_enabled: bool,
+    lease_fencing_enabled: bool,
+    lease_snapshot: MemoryLeaseSnapshot,
 }
 
 #[derive(Default)]
@@ -230,11 +241,46 @@ pub struct MemoryBackend {
     producer_streams: Arc<Mutex<HashMap<(String, String), MemoryProducerStream>>>,
     producer_watermark_enabled: bool,
     producer_purge_enabled: AtomicBool,
+    lease_store: Arc<MemoryLeaseStore>,
+    lease_fencing_enabled: bool,
 }
 
 impl MemoryBackend {
     pub fn new(shards: usize) -> Result<Self, BackendError> {
         Self::with_producer_watermark_enabled(shards, true)
+    }
+
+    /// 构造共享同一 [`MemoryLeaseStore`] 的内存数据面后端，供控制面与数据面分离进程验收测试使用。
+    /// Constructs a memory data-plane backend backed by a shared [`MemoryLeaseStore`].
+    pub fn with_shared_lease_store(
+        shards: usize,
+        lease_store: Arc<MemoryLeaseStore>,
+    ) -> Result<Self, BackendError> {
+        let mut backend = Self::new(shards)?;
+        backend.lease_store = lease_store;
+        Ok(backend)
+    }
+
+    /// 启动前显式开关 `lease_fencing_v1` 能力（用于能力协商与不支持后端 fail-closed 测试）。
+    /// Explicitly toggles `lease_fencing_v1` capability before serving traffic.
+    pub fn with_lease_fencing_enabled(mut self, enabled: bool) -> Self {
+        self.lease_fencing_enabled = enabled;
+        self
+    }
+
+    /// 返回底层共享的 [`MemoryLeaseStore`]。 / Returns the shared [`MemoryLeaseStore`].
+    pub fn lease_store(&self) -> &Arc<MemoryLeaseStore> {
+        &self.lease_store
+    }
+
+    /// 切换内存租约权威的可写状态（模拟只读/失主）。 / Toggles lease authority writability.
+    pub fn set_lease_authority_writable(&self, writable: bool) {
+        self.lease_store.set_writable(writable);
+    }
+
+    /// 确定性前推内存租约权威时钟。 / Advances the authoritative lease clock deterministically.
+    pub fn advance_lease_clock(&self, delta: Duration) {
+        self.lease_store.advance_clock(delta);
     }
 
     /// 构造内存后端并显式控制是否启用 `producer_watermark_v1` 能力（用于能力协商降级拒绝测试）。
@@ -262,6 +308,8 @@ impl MemoryBackend {
             producer_streams: Arc::new(Mutex::new(HashMap::new())),
             producer_watermark_enabled,
             producer_purge_enabled: AtomicBool::new(true),
+            lease_store: Arc::new(MemoryLeaseStore::new()),
+            lease_fencing_enabled: true,
         })
     }
 
@@ -378,6 +426,7 @@ impl MemoryBackend {
     /// 导出内存后端的快照与水位线持久状态，用于重建新实例模拟进程重启。
     /// Exports snapshot and producer watermark state to simulate a process restart.
     pub async fn snapshot_durable_state(&self) -> MemoryDurableSnapshot {
+        let lease_snapshot = self.lease_store.snapshot().await;
         let streams = self.producer_streams.lock().await;
         let mut snapshots = Vec::new();
         for shard in &self.data_shards {
@@ -394,6 +443,8 @@ impl MemoryBackend {
             producer_operation_claims,
             producer_watermark_enabled: self.producer_watermark_enabled,
             producer_purge_enabled: self.is_producer_purge_enabled(),
+            lease_fencing_enabled: self.lease_fencing_enabled,
+            lease_snapshot,
         }
     }
 
@@ -403,8 +454,10 @@ impl MemoryBackend {
         shards: usize,
         snapshot: MemoryDurableSnapshot,
     ) -> Result<Self, BackendError> {
-        let backend =
+        let mut backend =
             Self::with_producer_watermark_enabled(shards, snapshot.producer_watermark_enabled)?;
+        backend.lease_fencing_enabled = snapshot.lease_fencing_enabled;
+        backend.lease_store = Arc::new(MemoryLeaseStore::restore(snapshot.lease_snapshot));
         backend.set_producer_purge_enabled(snapshot.producer_purge_enabled);
         for (key, envelope) in snapshot.snapshots {
             let index = backend.data_index(&key);
@@ -563,7 +616,31 @@ impl DbProxyBackend for MemoryBackend {
     }
 
     async fn save(&self, request: SnapshotWrite) -> Result<SnapshotWriteOutcome, BackendError> {
+        self.save_with_lease_fences("", request, &[]).await
+    }
+
+    async fn save_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: SnapshotWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<SnapshotWriteOutcome, BackendError> {
         request.validate_persisted()?;
+        let _lease_guard = if !lease_fences.is_empty() {
+            require_lease_fencing_enabled(self.lease_fencing_enabled)?;
+            Self::validate_tenant(tenant_id)?;
+            let normalized = normalize_write_fences(lease_fences)?;
+            let guard = self.lease_store.lock_state().await;
+            guard.verify_fences(
+                tenant_id,
+                &normalized,
+                self.lease_store.is_writable(),
+                self.lease_store.now_unix_ms(),
+            )?;
+            Some(guard)
+        } else {
+            None
+        };
         let receipt_index = self.receipt_index(&request.request_id);
         let mut receipts = self.receipt_shards[receipt_index].lock().await;
         let fingerprint = SnapshotFingerprint::from_request(&request);
@@ -629,6 +706,57 @@ impl DbProxyBackend for MemoryBackend {
         Ok(SnapshotWriteOutcome::Applied { revision })
     }
 
+    async fn save_multi_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        requests: Vec<SnapshotWrite>,
+        batch_fences: &[LeaseFenceToken],
+        per_item_fences: &[Vec<LeaseFenceToken>],
+    ) -> Result<Vec<Result<SnapshotWriteOutcome, BackendError>>, BackendError> {
+        if !per_item_fences.is_empty() && per_item_fences.len() != requests.len() {
+            return Err(BackendError::InvalidConfig(
+                "per-item lease fences length does not match requests",
+            ));
+        }
+        let has_any_fences =
+            !batch_fences.is_empty() || per_item_fences.iter().any(|items| !items.is_empty());
+        if !has_any_fences {
+            return self.save_multi(requests).await;
+        }
+        require_lease_fencing_enabled(self.lease_fencing_enabled)?;
+        Self::validate_tenant(tenant_id)?;
+        let normalized_batch = normalize_write_fences(batch_fences)?;
+        let lease_guard = self.lease_store.lock_state().await;
+        let now_unix_ms = self.lease_store.now_unix_ms();
+        let writable = self.lease_store.is_writable();
+        lease_guard.ensure_authority_writable(tenant_id, writable)?;
+        if !normalized_batch.is_empty() {
+            lease_guard.verify_fences(tenant_id, &normalized_batch, writable, now_unix_ms)?;
+        }
+        let mut outcomes = Vec::with_capacity(requests.len());
+        for (index, request) in requests.into_iter().enumerate() {
+            if let Some(item_fences) = per_item_fences.get(index)
+                && !item_fences.is_empty()
+            {
+                let normalized_item = match normalize_lease_fences(item_fences) {
+                    Ok(tokens) => tokens,
+                    Err(error) => {
+                        outcomes.push(Err(BackendError::from(error)));
+                        continue;
+                    }
+                };
+                if let Err(error) =
+                    lease_guard.verify_fences(tenant_id, &normalized_item, writable, now_unix_ms)
+                {
+                    outcomes.push(Err(BackendError::from(error)));
+                    continue;
+                }
+            }
+            outcomes.push(self.save(request).await);
+        }
+        Ok(outcomes)
+    }
+
     async fn enqueue_snapshot(&self, request: SnapshotWrite) -> Result<(), BackendError> {
         if request.expected_revision.is_some() {
             return Err(StoreError::QueuedSnapshotRequiresUnconditionalWrite {
@@ -644,8 +772,33 @@ impl DbProxyBackend for MemoryBackend {
         &self,
         request: TransactionalWrite,
     ) -> Result<TransactionalWriteOutcome, BackendError> {
+        self.apply_transaction_with_lease_fences("", request, &[])
+            .await
+    }
+
+    async fn apply_transaction_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: TransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<TransactionalWriteOutcome, BackendError> {
         request.validate_persisted()?;
         reject_reserved_producer_operation_id(&request.operation_id)?;
+        let _lease_guard = if !lease_fences.is_empty() {
+            require_lease_fencing_enabled(self.lease_fencing_enabled)?;
+            Self::validate_tenant(tenant_id)?;
+            let normalized = normalize_write_fences(lease_fences)?;
+            let guard = self.lease_store.lock_state().await;
+            guard.verify_fences(
+                tenant_id,
+                &normalized,
+                self.lease_store.is_writable(),
+                self.lease_store.now_unix_ms(),
+            )?;
+            Some(guard)
+        } else {
+            None
+        };
         let receipt_index = self.receipt_index(&request.operation_id);
         let mut receipts = self.receipt_shards[receipt_index].lock().await;
         Self::claim_operation(&mut receipts, &request.operation_id, "single")?;
@@ -756,15 +909,56 @@ impl DbProxyBackend for MemoryBackend {
         self.commit_records(request, CommitEffects::default()).await
     }
 
+    async fn apply_multi_transaction_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: MultiRecordTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, BackendError> {
+        self.commit_records_with_lease_fences(
+            tenant_id,
+            request,
+            CommitEffects::default(),
+            lease_fences,
+        )
+        .await
+    }
+
     async fn commit_records(
         &self,
         request: MultiRecordTransactionalWrite,
         effects: CommitEffects,
     ) -> Result<MultiRecordTransactionalWriteOutcome, BackendError> {
+        self.commit_records_with_lease_fences("", request, effects, &[])
+            .await
+    }
+
+    async fn commit_records_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: MultiRecordTransactionalWrite,
+        effects: CommitEffects,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, BackendError> {
         let effects = effects.normalize()?;
         effects.validate_persisted()?;
         let request = Self::normalize_multi(request)?;
         reject_reserved_producer_operation_id(&request.operation_id)?;
+        let _lease_guard = if !lease_fences.is_empty() {
+            require_lease_fencing_enabled(self.lease_fencing_enabled)?;
+            Self::validate_tenant(tenant_id)?;
+            let normalized = normalize_write_fences(lease_fences)?;
+            let guard = self.lease_store.lock_state().await;
+            guard.verify_fences(
+                tenant_id,
+                &normalized,
+                self.lease_store.is_writable(),
+                self.lease_store.now_unix_ms(),
+            )?;
+            Some(guard)
+        } else {
+            None
+        };
         let receipt_index = self.receipt_index(&request.operation_id);
         let mut receipts = self.receipt_shards[receipt_index].lock().await;
         Self::claim_operation(&mut receipts, &request.operation_id, "multi")?;
@@ -1251,11 +1445,35 @@ impl DbProxyBackend for MemoryBackend {
         tenant_id: &str,
         request: ProducerMultiTransactionalWrite,
     ) -> Result<(ProducerMultiTransactionOutcome, ProducerStreamObservation), BackendError> {
+        self.write_producer_multi_transaction_with_lease_fences(tenant_id, request, &[])
+            .await
+    }
+
+    async fn write_producer_multi_transaction_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: ProducerMultiTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<(ProducerMultiTransactionOutcome, ProducerStreamObservation), BackendError> {
         self.require_producer_watermark_enabled()?;
         Self::validate_tenant(tenant_id)?;
         let normalized_writes = request.validate_persisted()?;
         let operation_id = request.operation_id()?;
-        // 固定锁序：先锁流元数据，再锁操作号占位分片，最后按排序锁业务数据分片。
+        // 固定全局锁序：先锁租约权威，再锁流元数据、操作号占位分片，最后按序锁业务数据分片。
+        let _lease_guard = if !lease_fences.is_empty() {
+            require_lease_fencing_enabled(self.lease_fencing_enabled)?;
+            let normalized = normalize_write_fences(lease_fences)?;
+            let guard = self.lease_store.lock_state().await;
+            guard.verify_fences(
+                tenant_id,
+                &normalized,
+                self.lease_store.is_writable(),
+                self.lease_store.now_unix_ms(),
+            )?;
+            Some(guard)
+        } else {
+            None
+        };
         let mut streams = self.producer_streams.lock().await;
         let key = (tenant_id.to_string(), request.producer_id.clone());
         let stream = streams
@@ -1808,5 +2026,90 @@ impl DbProxyBackend for MemoryBackend {
             stats.max_unacked_window_width = stats.max_unacked_window_width.max(width);
         }
         Ok(stats)
+    }
+
+    fn supports_lease_fencing(&self) -> bool {
+        self.lease_fencing_enabled
+    }
+
+    async fn acquire_lease(
+        &self,
+        tenant_id: &str,
+        request: AcquireLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        Ok(self.lease_store.acquire_lease(tenant_id, request).await?)
+    }
+
+    async fn activate_lease(
+        &self,
+        tenant_id: &str,
+        request: ActivateLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        Ok(self.lease_store.activate_lease(tenant_id, request).await?)
+    }
+
+    async fn renew_lease(
+        &self,
+        tenant_id: &str,
+        request: RenewLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        Ok(self.lease_store.renew_lease(tenant_id, request).await?)
+    }
+
+    async fn release_lease(
+        &self,
+        tenant_id: &str,
+        request: ReleaseLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        Ok(self.lease_store.release_lease(tenant_id, request).await?)
+    }
+
+    async fn get_lease(
+        &self,
+        tenant_id: &str,
+        request: GetLeaseRequest,
+    ) -> Result<GetLeaseOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        Ok(self.lease_store.get_lease(tenant_id, request).await?)
+    }
+
+    async fn rotate_lease_authority_era(
+        &self,
+        tenant_id: &str,
+        request: RotateLeaseAuthorityEraRequest,
+    ) -> Result<RotateLeaseAuthorityEraOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        Ok(self
+            .lease_store
+            .rotate_lease_authority_era(tenant_id, request)
+            .await?)
     }
 }

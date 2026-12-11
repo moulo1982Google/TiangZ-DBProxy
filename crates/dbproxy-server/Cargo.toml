@@ -44,5 +44,9 @@ tiangz-dbproxy-client = { path = "../dbproxy-client" }
 [features]
 acceptance-trace = ["tiangz-dbproxy-storage/acceptance-trace"]
 
+[[bin]]
+name = "tiangz-lease-authority"
+path = "src/bin/tiangz_lease_authority.rs"
+
 [lints]
 workspace = true

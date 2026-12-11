@@ -12,6 +12,7 @@ use thiserror::Error;
 mod commit;
 mod fact_archive;
 mod flush;
+mod lease_authority;
 mod multi_transaction;
 mod producer_watermark;
 mod relay;
@@ -33,6 +34,17 @@ pub use fact_archive::{
 };
 pub use flush::{
     DEFAULT_MAX_QUEUED_SNAPSHOTS, SnapshotFlushError, SnapshotFlushQueue, SnapshotFlushReport,
+};
+pub use lease_authority::{
+    AcquireLeaseRequest, ActivateLeaseRequest, GetLeaseOutcome, GetLeaseRequest,
+    LEASE_FENCING_CAPABILITY, LEASE_REQUEST_DIGEST_BYTES, LeaseFenceToken, LeaseMutationOutcome,
+    LeaseRecord, LeaseRequestKind, LeaseState, MAX_LEASE_FENCES, MAX_LEASE_OWNER_INSTANCE_BYTES,
+    MAX_LEASE_REQUEST_ID_BYTES, MAX_LEASE_RESOURCE_ID_BYTES, MAX_LEASE_RESOURCE_TYPE_BYTES,
+    MAX_LEASE_ROTATION_REASON_BYTES, MAX_LEASE_TTL_MS, ReleaseLeaseRequest, RenewLeaseRequest,
+    RotateLeaseAuthorityEraOutcome, RotateLeaseAuthorityEraRequest, normalize_lease_fences,
+    validate_lease_owner_instance, validate_lease_request_id, validate_lease_resource_id,
+    validate_lease_resource_type, validate_lease_rotation_reason, validate_lease_ttl_ms,
+    validate_positive_lease_u64,
 };
 pub use multi_transaction::{
     AsyncMultiRecordTransactionStore, InMemoryMultiRecordTransactionStore,
@@ -379,6 +391,45 @@ pub enum StoreError {
     DuplicateOutboxEvent { event_id: String },
     #[error("outbox event id was already used: {event_id}")]
     OutboxEventConflict { event_id: String },
+    /// 租约写入凭证或租约操作代次已过期、非活跃、已到期、所有者/era 不匹配。
+    /// Lease credential or operation is fenced because era/epoch/owner/state/expiry does not match.
+    #[error("lease fenced for {resource_type}/{resource_id}: {reason}")]
+    LeaseFenced {
+        resource_type: String,
+        resource_id: String,
+        reason: String,
+    },
+    /// 资源当前仍由未过期租约持有，不能被其他所有者接管。
+    /// Resource is currently held by an unexpired lease and cannot be acquired yet.
+    #[error(
+        "lease for {resource_type}/{resource_id} is currently held by {holder_owner} at epoch {holder_epoch}"
+    )]
+    LeaseHeldByOther {
+        resource_type: String,
+        resource_id: String,
+        holder_owner: String,
+        holder_epoch: u64,
+    },
+    /// 同一 `request_id` 携带了不同操作种类或参数摘要（幂等参数冲突）。
+    /// The same lease `request_id` was reused with a different operation kind or parameter digest.
+    #[error("lease request {request_id} conflicts with a prior request digest")]
+    LeaseRequestConflict { request_id: String },
+    /// 租约权威失去可写主或仲裁多数派，严禁降级为本地授予。
+    /// Lease authority lost writable primary/quorum; local fallback grants are forbidden.
+    #[error("lease authority is unavailable: {reason}")]
+    LeaseAuthorityUnavailable { reason: String },
+    #[error("lease epoch exhausted for {resource_type}/{resource_id}")]
+    LeaseEpochExhausted {
+        resource_type: String,
+        resource_id: String,
+    },
+    #[error("lease revision exhausted for {resource_type}/{resource_id}")]
+    LeaseRevisionExhausted {
+        resource_type: String,
+        resource_id: String,
+    },
+    #[error("lease authority era exhausted for tenant {tenant_id}")]
+    LeaseEraExhausted { tenant_id: String },
 }
 
 /// DBProxy 适配器必须实现的最小快照接口。

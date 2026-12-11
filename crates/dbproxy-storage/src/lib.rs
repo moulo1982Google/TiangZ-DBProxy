@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, Mutex as StdMutex, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -22,11 +22,12 @@ use redis::{
 };
 use thiserror::Error;
 use tiangz_dbproxy_core::{
-    AsyncMultiRecordTransactionStore, AsyncSnapshotStore, AsyncTransactionalStore,
+    AsyncMultiRecordTransactionStore, AsyncSnapshotStore, AsyncTransactionalStore, LeaseFenceToken,
     MultiRecordTransactionReceipt, MultiRecordTransactionalWrite,
     MultiRecordTransactionalWriteOutcome, RecordKey, Revision, SnapshotEnvelope, SnapshotWrite,
     SnapshotWriteOutcome, StoreError, TransactionReceipt, TransactionRecordReceipt,
     TransactionalRecordWrite, TransactionalWrite, TransactionalWriteOutcome,
+    normalize_lease_fences,
 };
 use tokio::{
     sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore},
@@ -45,6 +46,7 @@ pub mod capacity;
 mod fact_archive;
 mod fact_archive_memory;
 mod latency;
+mod lease_authority;
 mod postgres_diagnostics;
 mod postgres_read_pool;
 mod postgres_request;
@@ -1636,6 +1638,7 @@ pub struct PostgresSnapshotStore {
     metrics: Arc<StorageMetrics>,
     connection_wait_timeout: Option<Duration>,
     read_operation: &'static str,
+    lease_authority_writable: Arc<AtomicBool>,
 }
 
 impl PostgresSnapshotStore {
@@ -1658,7 +1661,28 @@ impl PostgresSnapshotStore {
             metrics: Arc::new(StorageMetrics::default()),
             connection_wait_timeout: None,
             read_operation: "load",
+            lease_authority_writable: Arc::new(AtomicBool::new(true)),
         })
+    }
+
+    /// 绑定共享的本地租约权威可写开关（用于多连接分片共享同一失主/只读切换信号）。
+    /// Attaches a shared local writability flag across shards of the same authority instance.
+    pub fn with_lease_authority_writable(mut self, writable: Arc<AtomicBool>) -> Self {
+        self.lease_authority_writable = writable;
+        self
+    }
+
+    /// 切换本地租约权威可写开关；置为 `false` 后所有租约授予、续租与受保护写均立即拒绝。
+    /// Toggles local lease authority writability; when `false`, lease grants/renews and fenced writes fail closed.
+    pub fn set_lease_authority_writable(&self, writable: bool) {
+        self.lease_authority_writable
+            .store(writable, Ordering::Release);
+    }
+
+    /// 返回当前本地租约权威可写标记。
+    /// Returns the local lease authority writability flag.
+    pub fn is_lease_authority_writable(&self) -> bool {
+        self.lease_authority_writable.load(Ordering::Acquire)
     }
 
     /// 请求连接在迁移完成后启用排队预算；迁移和独立维护构造入口保持原语义。
@@ -1905,6 +1929,13 @@ impl PostgresSnapshotStore {
             include_str!("../migrations/019_immutable_fact_archive.sql"),
         )
         .await?;
+        apply_schema_migration(
+            &transaction,
+            20,
+            "lease-authority",
+            include_str!("../migrations/020_lease_authority.sql"),
+        )
+        .await?;
         schema_indexes::validate(&transaction).await?;
         transaction.commit().await?;
         Ok(())
@@ -2101,7 +2132,47 @@ impl PostgresSnapshotStore {
         &mut self,
         requests: &[SnapshotWrite],
     ) -> Result<Vec<Result<SnapshotWriteOutcome, StorageError>>, StorageError> {
-        self.save_batch_fenced(requests, None).await
+        self.save_batch_fenced(requests, None, None).await
+    }
+
+    /// 携带可选批级与逐条租约凭证执行快照批量保存；所有租约凭证在同事务写入快照前按确定性锁序校验。
+    /// Persists a snapshot batch with optional batch-level and per-item `LeaseFenceToken` checks in the same transaction.
+    pub async fn save_batch_with_lease_fences(
+        &mut self,
+        tenant_id: &str,
+        requests: &[SnapshotWrite],
+        batch_fences: &[LeaseFenceToken],
+        per_item_fences: &[Vec<LeaseFenceToken>],
+    ) -> Result<Vec<Result<SnapshotWriteOutcome, StorageError>>, StorageError> {
+        if !per_item_fences.is_empty() && per_item_fences.len() != requests.len() {
+            return Err(StorageError::PersistenceProtocol(
+                "per-item lease fences do not match snapshot batch length".to_string(),
+            ));
+        }
+        let has_any_fences = !batch_fences.is_empty()
+            || per_item_fences
+                .iter()
+                .any(|item_fences| !item_fences.is_empty());
+        if !has_any_fences {
+            return self.save_batch_fenced(requests, None, None).await;
+        }
+        lease_authority::validate_tenant_id(tenant_id)?;
+        let normalized_batch = normalize_lease_fences(batch_fences)?;
+        let normalized_items = if per_item_fences.is_empty() {
+            (0..requests.len()).map(|_| Ok(Vec::new())).collect()
+        } else {
+            lease_authority::normalize_per_item_fences(per_item_fences)
+        };
+        self.save_batch_fenced(
+            requests,
+            None,
+            Some(SaveBatchLeaseContext {
+                tenant_id,
+                batch_fences: normalized_batch,
+                item_fences: normalized_items,
+            }),
+        )
+        .await
     }
 
     /// 排队写落库：每条带入队时的防护序号，只有序号大于已存序号才覆盖。序号不更新的迟到旧值不写入，
@@ -2120,7 +2191,7 @@ impl PostgresSnapshotStore {
                 "queued batch fence sequences do not match its writes".to_string(),
             ));
         }
-        self.save_batch_fenced(requests, Some(fence_sequences))
+        self.save_batch_fenced(requests, Some(fence_sequences), None)
             .await
     }
 
@@ -2128,6 +2199,7 @@ impl PostgresSnapshotStore {
         &mut self,
         requests: &[SnapshotWrite],
         fence_sequences: Option<&[u64]>,
+        lease_context: Option<SaveBatchLeaseContext<'_>>,
     ) -> Result<Vec<Result<SnapshotWriteOutcome, StorageError>>, StorageError> {
         if requests.is_empty() {
             return Ok(Vec::new());
@@ -2136,7 +2208,31 @@ impl PostgresSnapshotStore {
         let mut results = std::iter::repeat_with(|| None)
             .take(requests.len())
             .collect::<Vec<Option<Result<SnapshotWriteOutcome, StorageError>>>>();
+        let (lease_tenant, batch_fences, item_fences) = match lease_context {
+            Some(SaveBatchLeaseContext {
+                tenant_id: tenant,
+                batch_fences: batch,
+                item_fences: items,
+            }) => {
+                let mut valid_items = Vec::with_capacity(items.len());
+                for (index, item) in items.into_iter().enumerate() {
+                    match item {
+                        Ok(tokens) => valid_items.push(Some(tokens)),
+                        Err(error) => {
+                            valid_items.push(None);
+                            results[index] = Some(Err(error));
+                        }
+                    }
+                }
+                (Some(tenant), batch, Some(valid_items))
+            }
+            None => (None, Vec::new(), None),
+        };
         for (index, request) in requests.iter().enumerate() {
+            if results[index].is_some() {
+                prepared.push(None);
+                continue;
+            }
             let values = (|| -> Result<_, StorageError> {
                 validate_request(request)?;
                 let fence = fence_sequences
@@ -2170,7 +2266,7 @@ impl PostgresSnapshotStore {
                 }
             }
         }
-        if prepared.iter().all(Option::is_none) {
+        if prepared.iter().all(Option::is_none) && batch_fences.is_empty() {
             return Ok(results
                 .into_iter()
                 .map(|result| result.expect("invalid batch entry must have a result"))
@@ -2201,10 +2297,57 @@ impl PostgresSnapshotStore {
                     ))
                     .await?;
             }
+            let locked_leases = if let Some(tenant_id) = lease_tenant {
+                let per_item_slices: Vec<Vec<LeaseFenceToken>> = item_fences
+                    .as_ref()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, item)| {
+                                if prepared[idx].is_some() {
+                                    item.clone()
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let resource_keys = lease_authority::collect_sorted_fence_resource_keys(
+                    &batch_fences,
+                    &per_item_slices,
+                );
+                if !resource_keys.is_empty() {
+                    let snapshot = lease_authority::lock_lease_resources_for_write_in_tx(
+                        &transaction,
+                        tenant_id,
+                        &resource_keys,
+                        self.is_lease_authority_writable(),
+                    )
+                    .await?;
+                    if !batch_fences.is_empty() {
+                        snapshot.verify_tokens(&batch_fences)?;
+                    }
+                    Some(snapshot)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             for (index, values) in prepared.iter().enumerate() {
                 let Some((schema_version, expected, updated_at, fence)) = *values else {
                     continue;
                 };
+                if let (Some(snapshot), Some(items)) = (&locked_leases, &item_fences)
+                    && let Some(tokens) = &items[index]
+                    && !tokens.is_empty()
+                    && let Err(error) = snapshot.verify_tokens(tokens)
+                {
+                    results[index] = Some(Err(error));
+                    continue;
+                }
                 match save_snapshot_in_transaction(
                     &transaction,
                     &requests[index],
@@ -2287,6 +2430,12 @@ impl PostgresSnapshotStore {
 
 /// 排队写落库语句的超时，远小于默认30秒积压租约。 / Statement timeout for queued flushes, well under the default 30 s lease.
 pub const QUEUED_FLUSH_STATEMENT_TIMEOUT_MS: u64 = 10_000;
+
+struct SaveBatchLeaseContext<'a> {
+    tenant_id: &'a str,
+    batch_fences: Vec<LeaseFenceToken>,
+    item_fences: Vec<Result<Vec<LeaseFenceToken>, StorageError>>,
+}
 
 trait FencedSingleRunner<T> {
     async fn run_single(
@@ -2623,7 +2772,27 @@ impl AsyncTransactionalStore for PostgresSnapshotStore {
         &mut self,
         request: TransactionalWrite,
     ) -> Result<TransactionalWriteOutcome, Self::Error> {
+        self.apply_transaction_with_lease_fences("", request, &[])
+            .await
+    }
+}
+
+impl PostgresSnapshotStore {
+    /// 携带可选租约凭证执行单记录事务写入；凭证在同事务最先按固定锁序校验，失效即整事务回滚。
+    /// Executes a single-record transactional write with same-transaction `LeaseFenceToken` enforcement.
+    pub async fn apply_transaction_with_lease_fences(
+        &mut self,
+        tenant_id: &str,
+        request: TransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<TransactionalWriteOutcome, StorageError> {
         validate_transaction_request(&request)?;
+        let normalized_fences = if lease_fences.is_empty() {
+            Vec::new()
+        } else {
+            lease_authority::validate_tenant_id(tenant_id)?;
+            normalize_lease_fences(lease_fences)?
+        };
         let schema_version = schema_version_to_i64(request.schema_version);
         let expected_revision =
             required_revision_to_i64(&request.record, request.expected_revision)?;
@@ -2636,6 +2805,15 @@ impl AsyncTransactionalStore for PostgresSnapshotStore {
         let _kind_timer = self.metrics.latency.start(Stage::PostgresWriteOperation);
         client.ensure_connected().await?;
         let transaction = client.transaction().await?;
+        if !normalized_fences.is_empty() {
+            lease_authority::verify_lease_fences_in_tx(
+                &transaction,
+                tenant_id,
+                &normalized_fences,
+                self.is_lease_authority_writable(),
+            )
+            .await?;
+        }
         claim_operation(&transaction, &request.operation_id, "single").await?;
 
         // 操作收据和快照必须在同一个数据库事务内提交；失败的 CAS 会回滚收据，允许业务修正版本后重试。
@@ -2932,9 +3110,28 @@ impl PostgresSnapshotStore {
         request: MultiRecordTransactionalWrite,
         effects: CommitEffects,
     ) -> Result<MultiRecordTransactionalWriteOutcome, StorageError> {
+        self.commit_records_with_lease_fences("", request, effects, &[])
+            .await
+    }
+
+    /// 携带可选租约凭证原子提交多记录事务与通用效果；凭证在事务最先按固定锁序校验，任一资源失效即整笔回滚。
+    /// Atomically commits multi-record writes and effects with same-transaction `LeaseFenceToken` enforcement.
+    pub async fn commit_records_with_lease_fences(
+        &mut self,
+        tenant_id: &str,
+        request: MultiRecordTransactionalWrite,
+        effects: CommitEffects,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, StorageError> {
         let effects = effects.normalize()?;
         effects.validate_persisted()?;
         validate_multi_transaction_request(&request)?;
+        let normalized_fences = if lease_fences.is_empty() {
+            Vec::new()
+        } else {
+            lease_authority::validate_tenant_id(tenant_id)?;
+            normalize_lease_fences(lease_fences)?
+        };
         let mut request = request;
         request.writes.sort_by(|left, right| {
             left.record
@@ -2954,6 +3151,15 @@ impl PostgresSnapshotStore {
         let _kind_timer = self.metrics.latency.start(Stage::PostgresWriteOperation);
         client.ensure_connected().await?;
         let transaction = client.transaction().await?;
+        if !normalized_fences.is_empty() {
+            lease_authority::verify_lease_fences_in_tx(
+                &transaction,
+                tenant_id,
+                &normalized_fences,
+                self.is_lease_authority_writable(),
+            )
+            .await?;
+        }
         let operation_id = request.operation_id.clone();
         claim_operation(&transaction, &operation_id, "multi").await?;
         let claimed = transaction
@@ -3947,6 +4153,22 @@ impl TieredSnapshotStore {
         self
     }
 
+    /// 绑定共享本地租约权威可写开关。 / Attaches a shared local lease authority writability flag.
+    pub fn with_lease_authority_writable(mut self, writable: Arc<AtomicBool>) -> Self {
+        self.postgres = self.postgres.with_lease_authority_writable(writable);
+        self
+    }
+
+    /// 切换本地租约权威可写状态。 / Toggles local lease authority writability.
+    pub fn set_lease_authority_writable(&self, writable: bool) {
+        self.postgres.set_lease_authority_writable(writable);
+    }
+
+    /// 读取本地租约权威可写状态。 / Returns local lease authority writability.
+    pub fn is_lease_authority_writable(&self) -> bool {
+        self.postgres.is_lease_authority_writable()
+    }
+
     /// 把缓存成功后的清理交给共享维护 worker；调用方必须驱动 flush 或持久修复。
     /// Hand successful-cache cleanup to a shared maintenance worker. The owner must drive
     /// flush or durable repair; standalone stores retain synchronous cleanup by default.
@@ -3991,6 +4213,26 @@ impl TieredSnapshotStore {
         self.save_batch_with_fences(requests, None).await
     }
 
+    /// 携带可选租约凭证执行快照批写入，并在 PostgreSQL 权威提交后同步 Redis 缓存。
+    /// Persists a lease-fenced snapshot batch and synchronizes Redis cache only after PostgreSQL commits.
+    pub async fn save_batch_with_lease_fences(
+        &mut self,
+        tenant_id: &str,
+        requests: Vec<SnapshotWrite>,
+        batch_fences: &[LeaseFenceToken],
+        per_item_fences: &[Vec<LeaseFenceToken>],
+    ) -> Result<Vec<Result<SnapshotWriteOutcome, StorageError>>, StorageError> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let outcomes = self
+            .postgres
+            .save_batch_with_lease_fences(tenant_id, &requests, batch_fences, per_item_fences)
+            .await?;
+        self.synchronize_batch_outcomes(&requests, &outcomes).await;
+        Ok(outcomes)
+    }
+
     /// 排队写落库批次，缓存同步与普通批次相同；被防护拒绝的旧值按 Duplicate 从PG重读后再写缓存。
     /// Queued flush batch with the same cache synchronisation; fenced-out values reload from PostgreSQL as Duplicate.
     pub async fn save_queued_batch(
@@ -4018,6 +4260,15 @@ impl TieredSnapshotStore {
             }
             None => self.postgres.save_batch(&requests).await?,
         };
+        self.synchronize_batch_outcomes(&requests, &outcomes).await;
+        Ok(outcomes)
+    }
+
+    async fn synchronize_batch_outcomes(
+        &self,
+        requests: &[SnapshotWrite],
+        outcomes: &[Result<SnapshotWriteOutcome, StorageError>],
+    ) {
         let mut snapshots = Vec::with_capacity(requests.len());
         let mut duplicate_indexes = Vec::new();
         for (index, (request, outcome)) in requests.iter().zip(outcomes.iter()).enumerate() {
@@ -4058,7 +4309,6 @@ impl TieredSnapshotStore {
             }
         }
         self.synchronize_committed_cache_multi(&snapshots).await;
-        Ok(outcomes)
     }
 
     async fn lookup_cache(
@@ -4989,8 +5239,25 @@ impl AsyncTransactionalStore for TieredSnapshotStore {
         &mut self,
         request: TransactionalWrite,
     ) -> Result<TransactionalWriteOutcome, Self::Error> {
+        self.apply_transaction_with_lease_fences("", request, &[])
+            .await
+    }
+}
+
+impl TieredSnapshotStore {
+    /// 携带可选租约凭证执行单记录事务写入，并在 PostgreSQL 权威提交后同步 Redis 缓存。
+    /// Executes a lease-fenced single-record transaction and synchronizes Redis cache post-commit.
+    pub async fn apply_transaction_with_lease_fences(
+        &mut self,
+        tenant_id: &str,
+        request: TransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<TransactionalWriteOutcome, StorageError> {
         let committed_write = request.clone();
-        let outcome = self.postgres.apply(request).await?;
+        let outcome = self
+            .postgres
+            .apply_transaction_with_lease_fences(tenant_id, request, lease_fences)
+            .await?;
         let (revision, duplicate) = match &outcome {
             TransactionalWriteOutcome::Applied { new_revision, .. } => (*new_revision, false),
             TransactionalWriteOutcome::Duplicate { new_revision, .. } => (*new_revision, true),
@@ -5046,8 +5313,24 @@ impl TieredSnapshotStore {
         request: MultiRecordTransactionalWrite,
         effects: CommitEffects,
     ) -> Result<MultiRecordTransactionalWriteOutcome, StorageError> {
+        self.commit_records_with_lease_fences("", request, effects, &[])
+            .await
+    }
+
+    /// 携带可选租约凭证原子提交多记录事务与通用效果，并在提交后同步 Redis 缓存。
+    /// Commits lease-fenced multi-record writes and effects, then synchronizes Redis cache post-commit.
+    pub async fn commit_records_with_lease_fences(
+        &mut self,
+        tenant_id: &str,
+        request: MultiRecordTransactionalWrite,
+        effects: CommitEffects,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, StorageError> {
         let committed_writes = request.writes.clone();
-        let outcome = self.postgres.commit_records(request, effects).await?;
+        let outcome = self
+            .postgres
+            .commit_records_with_lease_fences(tenant_id, request, effects, lease_fences)
+            .await?;
         let (records, duplicate) = match &outcome {
             MultiRecordTransactionalWriteOutcome::Applied { records, .. } => (records, false),
             MultiRecordTransactionalWriteOutcome::Duplicate { records, .. } => (records, true),

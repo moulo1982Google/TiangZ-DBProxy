@@ -24,7 +24,13 @@ enum ErrorCode {
   ERROR_CODE_PRODUCER_WATERMARK_CONFLICT = 2009;
   // 写入序号超出未确认准入窗口，或指向尚未分配的未来 epoch。
   ERROR_CODE_PRODUCER_WINDOW_EXCEEDED = 2010;
+  // 租约写入凭证或租约操作代次已过期、非活跃、已到期或所有者/era 不匹配。
+  ERROR_CODE_LEASE_FENCED = 2011;
+  // 租约当前被其他未过期所有者持有，或同 request_id 携带不同参数摘要。
+  ERROR_CODE_LEASE_CONFLICT = 2012;
   ERROR_CODE_STORAGE_UNAVAILABLE = 3001;
+  // 租约权威失去可写主或仲裁多数派（禁止降级为本地授予）。
+  ERROR_CODE_LEASE_AUTHORITY_UNAVAILABLE = 3002;
   ERROR_CODE_INTERNAL = 9000;
 }
 
@@ -98,6 +104,8 @@ message SaveSnapshotRequest {
   bytes payload = 5;
   optional uint64 expected_revision = 6;
   uint64 updated_at_unix_ms = 7;
+  // 可选同事务租约写入凭证；非空时服务端必须启用 lease_fencing_v1 并在同一数据库事务内校验。
+  repeated LeaseFenceToken lease_fences = 8;
 }
 
 message SaveSnapshotResponse {
@@ -107,6 +115,8 @@ message SaveSnapshotResponse {
 
 message SaveMultiSnapshotRequest {
   repeated SaveSnapshotRequest writes = 1;
+  // 可选批级租约写入凭证；与单条 writes[*].lease_fences 合并校验。
+  repeated LeaseFenceToken lease_fences = 2;
 }
 
 // Entries preserve request order. A record error does not roll back successful siblings.
@@ -149,6 +159,7 @@ message ApplyTransactionRequest {
   bytes payload = 6;
   bytes result = 7;
   uint64 updated_at_unix_ms = 8;
+  repeated LeaseFenceToken lease_fences = 9;
 }
 
 message ApplyTransactionResponse {
@@ -186,6 +197,7 @@ message ApplyMultiTransactionRequest {
   string operation_id = 1;
   repeated TransactionalRecordWrite writes = 2;
   bytes result = 3;
+  repeated LeaseFenceToken lease_fences = 4;
 }
 
 message MultiTransactionRecordReceipt {
@@ -230,6 +242,7 @@ message CommitRecordsRequest {
   bytes result = 3;
   repeated AppendRecord appends = 4;
   repeated OutboxEvent outbox_events = 5;
+  repeated LeaseFenceToken lease_fences = 6;
 }
 
 message TradeEnvelope {
@@ -351,6 +364,7 @@ message WriteProducerMultiTransactionRequest {
   bytes request_digest = 5;
   repeated TransactionalRecordWrite writes = 6;
   bytes result = 7;
+  repeated LeaseFenceToken lease_fences = 8;
 }
 
 message WriteProducerMultiTransactionResponse {
@@ -429,6 +443,114 @@ message SealProducerEpochResponse {
   bool already_sealed = 3;
 }
 
+enum LeaseState {
+  LEASE_STATE_UNSPECIFIED = 0;
+  LEASE_STATE_PENDING = 1;
+  LEASE_STATE_ACTIVE = 2;
+  LEASE_STATE_RELEASED = 3;
+}
+
+message LeaseFenceToken {
+  string resource_type = 1;
+  string resource_id = 2;
+  uint64 authority_era = 3;
+  uint64 epoch = 4;
+  string owner_instance = 5;
+}
+
+message LeaseRecord {
+  string tenant_id = 1;
+  string resource_type = 2;
+  string resource_id = 3;
+  uint64 authority_era = 4;
+  uint64 epoch = 5;
+  string owner_instance = 6;
+  LeaseState state = 7;
+  uint64 expires_at_unix_ms = 8;
+  uint64 revision = 9;
+  uint64 authority_now_unix_ms = 10;
+}
+
+message AcquireLeaseRequest {
+  string resource_type = 1;
+  string resource_id = 2;
+  string owner_instance = 3;
+  uint64 ttl_ms = 4;
+  uint64 pending_ttl_ms = 5;
+  string request_id = 6;
+}
+
+message AcquireLeaseResponse {
+  LeaseRecord lease = 1;
+  bool idempotent_replay = 2;
+}
+
+message ActivateLeaseRequest {
+  string resource_type = 1;
+  string resource_id = 2;
+  uint64 authority_era = 3;
+  uint64 epoch = 4;
+  string owner_instance = 5;
+  string request_id = 6;
+}
+
+message ActivateLeaseResponse {
+  LeaseRecord lease = 1;
+  bool idempotent_replay = 2;
+}
+
+message RenewLeaseRequest {
+  string resource_type = 1;
+  string resource_id = 2;
+  uint64 authority_era = 3;
+  uint64 epoch = 4;
+  string owner_instance = 5;
+  uint64 ttl_ms = 6;
+  string request_id = 7;
+}
+
+message RenewLeaseResponse {
+  LeaseRecord lease = 1;
+  bool idempotent_replay = 2;
+}
+
+message ReleaseLeaseRequest {
+  string resource_type = 1;
+  string resource_id = 2;
+  uint64 authority_era = 3;
+  uint64 epoch = 4;
+  string owner_instance = 5;
+  string request_id = 6;
+}
+
+message ReleaseLeaseResponse {
+  LeaseRecord lease = 1;
+  bool idempotent_replay = 2;
+}
+
+message GetLeaseRequest {
+  string resource_type = 1;
+  string resource_id = 2;
+}
+
+message GetLeaseResponse {
+  LeaseRecord lease = 1;
+  uint64 authority_era = 2;
+  bool authority_writable = 3;
+  uint64 authority_now_unix_ms = 4;
+}
+
+message RotateLeaseAuthorityEraRequest {
+  string reason = 1;
+}
+
+message RotateLeaseAuthorityEraResponse {
+  uint64 previous_authority_era = 1;
+  uint64 new_authority_era = 2;
+  uint64 invalidated_leases = 3;
+  uint64 rotated_at_unix_ms = 4;
+}
+
 message RequestEnvelope {
   uint64 rpc_id = 1;
   oneof body {
@@ -452,6 +574,12 @@ message RequestEnvelope {
     SkipProducerStreamSeqRequest skip_producer_stream_seq = 27;
     AdvanceProducerWatermarkRequest advance_producer_watermark = 28;
     SealProducerEpochRequest seal_producer_epoch = 29;
+    AcquireLeaseRequest acquire_lease = 30;
+    ActivateLeaseRequest activate_lease = 31;
+    RenewLeaseRequest renew_lease = 32;
+    ReleaseLeaseRequest release_lease = 33;
+    GetLeaseRequest get_lease = 34;
+    RotateLeaseAuthorityEraRequest rotate_lease_authority_era = 35;
   }
 }
 
@@ -479,6 +607,12 @@ message ResponseEnvelope {
     SkipProducerStreamSeqResponse skip_producer_stream_seq = 27;
     AdvanceProducerWatermarkResponse advance_producer_watermark = 28;
     SealProducerEpochResponse seal_producer_epoch = 29;
+    AcquireLeaseResponse acquire_lease = 30;
+    ActivateLeaseResponse activate_lease = 31;
+    RenewLeaseResponse renew_lease = 32;
+    ReleaseLeaseResponse release_lease = 33;
+    GetLeaseResponse get_lease = 34;
+    RotateLeaseAuthorityEraResponse rotate_lease_authority_era = 35;
   }
 }
 

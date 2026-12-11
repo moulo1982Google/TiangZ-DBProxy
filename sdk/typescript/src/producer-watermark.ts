@@ -11,6 +11,7 @@ import type {
   DbProxyMultiTransactionRecordReceipt,
   DbProxyTransactionalRecordWrite,
 } from "./index.js";
+import type { DbProxyLeaseFenceToken } from "./lease-authority.js";
 
 export const DBPROXY_PRODUCER_WATERMARK_CAPABILITY = "producer_watermark_v1";
 export const DBPROXY_PRODUCER_OPERATION_ID_PREFIX = "tz:ps:v1:";
@@ -62,6 +63,8 @@ export interface DbProxyProducerMultiTransactionalWrite {
   readonly requestDigest?: Uint8Array;
   readonly writes: readonly DbProxyTransactionalRecordWrite[];
   readonly result: Uint8Array;
+  /** 可选：携带跨机器租约写入凭证以在同事务内校验活跃未过期租约。 */
+  readonly leaseFences?: readonly DbProxyLeaseFenceToken[];
 }
 
 export interface DbProxyResolvedProducerMultiTransactionalWrite

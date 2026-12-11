@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod crash_diagnostics;
+pub mod lease_authority;
 pub mod tenancy;
 pub mod tenant_config;
 #[cfg(test)]
@@ -22,6 +23,10 @@ pub use request_timing::RequestStageSnapshot;
 pub mod relay_config;
 pub mod relay_metrics;
 
+pub use lease_authority::{
+    DbProxyServiceMode, LeaseAuthorityService, MemoryLeaseAuthorityBackend, MemoryLeaseSnapshot,
+    MemoryLeaseStore, PostgresLeaseAuthorityBackend,
+};
 pub use memory_backend::{MemoryBackend, MemoryDurableSnapshot};
 pub use observability::{DbProxyMetrics, ObservabilityServer};
 
@@ -31,7 +36,10 @@ use std::{
     hash::{Hash, Hasher},
     io,
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -39,12 +47,15 @@ use async_trait::async_trait;
 use thiserror::Error;
 use tiangz_dbproxy_core::CommitEffects;
 use tiangz_dbproxy_core::{
-    AdvanceProducerWatermarkRequest, AsyncMultiRecordTransactionStore, AsyncSnapshotStore,
-    AsyncTradeStore, AsyncTransactionalStore, FactArchiveStats, GetProducerStreamResultRequest,
+    AcquireLeaseRequest, ActivateLeaseRequest, AdvanceProducerWatermarkRequest,
+    AsyncMultiRecordTransactionStore, AsyncSnapshotStore, AsyncTradeStore, AsyncTransactionalStore,
+    FactArchiveStats, GetLeaseOutcome, GetLeaseRequest, GetProducerStreamResultRequest,
+    LEASE_FENCING_CAPABILITY, LeaseFenceToken, LeaseMutationOutcome, MAX_LEASE_FENCES,
     MultiRecordTransactionalWrite, MultiRecordTransactionalWriteOutcome, OpenProducerStreamRequest,
     PRODUCER_WATERMARK_CAPABILITY, ProducerEpochSealOutcome, ProducerMultiTransactionOutcome,
     ProducerMultiTransactionalWrite, ProducerStreamResultRecord, ProducerStreamState,
-    ProducerWatermarkAdvanceOutcome, ProducerWatermarkStats, RecordKey, Revision,
+    ProducerWatermarkAdvanceOutcome, ProducerWatermarkStats, RecordKey, ReleaseLeaseRequest,
+    RenewLeaseRequest, Revision, RotateLeaseAuthorityEraOutcome, RotateLeaseAuthorityEraRequest,
     SealProducerEpochRequest, SkipProducerSeqOutcome, SkipProducerStreamSeqRequest,
     SnapshotEnvelope, SnapshotWrite, SnapshotWriteOutcome, StoreError, TradeEnvelope, TradeReceipt,
     TradeTransaction, TradeTransactionOutcome, TransactionReceipt, TransactionalRecordWrite,
@@ -56,8 +67,8 @@ use tiangz_dbproxy_protocol::{
     MAX_BATCH_LOAD_RECORDS, MAX_BATCH_SNAPSHOT_WRITES, MAX_CLIENT_NAME_BYTES,
     MAX_HANDSHAKE_FRAME_BYTES, MAX_LEDGER_POSTINGS, MAX_OUTBOX_EVENTS, MAX_TRANSACTION_RECORDS,
     PROTOCOL_FINGERPRINT, PROTOCOL_VERSION, ProtocolError, encoded_frame_len,
-    is_compatible_protocol_fingerprint, read_message, validate_capability_list, wire,
-    write_message,
+    is_compatible_protocol_fingerprint, parse_wire_lease_fences, read_message,
+    validate_capability_list, wire, write_message,
 };
 use tiangz_dbproxy_storage::{
     CacheRepairAcknowledgements, CacheRepairStats, DEFAULT_OUTBOX_STREAM_PREFIX,
@@ -307,6 +318,158 @@ pub trait DbProxyBackend: Send + Sync + 'static {
     async fn fact_archive_stats(&self) -> Result<FactArchiveStats, BackendError> {
         Ok(FactArchiveStats::default())
     }
+    /// 声明当前后端是否支持 `lease_fencing_v1` 能力；默认关闭以确保未升级后端安全拒收。
+    /// Returns true when this backend supports `lease_fencing_v1`; defaults to false for fail-closed negotiation.
+    fn supports_lease_fencing(&self) -> bool {
+        false
+    }
+    async fn save_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: SnapshotWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<SnapshotWriteOutcome, BackendError> {
+        if lease_fences.is_empty() {
+            return self.save(request).await;
+        }
+        let _ = tenant_id;
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
+    async fn save_multi_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        requests: Vec<SnapshotWrite>,
+        batch_fences: &[LeaseFenceToken],
+        per_item_fences: &[Vec<LeaseFenceToken>],
+    ) -> Result<Vec<Result<SnapshotWriteOutcome, BackendError>>, BackendError> {
+        if batch_fences.is_empty() && per_item_fences.iter().all(Vec::is_empty) {
+            return self.save_multi(requests).await;
+        }
+        let _ = tenant_id;
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
+    async fn apply_transaction_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: TransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<TransactionalWriteOutcome, BackendError> {
+        if lease_fences.is_empty() {
+            return self.apply_transaction(request).await;
+        }
+        let _ = tenant_id;
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
+    async fn apply_multi_transaction_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: MultiRecordTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, BackendError> {
+        if lease_fences.is_empty() {
+            return self.apply_multi_transaction(request).await;
+        }
+        let _ = tenant_id;
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
+    async fn commit_records_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: MultiRecordTransactionalWrite,
+        effects: CommitEffects,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, BackendError> {
+        if lease_fences.is_empty() {
+            return self.commit_records(request, effects).await;
+        }
+        let _ = tenant_id;
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
+    async fn write_producer_multi_transaction_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: ProducerMultiTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<(ProducerMultiTransactionOutcome, ProducerStreamObservation), BackendError> {
+        if lease_fences.is_empty() {
+            return self
+                .write_producer_multi_transaction(tenant_id, request)
+                .await;
+        }
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
+    async fn acquire_lease(
+        &self,
+        tenant_id: &str,
+        request: AcquireLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
+    async fn activate_lease(
+        &self,
+        tenant_id: &str,
+        request: ActivateLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
+    async fn renew_lease(
+        &self,
+        tenant_id: &str,
+        request: RenewLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
+    async fn release_lease(
+        &self,
+        tenant_id: &str,
+        request: ReleaseLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
+    async fn get_lease(
+        &self,
+        tenant_id: &str,
+        request: GetLeaseRequest,
+    ) -> Result<GetLeaseOutcome, BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
+    async fn rotate_lease_authority_era(
+        &self,
+        tenant_id: &str,
+        request: RotateLeaseAuthorityEraRequest,
+    ) -> Result<RotateLeaseAuthorityEraOutcome, BackendError> {
+        let _ = (tenant_id, request);
+        Err(BackendError::UnsupportedCapability(
+            LEASE_FENCING_CAPABILITY,
+        ))
+    }
 }
 
 /// 真实 PostgreSQL/Redis 后端。每个 shard 使用独立数据库连接，并按 RecordKey 稳定路由，
@@ -327,6 +490,8 @@ pub struct StorageBackend {
     pub outbox_relay_metrics: Arc<relay_metrics::RelayMetrics>,
     metrics: Arc<StorageMetrics>,
     producer_watermark_enabled: bool,
+    lease_fencing_enabled: bool,
+    lease_authority_writable: Arc<AtomicBool>,
 }
 
 /// Dedicated PostgreSQL connections per tenant per process beyond shards and the read pool:
@@ -418,6 +583,7 @@ impl StorageBackend {
         }
         let metrics = Arc::new(StorageMetrics::default());
         let cache_acknowledgements = CacheRepairAcknowledgements::default();
+        let lease_authority_writable = Arc::new(AtomicBool::new(true));
         let mut shards = Vec::with_capacity(config.shard_count);
         for _ in 0..config.shard_count {
             shards.push(
@@ -427,7 +593,8 @@ impl StorageBackend {
                     config.tiered,
                     Arc::clone(&metrics),
                 )
-                .await?,
+                .await?
+                .with_lease_authority_writable(Arc::clone(&lease_authority_writable)),
             );
         }
         for (index, shard) in shards.iter().enumerate() {
@@ -452,7 +619,9 @@ impl StorageBackend {
         // Receipt cleanup takes the second one. Keep MAINTENANCE_POSTGRES_CONNECTIONS in step.
         let maintenance = PostgresSnapshotStore::connect(postgres_url).await?;
         maintenance.identify_connection(None).await?;
-        let receipt_cleanup = PostgresSnapshotStore::connect_existing(postgres_url).await?;
+        let receipt_cleanup = PostgresSnapshotStore::connect_existing(postgres_url)
+            .await?
+            .with_lease_authority_writable(Arc::clone(&lease_authority_writable));
         receipt_cleanup.identify_connection(None).await?;
         let cache_repairs = maintenance.cache_repair_queue();
         let outbox = maintenance.outbox_queue();
@@ -526,6 +695,8 @@ impl StorageBackend {
             outbox_relay_metrics: Arc::new(relay_metrics::RelayMetrics::new(&relay.routes)),
             metrics,
             producer_watermark_enabled: true,
+            lease_fencing_enabled: true,
+            lease_authority_writable,
         })
     }
 
@@ -534,6 +705,24 @@ impl StorageBackend {
     pub fn with_producer_watermark_enabled(mut self, enabled: bool) -> Self {
         self.producer_watermark_enabled = enabled;
         self
+    }
+
+    /// 启动前显式开关 `lease_fencing_v1` 能力；关闭后握手、租约原语与携带凭证的写入均明确拒绝。
+    /// Explicitly toggles `lease_fencing_v1` capability before serving traffic.
+    pub fn with_lease_fencing_enabled(mut self, enabled: bool) -> Self {
+        self.lease_fencing_enabled = enabled;
+        self
+    }
+
+    /// 切换本地租约权威可写开关（用于所有分片共享的失主/只读快速阻断）。
+    /// Toggles local lease authority writability across all shards of this backend.
+    pub fn set_lease_authority_writable(&self, writable: bool) {
+        self.lease_authority_writable
+            .store(writable, Ordering::Release);
+    }
+
+    pub fn is_lease_authority_writable(&self) -> bool {
+        self.lease_authority_writable.load(Ordering::Acquire)
     }
 
     /// 在维护连接上执行一批有界已退休生产者回执清理。
@@ -1183,6 +1372,270 @@ impl DbProxyBackend for StorageBackend {
     async fn fact_archive_stats(&self) -> Result<FactArchiveStats, BackendError> {
         Ok(self.receipt_cleanup.fact_archive_stats().await?)
     }
+
+    fn supports_lease_fencing(&self) -> bool {
+        self.lease_fencing_enabled
+    }
+
+    async fn save_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: SnapshotWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<SnapshotWriteOutcome, BackendError> {
+        if lease_fences.is_empty() {
+            return self.save(request).await;
+        }
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        let mut store = self.shard(&request.record);
+        let mut outcomes = store
+            .save_batch_with_lease_fences(tenant_id, vec![request], lease_fences, &[])
+            .await?;
+        let outcome = outcomes.pop().ok_or_else(|| {
+            BackendError::Worker("single lease-fenced save result is missing".to_string())
+        })?;
+        Ok(outcome?)
+    }
+
+    async fn save_multi_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        requests: Vec<SnapshotWrite>,
+        batch_fences: &[LeaseFenceToken],
+        per_item_fences: &[Vec<LeaseFenceToken>],
+    ) -> Result<Vec<Result<SnapshotWriteOutcome, BackendError>>, BackendError> {
+        let has_any_fences =
+            !batch_fences.is_empty() || per_item_fences.iter().any(|items| !items.is_empty());
+        if !has_any_fences {
+            return self.save_multi(requests).await;
+        }
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        let Some(first) = requests.first() else {
+            return Ok(Vec::new());
+        };
+        if !per_item_fences.is_empty() && per_item_fences.len() != requests.len() {
+            return Err(BackendError::InvalidConfig(
+                "per-item lease fences length does not match requests",
+            ));
+        }
+        let mut shard = self.shard(&first.record);
+        let mut indexed: Vec<_> = requests
+            .into_iter()
+            .enumerate()
+            .map(|(index, request)| {
+                let fences = per_item_fences.get(index).cloned().unwrap_or_default();
+                (index, request, fences)
+            })
+            .collect();
+        indexed.sort_by(|(_, a, _), (_, b, _)| {
+            a.record
+                .namespace
+                .cmp(&b.record.namespace)
+                .then_with(|| a.record.key.cmp(&b.record.key))
+        });
+        let mut indexes = Vec::with_capacity(indexed.len());
+        let mut sorted_requests = Vec::with_capacity(indexed.len());
+        let mut sorted_item_fences = Vec::with_capacity(indexed.len());
+        for (index, request, fences) in indexed {
+            indexes.push(index);
+            sorted_requests.push(request);
+            sorted_item_fences.push(fences);
+        }
+        let outcomes = shard
+            .save_batch_with_lease_fences(
+                tenant_id,
+                sorted_requests,
+                batch_fences,
+                &sorted_item_fences,
+            )
+            .await?;
+        if outcomes.len() != indexes.len() {
+            return Err(BackendError::Worker(
+                "batch lease-fenced save result count mismatch".to_string(),
+            ));
+        }
+        let mut indexed: Vec<_> = indexes.into_iter().zip(outcomes).collect();
+        indexed.sort_by_key(|(index, _)| *index);
+        Ok(indexed
+            .into_iter()
+            .map(|(_, outcome)| outcome.map_err(BackendError::from))
+            .collect())
+    }
+
+    async fn apply_transaction_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: TransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<TransactionalWriteOutcome, BackendError> {
+        if lease_fences.is_empty() {
+            return self.apply_transaction(request).await;
+        }
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        let mut store = self.shard(&request.record);
+        Ok(store
+            .apply_transaction_with_lease_fences(tenant_id, request, lease_fences)
+            .await?)
+    }
+
+    async fn apply_multi_transaction_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: MultiRecordTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, BackendError> {
+        self.commit_records_with_lease_fences(
+            tenant_id,
+            request,
+            CommitEffects::default(),
+            lease_fences,
+        )
+        .await
+    }
+
+    async fn commit_records_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: MultiRecordTransactionalWrite,
+        effects: CommitEffects,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, BackendError> {
+        if lease_fences.is_empty() {
+            return self.commit_records(request, effects).await;
+        }
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        let mut store = self.shard_for_operation(&request.operation_id);
+        Ok(store
+            .commit_records_with_lease_fences(tenant_id, request, effects, lease_fences)
+            .await?)
+    }
+
+    async fn write_producer_multi_transaction_with_lease_fences(
+        &self,
+        tenant_id: &str,
+        request: ProducerMultiTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<(ProducerMultiTransactionOutcome, ProducerStreamObservation), BackendError> {
+        if !self.producer_watermark_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                PRODUCER_WATERMARK_CAPABILITY,
+            ));
+        }
+        if !lease_fences.is_empty() && !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        let mut store = self.shard_for_operation(&request.producer_id);
+        Ok(store
+            .write_producer_multi_transaction_with_lease_fences(tenant_id, request, lease_fences)
+            .await?)
+    }
+
+    async fn acquire_lease(
+        &self,
+        tenant_id: &str,
+        request: AcquireLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        let key = format!("{}/{}", request.resource_type, request.resource_id);
+        let store = self.shard_for_operation(&key);
+        Ok(store.acquire_lease(tenant_id, request).await?)
+    }
+
+    async fn activate_lease(
+        &self,
+        tenant_id: &str,
+        request: ActivateLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        let key = format!("{}/{}", request.resource_type, request.resource_id);
+        let store = self.shard_for_operation(&key);
+        Ok(store.activate_lease(tenant_id, request).await?)
+    }
+
+    async fn renew_lease(
+        &self,
+        tenant_id: &str,
+        request: RenewLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        let key = format!("{}/{}", request.resource_type, request.resource_id);
+        let store = self.shard_for_operation(&key);
+        Ok(store.renew_lease(tenant_id, request).await?)
+    }
+
+    async fn release_lease(
+        &self,
+        tenant_id: &str,
+        request: ReleaseLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        let key = format!("{}/{}", request.resource_type, request.resource_id);
+        let store = self.shard_for_operation(&key);
+        Ok(store.release_lease(tenant_id, request).await?)
+    }
+
+    async fn get_lease(
+        &self,
+        tenant_id: &str,
+        request: GetLeaseRequest,
+    ) -> Result<GetLeaseOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        let key = format!("{}/{}", request.resource_type, request.resource_id);
+        let store = self.shard_for_operation(&key);
+        Ok(store.get_lease(tenant_id, request).await?)
+    }
+
+    async fn rotate_lease_authority_era(
+        &self,
+        tenant_id: &str,
+        request: RotateLeaseAuthorityEraRequest,
+    ) -> Result<RotateLeaseAuthorityEraOutcome, BackendError> {
+        if !self.lease_fencing_enabled {
+            return Err(BackendError::UnsupportedCapability(
+                LEASE_FENCING_CAPABILITY,
+            ));
+        }
+        let store = self.shard_for_operation(tenant_id);
+        Ok(store.rotate_lease_authority_era(tenant_id, request).await?)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1605,6 +2058,9 @@ pub struct ServerConfig {
     pub handshake_timeout: Duration,
     pub shutdown_grace: Duration,
     pub metrics: Arc<DbProxyMetrics>,
+    /// 服务运行模式：完整数据面+控制面，或仅租约控制面（独立 `LeaseAuthority`）。
+    /// Service mode: full data+control plane, or dedicated lease-authority-only mode.
+    pub service_mode: DbProxyServiceMode,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -1623,6 +2079,7 @@ impl fmt::Debug for ServerConfig {
             .field("handshake_timeout", &self.handshake_timeout)
             .field("shutdown_grace", &self.shutdown_grace)
             .field("metrics", &"[PROMETHEUS]")
+            .field("service_mode", &self.service_mode)
             .finish()
     }
 }
@@ -1639,6 +2096,7 @@ impl ServerConfig {
             handshake_timeout: Duration::from_secs(5),
             shutdown_grace: Duration::from_secs(5),
             metrics: Arc::new(DbProxyMetrics::default()),
+            service_mode: DbProxyServiceMode::Full,
         }
     }
 
@@ -2101,8 +2559,20 @@ async fn handle_connection(
     };
     let _tenant_slot = tenant_slot;
     let mut server_capabilities = Vec::new();
-    if backend.supports_producer_watermark() {
-        server_capabilities.push(PRODUCER_WATERMARK_CAPABILITY.to_string());
+    match config.service_mode {
+        DbProxyServiceMode::Full => {
+            if backend.supports_producer_watermark() {
+                server_capabilities.push(PRODUCER_WATERMARK_CAPABILITY.to_string());
+            }
+            if backend.supports_lease_fencing() {
+                server_capabilities.push(LEASE_FENCING_CAPABILITY.to_string());
+            }
+        }
+        DbProxyServiceMode::LeaseAuthorityOnly => {
+            if backend.supports_lease_fencing() {
+                server_capabilities.push(LEASE_FENCING_CAPABILITY.to_string());
+            }
+        }
     }
     if let Some(missing) = hello
         .required_capabilities
@@ -2282,6 +2752,7 @@ async fn serve_requests(
             None
         };
         let operation = observability::RpcOperation::from_body(request.body.as_ref());
+        let tracks_lease_unknown = is_lease_mutating_or_fenced_write(request.body.as_ref());
         // 先检查批大小上限再登记排序键，避免超限非法请求把成千上万个伪造键灌入 ordering.tails。
         // Validate batch/record counts before admitting order keys so oversized invalid requests cannot bloat ordering.tails.
         let (predecessors, completion) = if request_exceeds_ordering_limits(request.body.as_ref()) {
@@ -2295,6 +2766,7 @@ async fn serve_requests(
         let metrics = Arc::clone(&metrics);
         let responses = responses.clone();
         let max_payload_bytes = config.max_payload_bytes;
+        let service_mode = config.service_mode;
         let rpc_id = request.rpc_id;
         requests.spawn(
             async move {
@@ -2321,6 +2793,7 @@ async fn serve_requests(
                     tenant_id.as_ref(),
                     &metrics,
                     max_payload_bytes,
+                    service_mode,
                 )
                 .await;
                 metrics.request_timings.record(
@@ -2341,6 +2814,9 @@ async fn serve_requests(
                 );
                 // 写出任务已退出时连接已失效，记录后丢弃响应。 / The writer has failed, so the connection is gone.
                 if responses.send(response).await.is_err() {
+                    if tracks_lease_unknown {
+                        metrics.lease_result_unknown();
+                    }
                     tracing::debug!(
                         rpc_id,
                         "connection writer closed before response could be sent"
@@ -2374,6 +2850,7 @@ async fn dispatch_isolated(
     tenant_id: &str,
     metrics: &DbProxyMetrics,
     max_payload_bytes: usize,
+    service_mode: DbProxyServiceMode,
 ) -> wire::ServerFrame {
     let rpc_id = request.rpc_id;
     let mut dispatched = std::pin::pin!(dispatch(
@@ -2381,7 +2858,8 @@ async fn dispatch_isolated(
         backend,
         tenant_id,
         metrics,
-        max_payload_bytes
+        max_payload_bytes,
+        service_mode,
     ));
     let outcome = std::future::poll_fn(|context| {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2430,7 +2908,8 @@ fn is_read_only_response_body(body: &wire::response_envelope::Body) -> bool {
         | Body::LoadMultiTransaction(_)
         | Body::LoadTrade(_)
         | Body::LoadTradeTransaction(_)
-        | Body::GetProducerStreamResult(_) => true,
+        | Body::GetProducerStreamResult(_)
+        | Body::GetLease(_) => true,
         Body::SaveSnapshot(_)
         | Body::SaveMultiSnapshot(_)
         | Body::EnqueueSnapshot(_)
@@ -2443,7 +2922,12 @@ fn is_read_only_response_body(body: &wire::response_envelope::Body) -> bool {
         | Body::WriteProducerMultiTransaction(_)
         | Body::SkipProducerStreamSeq(_)
         | Body::AdvanceProducerWatermark(_)
-        | Body::SealProducerEpoch(_) => false,
+        | Body::SealProducerEpoch(_)
+        | Body::AcquireLease(_)
+        | Body::ActivateLease(_)
+        | Body::RenewLease(_)
+        | Body::ReleaseLease(_)
+        | Body::RotateLeaseAuthorityEra(_) => false,
     }
 }
 
@@ -2547,20 +3031,30 @@ fn request_exceeds_ordering_limits(body: Option<&wire::request_envelope::Body>) 
         Some(Body::LoadMultiSnapshot(r)) => {
             r.records.is_empty() || r.records.len() > MAX_BATCH_LOAD_RECORDS
         }
+        Some(Body::SaveSnapshot(r)) => r.lease_fences.len() > MAX_LEASE_FENCES,
         Some(Body::SaveMultiSnapshot(r)) => {
-            r.writes.is_empty() || r.writes.len() > MAX_BATCH_SNAPSHOT_WRITES
+            r.writes.is_empty()
+                || r.writes.len() > MAX_BATCH_SNAPSHOT_WRITES
+                || r.lease_fences.len() > MAX_LEASE_FENCES
+                || r.writes
+                    .iter()
+                    .any(|w| w.lease_fences.len() > MAX_LEASE_FENCES)
         }
         Some(Body::EnqueueMultiSnapshot(r)) => {
             r.writes.is_empty() || r.writes.len() > MAX_BATCH_SNAPSHOT_WRITES
         }
+        Some(Body::ApplyTransaction(r)) => r.lease_fences.len() > MAX_LEASE_FENCES,
         Some(Body::ApplyMultiTransaction(r)) => {
-            r.writes.is_empty() || r.writes.len() > MAX_TRANSACTION_RECORDS
+            r.writes.is_empty()
+                || r.writes.len() > MAX_TRANSACTION_RECORDS
+                || r.lease_fences.len() > MAX_LEASE_FENCES
         }
         Some(Body::CommitRecords(r)) => {
             r.writes.is_empty()
                 || r.writes.len() > MAX_TRANSACTION_RECORDS
                 || r.appends.len() > MAX_TRANSACTION_RECORDS
                 || r.outbox_events.len() > MAX_OUTBOX_EVENTS
+                || r.lease_fences.len() > MAX_LEASE_FENCES
         }
         Some(Body::LoadMultiTransaction(r)) => {
             r.records.is_empty() || r.records.len() > MAX_TRANSACTION_RECORDS
@@ -2572,7 +3066,9 @@ fn request_exceeds_ordering_limits(body: Option<&wire::request_envelope::Body>) 
                 || r.outbox_events.len() > MAX_OUTBOX_EVENTS
         }
         Some(Body::WriteProducerMultiTransaction(r)) => {
-            r.writes.is_empty() || r.writes.len() > MAX_TRANSACTION_RECORDS
+            r.writes.is_empty()
+                || r.writes.len() > MAX_TRANSACTION_RECORDS
+                || r.lease_fences.len() > MAX_LEASE_FENCES
         }
         _ => false,
     }
@@ -2592,6 +3088,8 @@ enum OrderKey {
     Operation(String),
     Trade(String),
     Producer(String),
+    LeaseResource(String, String),
+    LeaseAuthority,
 }
 
 fn order_keys(body: Option<&wire::request_envelope::Body>) -> HashSet<OrderKey> {
@@ -2607,6 +3105,14 @@ fn order_keys(body: Option<&wire::request_envelope::Body>) -> HashSet<OrderKey> 
     fn operation(keys: &mut HashSet<OrderKey>, operation_id: &str) {
         keys.insert(OrderKey::Operation(operation_id.to_string()));
     }
+    fn lease_fences(keys: &mut HashSet<OrderKey>, fences: &[wire::LeaseFenceToken]) {
+        for fence in fences {
+            keys.insert(OrderKey::LeaseResource(
+                fence.resource_type.clone(),
+                fence.resource_id.clone(),
+            ));
+        }
+    }
     let mut keys = HashSet::new();
     match body {
         None => {}
@@ -2616,10 +3122,15 @@ fn order_keys(body: Option<&wire::request_envelope::Body>) -> HashSet<OrderKey> 
                 record(&mut keys, Some(item));
             }
         }
-        Some(Body::SaveSnapshot(request)) => record(&mut keys, request.record.as_ref()),
+        Some(Body::SaveSnapshot(request)) => {
+            record(&mut keys, request.record.as_ref());
+            lease_fences(&mut keys, &request.lease_fences);
+        }
         Some(Body::SaveMultiSnapshot(request)) => {
+            lease_fences(&mut keys, &request.lease_fences);
             for write in &request.writes {
                 record(&mut keys, write.record.as_ref());
+                lease_fences(&mut keys, &write.lease_fences);
             }
         }
         Some(Body::EnqueueSnapshot(request)) => {
@@ -2639,6 +3150,7 @@ fn order_keys(body: Option<&wire::request_envelope::Body>) -> HashSet<OrderKey> 
         Some(Body::ApplyTransaction(request)) => {
             operation(&mut keys, &request.operation_id);
             record(&mut keys, request.record.as_ref());
+            lease_fences(&mut keys, &request.lease_fences);
         }
         Some(Body::LoadTransaction(request)) => {
             operation(&mut keys, &request.operation_id);
@@ -2646,12 +3158,14 @@ fn order_keys(body: Option<&wire::request_envelope::Body>) -> HashSet<OrderKey> 
         }
         Some(Body::ApplyMultiTransaction(request)) => {
             operation(&mut keys, &request.operation_id);
+            lease_fences(&mut keys, &request.lease_fences);
             for write in &request.writes {
                 record(&mut keys, write.record.as_ref());
             }
         }
         Some(Body::CommitRecords(request)) => {
             operation(&mut keys, &request.operation_id);
+            lease_fences(&mut keys, &request.lease_fences);
             for write in &request.writes {
                 record(&mut keys, write.record.as_ref());
             }
@@ -2683,6 +3197,7 @@ fn order_keys(body: Option<&wire::request_envelope::Body>) -> HashSet<OrderKey> 
         }
         Some(Body::WriteProducerMultiTransaction(request)) => {
             keys.insert(OrderKey::Producer(request.producer_id.clone()));
+            lease_fences(&mut keys, &request.lease_fences);
             if let Ok(op_id) =
                 format_producer_operation_id(&request.producer_id, request.epoch, request.seq)
             {
@@ -2704,16 +3219,74 @@ fn order_keys(body: Option<&wire::request_envelope::Body>) -> HashSet<OrderKey> 
         Some(Body::SealProducerEpoch(request)) => {
             keys.insert(OrderKey::Producer(request.producer_id.clone()));
         }
+        Some(Body::AcquireLease(request)) => {
+            keys.insert(OrderKey::LeaseResource(
+                request.resource_type.clone(),
+                request.resource_id.clone(),
+            ));
+        }
+        Some(Body::ActivateLease(request)) => {
+            keys.insert(OrderKey::LeaseResource(
+                request.resource_type.clone(),
+                request.resource_id.clone(),
+            ));
+        }
+        Some(Body::RenewLease(request)) => {
+            keys.insert(OrderKey::LeaseResource(
+                request.resource_type.clone(),
+                request.resource_id.clone(),
+            ));
+        }
+        Some(Body::ReleaseLease(request)) => {
+            keys.insert(OrderKey::LeaseResource(
+                request.resource_type.clone(),
+                request.resource_id.clone(),
+            ));
+        }
+        Some(Body::GetLease(request)) => {
+            keys.insert(OrderKey::LeaseResource(
+                request.resource_type.clone(),
+                request.resource_id.clone(),
+            ));
+        }
+        Some(Body::RotateLeaseAuthorityEra(_)) => {
+            keys.insert(OrderKey::LeaseAuthority);
+        }
     }
     keys
 }
 
 const ORDERING_PRUNE_FLOOR: usize = 1_024;
 
+fn is_lease_mutating_or_fenced_write(body: Option<&wire::request_envelope::Body>) -> bool {
+    use wire::request_envelope::Body;
+    match body {
+        Some(
+            Body::AcquireLease(_)
+            | Body::ActivateLease(_)
+            | Body::RenewLease(_)
+            | Body::ReleaseLease(_)
+            | Body::RotateLeaseAuthorityEra(_),
+        ) => true,
+        Some(Body::SaveSnapshot(r)) => !r.lease_fences.is_empty(),
+        Some(Body::SaveMultiSnapshot(r)) => {
+            !r.lease_fences.is_empty() || r.writes.iter().any(|w| !w.lease_fences.is_empty())
+        }
+        Some(Body::ApplyTransaction(r)) => !r.lease_fences.is_empty(),
+        Some(Body::ApplyMultiTransaction(r)) => !r.lease_fences.is_empty(),
+        Some(Body::CommitRecords(r)) => !r.lease_fences.is_empty(),
+        Some(Body::WriteProducerMultiTransaction(r)) => !r.lease_fences.is_empty(),
+        _ => false,
+    }
+}
+
 /// 每个键只记住最后一个请求的完成信号；请求结束时丢弃发送端。
 /// Remembers only the completion signal of the latest request per key; a request drops its sender when done.
 struct RequestOrdering {
     tails: HashMap<OrderKey, watch::Receiver<()>>,
+    /// 同连接上最新一次 `RotateLeaseAuthorityEra` 的屏障尾节点；与所有 `LeaseResource` 请求互为先后屏障。
+    /// Latest `RotateLeaseAuthorityEra` barrier tail on this connection; serializes with all `LeaseResource` requests.
+    lease_authority_tail: Option<watch::Receiver<()>>,
     prune_at: usize,
 }
 
@@ -2721,6 +3294,7 @@ impl Default for RequestOrdering {
     fn default() -> Self {
         Self {
             tails: HashMap::new(),
+            lease_authority_tail: None,
             prune_at: ORDERING_PRUNE_FLOOR,
         }
     }
@@ -2732,14 +3306,38 @@ impl RequestOrdering {
     fn admit(&mut self, keys: HashSet<OrderKey>) -> (Vec<watch::Receiver<()>>, watch::Sender<()>) {
         let (completion, done) = watch::channel(());
         let mut predecessors = Vec::new();
-        for key in keys {
-            if let Some(previous) = self.tails.insert(key, done.clone())
-                && previous.has_changed().is_ok()
-                && !predecessors
-                    .iter()
-                    .any(|known: &watch::Receiver<()>| known.same_channel(&previous))
+        let push_unique = |list: &mut Vec<watch::Receiver<()>>, candidate: watch::Receiver<()>| {
+            if candidate.has_changed().is_ok()
+                && !list.iter().any(|known| known.same_channel(&candidate))
             {
-                predecessors.push(previous);
+                list.push(candidate);
+            }
+        };
+        let is_authority_barrier = keys.contains(&OrderKey::LeaseAuthority);
+        let touches_lease_resource = keys
+            .iter()
+            .any(|key| matches!(key, OrderKey::LeaseResource(_, _)));
+        if is_authority_barrier {
+            // `RotateLeaseAuthorityEra` 必须等待同连接上所有未完成的单资源租约/受保护写完成，并阻挡后续同连接租约请求。
+            // `RotateLeaseAuthorityEra` acts as a barrier over all in-flight and subsequent lease-resource RPCs on this connection.
+            for (existing_key, tail) in &self.tails {
+                if matches!(existing_key, OrderKey::LeaseResource(_, _)) {
+                    push_unique(&mut predecessors, tail.clone());
+                }
+            }
+            if let Some(previous_barrier) = self.lease_authority_tail.replace(done.clone()) {
+                push_unique(&mut predecessors, previous_barrier);
+            }
+        } else if touches_lease_resource && let Some(barrier) = self.lease_authority_tail.as_ref() {
+            if barrier.has_changed().is_ok() {
+                push_unique(&mut predecessors, barrier.clone());
+            } else {
+                self.lease_authority_tail = None;
+            }
+        }
+        for key in keys {
+            if let Some(previous) = self.tails.insert(key, done.clone()) {
+                push_unique(&mut predecessors, previous);
             }
         }
         if self.tails.len() > self.prune_at {
@@ -2788,16 +3386,37 @@ async fn dispatch(
     tenant_id: &str,
     metrics: &DbProxyMetrics,
     max_payload_bytes: usize,
+    service_mode: DbProxyServiceMode,
 ) -> wire::ServerFrame {
     let rpc_id = request.rpc_id;
     let operation = RpcOperation::from_body(request.body.as_ref());
+    let tracks_lease_unknown = is_lease_mutating_or_fenced_write(request.body.as_ref());
     let record_count = RpcOperation::record_count(request.body.as_ref());
     let payload_bytes = RpcOperation::payload_bytes(request.body.as_ref());
     let started_at = Instant::now();
     metrics.request_started();
     let mut in_flight = InFlightRequest(Some(metrics));
-    let result = dispatch_body(request.body, backend, tenant_id, metrics, max_payload_bytes).await;
+    let result = dispatch_body(
+        request.body,
+        backend,
+        tenant_id,
+        metrics,
+        max_payload_bytes,
+        service_mode,
+    )
+    .await;
     let error_code = result.as_ref().err().map(|failure| failure.code);
+    if let Some(code) = error_code {
+        metrics.lease_error_observed(code);
+        if tracks_lease_unknown
+            && matches!(
+                code,
+                wire::ErrorCode::StorageUnavailable | wire::ErrorCode::Internal
+            )
+        {
+            metrics.lease_result_unknown();
+        }
+    }
     metrics.request_finished(
         operation,
         record_count,
@@ -2859,8 +3478,29 @@ async fn dispatch_body(
     tenant_id: &str,
     metrics: &DbProxyMetrics,
     max_payload_bytes: usize,
+    service_mode: DbProxyServiceMode,
 ) -> Result<wire::response_envelope::Body, RpcFailure> {
-    match body.ok_or_else(|| RpcFailure::invalid("request body is missing"))? {
+    let body = body.ok_or_else(|| RpcFailure::invalid("request body is missing"))?;
+    if service_mode == DbProxyServiceMode::LeaseAuthorityOnly
+        && !matches!(
+            body,
+            wire::request_envelope::Body::AcquireLease(_)
+                | wire::request_envelope::Body::ActivateLease(_)
+                | wire::request_envelope::Body::RenewLease(_)
+                | wire::request_envelope::Body::ReleaseLease(_)
+                | wire::request_envelope::Body::GetLease(_)
+                | wire::request_envelope::Body::RotateLeaseAuthorityEra(_)
+        )
+    {
+        return Err(RpcFailure {
+            code: wire::ErrorCode::UnsupportedCapability,
+            public_message:
+                "service is running in lease_authority_only mode; data-plane RPCs are disabled"
+                    .to_string(),
+            actual_revision: None,
+        });
+    }
+    match body {
         wire::request_envelope::Body::LoadSnapshot(request) => {
             let record = request
                 .record
@@ -2961,11 +3601,20 @@ async fn dispatch_body(
                 request.payload.len(),
                 max_payload_bytes,
             )?;
+            let lease_fences = parse_wire_lease_fences(&request.lease_fences)
+                .map_err(RpcFailure::from_protocol)?;
+            if !lease_fences.is_empty() {
+                require_lease_fencing_capability(backend)?;
+            }
             let request = request.try_into().map_err(RpcFailure::from_protocol)?;
-            let outcome = backend
-                .save(request)
-                .await
-                .map_err(RpcFailure::from_backend)?;
+            let outcome = if lease_fences.is_empty() {
+                backend.save(request).await
+            } else {
+                backend
+                    .save_with_lease_fences(tenant_id, request, &lease_fences)
+                    .await
+            }
+            .map_err(RpcFailure::from_backend)?;
             let (disposition, revision) = snapshot_outcome(outcome);
             Ok(wire::response_envelope::Body::SaveSnapshot(
                 wire::SaveSnapshotResponse {
@@ -2983,6 +3632,20 @@ async fn dispatch_body(
                     "save_multi_snapshot.writes exceeds the record limit",
                 ));
             }
+            let batch_fences = parse_wire_lease_fences(&request.lease_fences)
+                .map_err(RpcFailure::from_protocol)?;
+            let mut per_item_fences = Vec::with_capacity(request.writes.len());
+            for write in &request.writes {
+                per_item_fences.push(
+                    parse_wire_lease_fences(&write.lease_fences)
+                        .map_err(RpcFailure::from_protocol)?,
+                );
+            }
+            let has_any_fences =
+                !batch_fences.is_empty() || per_item_fences.iter().any(|items| !items.is_empty());
+            if has_any_fences {
+                require_lease_fencing_capability(backend)?;
+            }
             let writes = request
                 .writes
                 .into_iter()
@@ -2992,10 +3655,19 @@ async fn dispatch_body(
             validate_snapshot_write_batch(&writes)?;
             validate_snapshot_payloads(&writes, max_payload_bytes)?;
             let expected_count = writes.len();
-            let outcomes = backend
-                .save_multi(writes)
-                .await
-                .map_err(RpcFailure::from_backend)?;
+            let outcomes = if has_any_fences {
+                backend
+                    .save_multi_with_lease_fences(
+                        tenant_id,
+                        writes,
+                        &batch_fences,
+                        &per_item_fences,
+                    )
+                    .await
+            } else {
+                backend.save_multi(writes).await
+            }
+            .map_err(RpcFailure::from_backend)?;
             if outcomes.len() != expected_count {
                 return Err(RpcFailure::internal(
                     "backend returned a mismatched batch save result",
@@ -3014,10 +3686,14 @@ async fn dispatch_body(
                             error: None,
                         }
                     }
-                    Err(error) => wire::SaveMultiSnapshotEntry {
-                        result: None,
-                        error: Some(RpcFailure::from_backend(error).into_wire()),
-                    },
+                    Err(error) => {
+                        let failure = RpcFailure::from_backend(error);
+                        metrics.lease_error_observed(failure.code);
+                        wire::SaveMultiSnapshotEntry {
+                            result: None,
+                            error: Some(failure.into_wire()),
+                        }
+                    }
                 })
                 .collect::<Vec<_>>();
             Ok(wire::response_envelope::Body::SaveMultiSnapshot(
@@ -3025,11 +3701,16 @@ async fn dispatch_body(
             ))
         }
         wire::request_envelope::Body::EnqueueSnapshot(request) => {
-            let request: SnapshotWrite = request
+            let wire_write = request
                 .write
-                .ok_or_else(|| RpcFailure::invalid("enqueue_snapshot.write is missing"))?
-                .try_into()
-                .map_err(RpcFailure::from_protocol)?;
+                .ok_or_else(|| RpcFailure::invalid("enqueue_snapshot.write is missing"))?;
+            if !wire_write.lease_fences.is_empty() {
+                return Err(RpcFailure::invalid(
+                    "enqueue_snapshot does not support same-transaction lease_fences",
+                ));
+            }
+            let request: SnapshotWrite =
+                wire_write.try_into().map_err(RpcFailure::from_protocol)?;
             validate_payload_size(
                 "enqueue_snapshot.payload",
                 request.payload.len(),
@@ -3052,6 +3733,15 @@ async fn dispatch_body(
             if request.writes.len() > tiangz_dbproxy_protocol::MAX_BATCH_SNAPSHOT_WRITES {
                 return Err(RpcFailure::invalid(
                     "enqueue_multi_snapshot.writes exceeds the record limit",
+                ));
+            }
+            if request
+                .writes
+                .iter()
+                .any(|write| !write.lease_fences.is_empty())
+            {
+                return Err(RpcFailure::invalid(
+                    "enqueue_multi_snapshot does not support same-transaction lease_fences",
                 ));
             }
             let writes = request
@@ -3102,11 +3792,20 @@ async fn dispatch_body(
                 request.result.len(),
                 max_payload_bytes,
             )?;
+            let lease_fences = parse_wire_lease_fences(&request.lease_fences)
+                .map_err(RpcFailure::from_protocol)?;
+            if !lease_fences.is_empty() {
+                require_lease_fencing_capability(backend)?;
+            }
             let request = request.try_into().map_err(RpcFailure::from_protocol)?;
-            let outcome = backend
-                .apply_transaction(request)
-                .await
-                .map_err(RpcFailure::from_backend)?;
+            let outcome = if lease_fences.is_empty() {
+                backend.apply_transaction(request).await
+            } else {
+                backend
+                    .apply_transaction_with_lease_fences(tenant_id, request, &lease_fences)
+                    .await
+            }
+            .map_err(RpcFailure::from_backend)?;
             let (disposition, revision, result) = transaction_outcome(outcome);
             Ok(wire::response_envelope::Body::ApplyTransaction(
                 wire::ApplyTransactionResponse {
@@ -3180,20 +3879,28 @@ async fn dispatch_body(
             for event in &events {
                 validate_payload_size("commit.event", event.payload.len(), max_payload_bytes)?;
             }
-            let outcome = backend
-                .commit_records(
-                    MultiRecordTransactionalWrite {
-                        operation_id: request.operation_id,
-                        writes,
-                        result: request.result,
-                    },
-                    CommitEffects {
-                        appends,
-                        outbox_events: events,
-                    },
-                )
-                .await
-                .map_err(RpcFailure::from_backend)?;
+            let lease_fences = parse_wire_lease_fences(&request.lease_fences)
+                .map_err(RpcFailure::from_protocol)?;
+            if !lease_fences.is_empty() {
+                require_lease_fencing_capability(backend)?;
+            }
+            let tx_request = MultiRecordTransactionalWrite {
+                operation_id: request.operation_id,
+                writes,
+                result: request.result,
+            };
+            let effects = CommitEffects {
+                appends,
+                outbox_events: events,
+            };
+            let outcome = if lease_fences.is_empty() {
+                backend.commit_records(tx_request, effects).await
+            } else {
+                backend
+                    .commit_records_with_lease_fences(tenant_id, tx_request, effects, &lease_fences)
+                    .await
+            }
+            .map_err(RpcFailure::from_backend)?;
             Ok(wire::response_envelope::Body::CommitRecords(
                 multi_transaction_outcome(outcome),
             ))
@@ -3216,6 +3923,11 @@ async fn dispatch_body(
                     "apply_multi_transaction.writes exceeds the record limit",
                 ));
             }
+            let lease_fences = parse_wire_lease_fences(&request.lease_fences)
+                .map_err(RpcFailure::from_protocol)?;
+            if !lease_fences.is_empty() {
+                require_lease_fencing_capability(backend)?;
+            }
             let writes = request
                 .writes
                 .into_iter()
@@ -3228,14 +3940,19 @@ async fn dispatch_body(
                 request.result.len(),
                 max_payload_bytes,
             )?;
-            let outcome = backend
-                .apply_multi_transaction(MultiRecordTransactionalWrite {
-                    operation_id: request.operation_id,
-                    writes,
-                    result: request.result,
-                })
-                .await
-                .map_err(RpcFailure::from_backend)?;
+            let tx_request = MultiRecordTransactionalWrite {
+                operation_id: request.operation_id,
+                writes,
+                result: request.result,
+            };
+            let outcome = if lease_fences.is_empty() {
+                backend.apply_multi_transaction(tx_request).await
+            } else {
+                backend
+                    .apply_multi_transaction_with_lease_fences(tenant_id, tx_request, &lease_fences)
+                    .await
+            }
+            .map_err(RpcFailure::from_backend)?;
             Ok(wire::response_envelope::Body::ApplyMultiTransaction(
                 multi_transaction_outcome(outcome),
             ))
@@ -3394,12 +4111,27 @@ async fn dispatch_body(
                 request.result.len(),
                 max_payload_bytes,
             )?;
+            let lease_fences = parse_wire_lease_fences(&request.lease_fences)
+                .map_err(RpcFailure::from_protocol)?;
+            if !lease_fences.is_empty() {
+                require_lease_fencing_capability(backend)?;
+            }
             let request: ProducerMultiTransactionalWrite =
                 request.try_into().map_err(RpcFailure::from_protocol)?;
-            let (outcome, observation) = backend
-                .write_producer_multi_transaction(tenant_id, request)
-                .await
-                .map_err(|error| record_producer_error(metrics, error))?;
+            let (outcome, observation) = if lease_fences.is_empty() {
+                backend
+                    .write_producer_multi_transaction(tenant_id, request)
+                    .await
+            } else {
+                backend
+                    .write_producer_multi_transaction_with_lease_fences(
+                        tenant_id,
+                        request,
+                        &lease_fences,
+                    )
+                    .await
+            }
+            .map_err(|error| record_producer_error(metrics, error))?;
             if observation.observed_expired_prediction {
                 metrics.producer_observed_expired_predicted();
             }
@@ -3458,7 +4190,115 @@ async fn dispatch_body(
                 outcome.into(),
             ))
         }
+        wire::request_envelope::Body::AcquireLease(request) => {
+            require_lease_fencing_capability(backend)?;
+            let request: AcquireLeaseRequest =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let started = Instant::now();
+            let outcome = backend
+                .acquire_lease(tenant_id, request)
+                .await
+                .map_err(RpcFailure::from_backend)?;
+            if !outcome.idempotent_replay {
+                metrics.lease_granted(outcome.lease.epoch > 1, started.elapsed());
+            }
+            Ok(wire::response_envelope::Body::AcquireLease(
+                wire::AcquireLeaseResponse {
+                    lease: Some((&outcome.lease).into()),
+                    idempotent_replay: outcome.idempotent_replay,
+                },
+            ))
+        }
+        wire::request_envelope::Body::ActivateLease(request) => {
+            require_lease_fencing_capability(backend)?;
+            let request: ActivateLeaseRequest =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let outcome = backend
+                .activate_lease(tenant_id, request)
+                .await
+                .map_err(RpcFailure::from_backend)?;
+            if !outcome.idempotent_replay {
+                metrics.lease_activated(outcome.takeover_duration_ms);
+            }
+            Ok(wire::response_envelope::Body::ActivateLease(
+                wire::ActivateLeaseResponse {
+                    lease: Some((&outcome.lease).into()),
+                    idempotent_replay: outcome.idempotent_replay,
+                },
+            ))
+        }
+        wire::request_envelope::Body::RenewLease(request) => {
+            require_lease_fencing_capability(backend)?;
+            let request: RenewLeaseRequest =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let outcome = backend
+                .renew_lease(tenant_id, request)
+                .await
+                .map_err(RpcFailure::from_backend)?;
+            if !outcome.idempotent_replay {
+                metrics.lease_renewed();
+            }
+            Ok(wire::response_envelope::Body::RenewLease(
+                wire::RenewLeaseResponse {
+                    lease: Some((&outcome.lease).into()),
+                    idempotent_replay: outcome.idempotent_replay,
+                },
+            ))
+        }
+        wire::request_envelope::Body::ReleaseLease(request) => {
+            require_lease_fencing_capability(backend)?;
+            let request: ReleaseLeaseRequest =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let outcome = backend
+                .release_lease(tenant_id, request)
+                .await
+                .map_err(RpcFailure::from_backend)?;
+            if !outcome.idempotent_replay {
+                metrics.lease_released();
+            }
+            Ok(wire::response_envelope::Body::ReleaseLease(
+                wire::ReleaseLeaseResponse {
+                    lease: Some((&outcome.lease).into()),
+                    idempotent_replay: outcome.idempotent_replay,
+                },
+            ))
+        }
+        wire::request_envelope::Body::GetLease(request) => {
+            require_lease_fencing_capability(backend)?;
+            let request: GetLeaseRequest = request.try_into().map_err(RpcFailure::from_protocol)?;
+            let outcome = backend
+                .get_lease(tenant_id, request)
+                .await
+                .map_err(RpcFailure::from_backend)?;
+            Ok(wire::response_envelope::Body::GetLease((&outcome).into()))
+        }
+        wire::request_envelope::Body::RotateLeaseAuthorityEra(request) => {
+            require_lease_fencing_capability(backend)?;
+            let request: RotateLeaseAuthorityEraRequest =
+                request.try_into().map_err(RpcFailure::from_protocol)?;
+            let outcome = backend
+                .rotate_lease_authority_era(tenant_id, request)
+                .await
+                .map_err(RpcFailure::from_backend)?;
+            metrics.lease_era_rotated();
+            Ok(wire::response_envelope::Body::RotateLeaseAuthorityEra(
+                outcome.into(),
+            ))
+        }
     }
+}
+
+fn require_lease_fencing_capability(backend: &dyn DbProxyBackend) -> Result<(), RpcFailure> {
+    if !backend.supports_lease_fencing() {
+        return Err(RpcFailure {
+            code: wire::ErrorCode::UnsupportedCapability,
+            public_message: format!(
+                "DBProxy backend does not support capability {LEASE_FENCING_CAPABILITY}"
+            ),
+            actual_revision: None,
+        });
+    }
+    Ok(())
 }
 
 fn require_producer_watermark_capability(backend: &dyn DbProxyBackend) -> Result<(), RpcFailure> {
@@ -3821,11 +4661,30 @@ impl RpcFailure {
                 public_message: error.to_string(),
                 actual_revision: None,
             },
-            StoreError::RevisionExhausted { .. } | StoreError::TradeVersionExhausted { .. } => {
-                tracing::error!(%error, "DBProxy revision exhausted");
+            StoreError::LeaseFenced { .. } => Self {
+                code: wire::ErrorCode::LeaseFenced,
+                public_message: error.to_string(),
+                actual_revision: None,
+            },
+            StoreError::LeaseHeldByOther { .. } | StoreError::LeaseRequestConflict { .. } => Self {
+                code: wire::ErrorCode::LeaseConflict,
+                public_message: error.to_string(),
+                actual_revision: None,
+            },
+            StoreError::LeaseAuthorityUnavailable { .. } => Self {
+                code: wire::ErrorCode::LeaseAuthorityUnavailable,
+                public_message: error.to_string(),
+                actual_revision: None,
+            },
+            StoreError::RevisionExhausted { .. }
+            | StoreError::TradeVersionExhausted { .. }
+            | StoreError::LeaseEpochExhausted { .. }
+            | StoreError::LeaseRevisionExhausted { .. }
+            | StoreError::LeaseEraExhausted { .. } => {
+                tracing::error!(%error, "DBProxy monotonic counter exhausted");
                 Self {
                     code: wire::ErrorCode::Internal,
-                    public_message: "revision exhausted".to_string(),
+                    public_message: "monotonic counter exhausted".to_string(),
                     actual_revision: None,
                 }
             }
@@ -4243,12 +5102,14 @@ mod tests {
                     payload: vec![0; 4],
                     expected_revision: None,
                     updated_at_unix_ms: 1,
+                    lease_fences: Vec::new(),
                 },
             )),
             &backend,
             "default",
             &metrics,
             3,
+            DbProxyServiceMode::Full,
         )
         .await;
         let error = result.unwrap_err();
@@ -4355,6 +5216,7 @@ mod tests {
                         payload: b"ok".to_vec(),
                         expected_revision: None,
                         updated_at_unix_ms: 1,
+                        lease_fences: Vec::new(),
                     },
                 )),
             })),
@@ -4540,6 +5402,7 @@ mod tests {
                         payload: b"in-flight".to_vec(),
                         expected_revision: None,
                         updated_at_unix_ms: 1,
+                        lease_fences: Vec::new(),
                     },
                 )),
             })),
@@ -4861,6 +5724,7 @@ mod tests {
                             expected_revision: 0,
                             updated_at_unix_ms: 1,
                             result: b"small-req".to_vec(),
+                            lease_fences: Vec::new(),
                         },
                     )),
                 })),
@@ -5013,6 +5877,7 @@ mod tests {
             payload: Vec::new(),
             expected_revision: None,
             updated_at_unix_ms: 1,
+            lease_fences: Vec::new(),
         };
         let tx_write = wire::TransactionalRecordWrite {
             record: Some(record.clone()),
@@ -5092,6 +5957,7 @@ mod tests {
         assert!(request_exceeds_ordering_limits(Some(
             &wire::request_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotRequest {
                 writes: vec![write.clone(); MAX_BATCH_SNAPSHOT_WRITES + 1],
+                lease_fences: Vec::new(),
             })
         )));
         assert!(request_exceeds_ordering_limits(Some(
@@ -5107,6 +5973,7 @@ mod tests {
                     operation_id: "op".to_string(),
                     writes: vec![tx_write.clone(); MAX_TRANSACTION_RECORDS + 1],
                     result: Vec::new(),
+                    lease_fences: Vec::new(),
                 }
             )
         )));
@@ -5117,6 +5984,7 @@ mod tests {
                 result: Vec::new(),
                 appends: Vec::new(),
                 outbox_events: vec![wire::OutboxEvent::default(); MAX_OUTBOX_EVENTS + 1],
+                lease_fences: Vec::new(),
             })
         )));
         assert!(!request_exceeds_ordering_limits(Some(
@@ -5214,5 +6082,42 @@ mod tests {
             ProtocolError::Io(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut
         ));
         assert!(*closed_rx.borrow());
+    }
+
+    #[test]
+    fn request_ordering_serializes_era_rotation_around_lease_resources_without_serializing_distinct_resources()
+     {
+        let mut ordering = RequestOrdering::default();
+
+        // Two distinct lease resources run concurrently with zero mutual predecessors.
+        let (preds_a, done_a) = ordering.admit(HashSet::from([OrderKey::LeaseResource(
+            "map_instance".into(),
+            "r-1".into(),
+        )]));
+        assert!(preds_a.is_empty());
+        let (preds_b, done_b) = ordering.admit(HashSet::from([OrderKey::LeaseResource(
+            "map_instance".into(),
+            "r-2".into(),
+        )]));
+        assert!(preds_b.is_empty());
+
+        // Pipelined RotateLeaseAuthorityEra must wait on BOTH in-flight lease resources.
+        let (preds_rot, done_rot) = ordering.admit(HashSet::from([OrderKey::LeaseAuthority]));
+        assert_eq!(preds_rot.len(), 2);
+
+        // Subsequent distinct lease resources wait on RotateLeaseAuthorityEra, not on each other.
+        let (preds_c, done_c) = ordering.admit(HashSet::from([OrderKey::LeaseResource(
+            "map_instance".into(),
+            "r-3".into(),
+        )]));
+        assert_eq!(preds_c.len(), 1);
+        let (preds_d, done_d) = ordering.admit(HashSet::from([OrderKey::LeaseResource(
+            "map_instance".into(),
+            "r-4".into(),
+        )]));
+        assert_eq!(preds_d.len(), 1);
+        assert!(preds_c[0].same_channel(&preds_d[0]));
+
+        drop((done_a, done_b, done_rot, done_c, done_d));
     }
 }

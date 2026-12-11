@@ -57,6 +57,15 @@ const PRIMARY_KEYS: &[(&str, &[&str])] = &[
             "record_key",
         ],
     ),
+    ("dbproxy_lease_authorities", &["tenant_id"]),
+    (
+        "dbproxy_resource_leases",
+        &["tenant_id", "resource_type", "resource_id"],
+    ),
+    (
+        "dbproxy_lease_requests",
+        &["tenant_id", "resource_type", "resource_id", "request_id"],
+    ),
 ];
 
 // 名称属于迁移契约；主键名称由 PG 决定，只校验结构。
@@ -240,6 +249,24 @@ const SECONDARY: &[RequiredIndex] = &[
         "dbproxy_append_fact_hot_entries",
         "dbproxy_append_fact_hot_entries_key",
         &["namespace", "record_key"],
+        "",
+    ),
+    index(
+        "dbproxy_resource_leases",
+        "dbproxy_resource_leases_state_expiry",
+        &["tenant_id", "state", "expires_at_unix_ms"],
+        "",
+    ),
+    index(
+        "dbproxy_lease_requests",
+        "dbproxy_lease_requests_created_at",
+        &[
+            "created_at",
+            "tenant_id",
+            "resource_type",
+            "resource_id",
+            "request_id",
+        ],
         "",
     ),
 ];

@@ -26,22 +26,25 @@ use thiserror::Error;
 mod request_budget;
 use request_budget::RequestBudget;
 use tiangz_dbproxy_core::{
-    AdvanceProducerWatermarkRequest, AsyncMultiRecordTransactionStore, AsyncSnapshotStore,
-    AsyncTradeStore, AsyncTransactionalStore, GetProducerStreamResultRequest,
-    MultiRecordTransactionReceipt, MultiRecordTransactionalWrite,
-    MultiRecordTransactionalWriteOutcome, OpenProducerStreamRequest, PRODUCER_WATERMARK_CAPABILITY,
-    ProducerEpochSealOutcome, ProducerMultiTransactionOutcome, ProducerMultiTransactionalWrite,
-    ProducerStreamResultRecord, ProducerStreamState, ProducerWatermarkAdvanceOutcome, RecordKey,
-    Revision, SealProducerEpochRequest, SkipProducerSeqOutcome, SkipProducerStreamSeqRequest,
-    SnapshotEnvelope, SnapshotWrite, SnapshotWriteOutcome, TradeEnvelope, TradeReceipt,
-    TradeTransaction, TradeTransactionOutcome, TransactionReceipt, TransactionRecordReceipt,
-    TransactionalWrite, TransactionalWriteOutcome,
+    AcquireLeaseRequest, ActivateLeaseRequest, AdvanceProducerWatermarkRequest,
+    AsyncMultiRecordTransactionStore, AsyncSnapshotStore, AsyncTradeStore, AsyncTransactionalStore,
+    GetLeaseOutcome, GetLeaseRequest, GetProducerStreamResultRequest, LEASE_FENCING_CAPABILITY,
+    LeaseFenceToken, LeaseMutationOutcome, MultiRecordTransactionReceipt,
+    MultiRecordTransactionalWrite, MultiRecordTransactionalWriteOutcome, OpenProducerStreamRequest,
+    PRODUCER_WATERMARK_CAPABILITY, ProducerEpochSealOutcome, ProducerMultiTransactionOutcome,
+    ProducerMultiTransactionalWrite, ProducerStreamResultRecord, ProducerStreamState,
+    ProducerWatermarkAdvanceOutcome, RecordKey, ReleaseLeaseRequest, RenewLeaseRequest, Revision,
+    RotateLeaseAuthorityEraOutcome, RotateLeaseAuthorityEraRequest, SealProducerEpochRequest,
+    SkipProducerSeqOutcome, SkipProducerStreamSeqRequest, SnapshotEnvelope, SnapshotWrite,
+    SnapshotWriteOutcome, TradeEnvelope, TradeReceipt, TradeTransaction, TradeTransactionOutcome,
+    TransactionReceipt, TransactionRecordReceipt, TransactionalWrite, TransactionalWriteOutcome,
+    normalize_lease_fences,
 };
 use tiangz_dbproxy_protocol::{
     DEFAULT_MAX_FRAME_BYTES, MAX_AUTH_TOKEN_BYTES, MAX_BATCH_LOAD_RECORDS,
     MAX_BATCH_SNAPSHOT_WRITES, MAX_CLIENT_NAME_BYTES, MAX_TRANSACTION_RECORDS,
-    PROTOCOL_FINGERPRINT, PROTOCOL_VERSION, ProtocolError, encoded_frame_len, read_message, wire,
-    write_message,
+    PROTOCOL_FINGERPRINT, PROTOCOL_VERSION, ProtocolError, encoded_frame_len, read_message,
+    to_wire_lease_fences, wire, write_message,
 };
 #[cfg(test)]
 use tokio::time::timeout;
@@ -721,6 +724,16 @@ impl DbProxyClientPool {
         self.write_client(&request.record).save(request).await
     }
 
+    pub async fn save_with_lease_fences(
+        &self,
+        request: SnapshotWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<SnapshotWriteOutcome, ClientError> {
+        self.write_client(&request.record)
+            .save_with_lease_fences(request, lease_fences)
+            .await
+    }
+
     pub async fn save_multi(
         &self,
         requests: &[SnapshotWrite],
@@ -729,6 +742,19 @@ impl DbProxyClientPool {
             .first()
             .ok_or(ClientError::InvalidConfig("batch save writes are empty"))?;
         self.write_client(&first.record).save_multi(requests).await
+    }
+
+    pub async fn save_multi_with_lease_fences(
+        &self,
+        requests: &[SnapshotWrite],
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<Vec<BatchSnapshotWriteOutcome>, ClientError> {
+        let first = requests
+            .first()
+            .ok_or(ClientError::InvalidConfig("batch save writes are empty"))?;
+        self.write_client(&first.record)
+            .save_multi_with_lease_fences(requests, lease_fences)
+            .await
     }
 
     pub async fn enqueue_snapshot(&self, request: SnapshotWrite) -> Result<(), ClientError> {
@@ -758,6 +784,16 @@ impl DbProxyClientPool {
             .await
     }
 
+    pub async fn apply_transaction_with_lease_fences(
+        &self,
+        request: TransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<TransactionalWriteOutcome, ClientError> {
+        self.write_client(&request.record)
+            .apply_transaction_with_lease_fences(request, lease_fences)
+            .await
+    }
+
     pub async fn load_transaction(
         &self,
         operation_id: &str,
@@ -774,6 +810,16 @@ impl DbProxyClientPool {
     ) -> Result<MultiRecordTransactionalWriteOutcome, ClientError> {
         self.write_client_for_operation(&request.operation_id)
             .apply_multi_transaction(request)
+            .await
+    }
+
+    pub async fn apply_multi_transaction_with_lease_fences(
+        &self,
+        request: MultiRecordTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, ClientError> {
+        self.write_client_for_operation(&request.operation_id)
+            .apply_multi_transaction_with_lease_fences(request, lease_fences)
             .await
     }
 
@@ -794,6 +840,17 @@ impl DbProxyClientPool {
     ) -> Result<MultiRecordTransactionalWriteOutcome, ClientError> {
         self.write_client_for_operation(&request.operation_id)
             .commit_records(request, effects)
+            .await
+    }
+
+    pub async fn commit_records_with_lease_fences(
+        &self,
+        request: MultiRecordTransactionalWrite,
+        effects: tiangz_dbproxy_core::CommitEffects,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, ClientError> {
+        self.write_client_for_operation(&request.operation_id)
+            .commit_records_with_lease_fences(request, effects, lease_fences)
             .await
     }
 
@@ -847,6 +904,16 @@ impl DbProxyClientPool {
             .await
     }
 
+    pub async fn write_producer_multi_transaction_with_lease_fences(
+        &self,
+        request: ProducerMultiTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<ProducerMultiTransactionOutcome, ClientError> {
+        self.write_client_for_operation(&request.producer_id)
+            .write_producer_multi_transaction_with_lease_fences(request, lease_fences)
+            .await
+    }
+
     pub async fn get_producer_stream_result(
         &self,
         request: GetProducerStreamResultRequest,
@@ -880,6 +947,72 @@ impl DbProxyClientPool {
     ) -> Result<ProducerEpochSealOutcome, ClientError> {
         self.write_client_for_operation(&request.producer_id)
             .seal_producer_epoch(request)
+            .await
+    }
+
+    pub fn supports_lease_fencing(&self) -> bool {
+        self.write_clients
+            .iter()
+            .chain(self.read_clients.iter())
+            .all(DbProxyClient::supports_lease_fencing)
+    }
+
+    pub async fn acquire_lease(
+        &self,
+        request: AcquireLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, ClientError> {
+        let route_key = format!("{}/{}", request.resource_type, request.resource_id);
+        self.write_client_for_operation(&route_key)
+            .acquire_lease(request)
+            .await
+    }
+
+    pub async fn activate_lease(
+        &self,
+        request: ActivateLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, ClientError> {
+        let route_key = format!("{}/{}", request.resource_type, request.resource_id);
+        self.write_client_for_operation(&route_key)
+            .activate_lease(request)
+            .await
+    }
+
+    pub async fn renew_lease(
+        &self,
+        request: RenewLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, ClientError> {
+        let route_key = format!("{}/{}", request.resource_type, request.resource_id);
+        self.write_client_for_operation(&route_key)
+            .renew_lease(request)
+            .await
+    }
+
+    pub async fn release_lease(
+        &self,
+        request: ReleaseLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, ClientError> {
+        let route_key = format!("{}/{}", request.resource_type, request.resource_id);
+        self.write_client_for_operation(&route_key)
+            .release_lease(request)
+            .await
+    }
+
+    pub async fn get_lease(
+        &self,
+        request: GetLeaseRequest,
+    ) -> Result<GetLeaseOutcome, ClientError> {
+        let route_key = format!("{}/{}", request.resource_type, request.resource_id);
+        self.read_client_for_operation(&route_key)
+            .get_lease(request)
+            .await
+    }
+
+    pub async fn rotate_lease_authority_era(
+        &self,
+        request: RotateLeaseAuthorityEraRequest,
+    ) -> Result<RotateLeaseAuthorityEraOutcome, ClientError> {
+        self.write_client_for_operation("lease-authority-era")
+            .rotate_lease_authority_era(request)
             .await
     }
 
@@ -998,7 +1131,10 @@ impl DbProxyClient {
                 protocol_fingerprint: PROTOCOL_FINGERPRINT.to_string(),
                 auth_token: config.auth_token.clone(),
                 client_name: config.client_name.clone(),
-                capabilities: vec![PRODUCER_WATERMARK_CAPABILITY.to_string()],
+                capabilities: vec![
+                    PRODUCER_WATERMARK_CAPABILITY.to_string(),
+                    LEASE_FENCING_CAPABILITY.to_string(),
+                ],
                 required_capabilities: config.required_capabilities.clone(),
             })),
         };
@@ -1409,11 +1545,30 @@ impl DbProxyClient {
     }
 
     pub async fn save(&self, request: SnapshotWrite) -> Result<SnapshotWriteOutcome, ClientError> {
+        self.save_with_lease_fences(request, &[]).await
+    }
+
+    /// 携带可选租约凭证执行单条快照保存；若携带非空凭证而服务端未协商 `lease_fencing_v1`，客户端先安全拒收。
+    /// Saves a snapshot with optional same-transaction `LeaseFenceToken` enforcement.
+    pub async fn save_with_lease_fences(
+        &self,
+        request: SnapshotWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<SnapshotWriteOutcome, ClientError> {
+        let wire_fences = if lease_fences.is_empty() {
+            Vec::new()
+        } else {
+            self.require_lease_fencing_support()?;
+            let normalized = normalize_lease_fences(lease_fences).map_err(ProtocolError::from)?;
+            to_wire_lease_fences(&normalized)
+        };
         let budget = RequestBudget::new(self.config.request_timeout)?;
         let expected_revision = request.expected_revision;
+        let mut wire_req: wire::SaveSnapshotRequest = (&request).into();
+        wire_req.lease_fences = wire_fences;
         self.call_parsed(
             budget,
-            wire::request_envelope::Body::SaveSnapshot((&request).into()),
+            wire::request_envelope::Body::SaveSnapshot(wire_req),
             |response| {
                 let Some(wire::response_envelope::Body::SaveSnapshot(result)) = response.body
                 else {
@@ -1431,12 +1586,30 @@ impl DbProxyClient {
         &self,
         requests: &[SnapshotWrite],
     ) -> Result<Vec<BatchSnapshotWriteOutcome>, ClientError> {
+        self.save_multi_with_lease_fences(requests, &[]).await
+    }
+
+    /// 携带可选批级租约凭证执行批量快照保存。
+    /// Saves a snapshot batch with optional batch-level same-transaction `LeaseFenceToken` enforcement.
+    pub async fn save_multi_with_lease_fences(
+        &self,
+        requests: &[SnapshotWrite],
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<Vec<BatchSnapshotWriteOutcome>, ClientError> {
+        let wire_fences = if lease_fences.is_empty() {
+            Vec::new()
+        } else {
+            self.require_lease_fencing_support()?;
+            let normalized = normalize_lease_fences(lease_fences).map_err(ProtocolError::from)?;
+            to_wire_lease_fences(&normalized)
+        };
         let budget = RequestBudget::new(self.config.request_timeout)?;
         validate_snapshot_write_batch(requests)?;
         self.call_parsed(
             budget,
             wire::request_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotRequest {
                 writes: requests.iter().map(Into::into).collect(),
+                lease_fences: wire_fences,
             }),
             |response| {
                 let Some(wire::response_envelope::Body::SaveMultiSnapshot(result)) = response.body
@@ -1541,15 +1714,34 @@ impl DbProxyClient {
         &self,
         request: TransactionalWrite,
     ) -> Result<TransactionalWriteOutcome, ClientError> {
+        self.apply_transaction_with_lease_fences(request, &[]).await
+    }
+
+    /// 携带可选租约凭证执行单记录事务写入。
+    /// Applies a single-record transactional write with optional same-transaction `LeaseFenceToken` enforcement.
+    pub async fn apply_transaction_with_lease_fences(
+        &self,
+        request: TransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<TransactionalWriteOutcome, ClientError> {
+        let wire_fences = if lease_fences.is_empty() {
+            Vec::new()
+        } else {
+            self.require_lease_fencing_support()?;
+            let normalized = normalize_lease_fences(lease_fences).map_err(ProtocolError::from)?;
+            to_wire_lease_fences(&normalized)
+        };
         let budget = RequestBudget::new(self.config.request_timeout)?;
         let expected_new_revision = request
             .expected_revision
             .0
             .checked_add(1)
             .ok_or(ClientError::InvalidConfig("expected revision overflow"))?;
+        let mut wire_req: wire::ApplyTransactionRequest = (&request).into();
+        wire_req.lease_fences = wire_fences;
         self.call_parsed(
             budget,
-            wire::request_envelope::Body::ApplyTransaction((&request).into()),
+            wire::request_envelope::Body::ApplyTransaction(wire_req),
             |response| {
                 let Some(wire::response_envelope::Body::ApplyTransaction(result)) = response.body
                 else {
@@ -1698,7 +1890,25 @@ impl DbProxyClient {
         &self,
         request: ProducerMultiTransactionalWrite,
     ) -> Result<ProducerMultiTransactionOutcome, ClientError> {
+        self.write_producer_multi_transaction_with_lease_fences(request, &[])
+            .await
+    }
+
+    /// 携带可选租约凭证在生产者水位线流内原子提交多记录事务。
+    /// Atomically writes a lease-fenced multi-record transaction inside a producer watermark stream.
+    pub async fn write_producer_multi_transaction_with_lease_fences(
+        &self,
+        request: ProducerMultiTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<ProducerMultiTransactionOutcome, ClientError> {
         self.require_producer_watermark_support()?;
+        let wire_fences = if lease_fences.is_empty() {
+            Vec::new()
+        } else {
+            self.require_lease_fencing_support()?;
+            let normalized = normalize_lease_fences(lease_fences).map_err(ProtocolError::from)?;
+            to_wire_lease_fences(&normalized)
+        };
         let budget = RequestBudget::new(self.config.request_timeout)?;
         if request.writes.is_empty() || request.writes.len() > MAX_TRANSACTION_RECORDS {
             return Err(ClientError::InvalidConfig(
@@ -1720,9 +1930,11 @@ impl DbProxyClient {
             })
             .collect::<Result<HashMap<_, _>, ClientError>>()?;
         let expected_result = request.result.clone();
+        let mut wire_req: wire::WriteProducerMultiTransactionRequest = (&request).into();
+        wire_req.lease_fences = wire_fences;
         self.call_parsed(
             budget,
-            wire::request_envelope::Body::WriteProducerMultiTransaction((&request).into()),
+            wire::request_envelope::Body::WriteProducerMultiTransaction(wire_req),
             move |response| {
                 let Some(wire::response_envelope::Body::WriteProducerMultiTransaction(reply)) =
                     response.body
@@ -1908,11 +2120,264 @@ impl DbProxyClient {
         .await
     }
 
+    /// 返回当前已连接的服务端是否协商启用了 `lease_fencing_v1` 能力。
+    /// Returns true if the connected server advertised `lease_fencing_v1`.
+    pub fn supports_lease_fencing(&self) -> bool {
+        self.current().supports_capability(LEASE_FENCING_CAPABILITY)
+    }
+
+    fn require_lease_fencing_support(&self) -> Result<(), ClientError> {
+        if !self.supports_lease_fencing() {
+            return Err(ClientError::Remote(RemoteError {
+                code: wire::ErrorCode::UnsupportedCapability,
+                message: format!(
+                    "DBProxy server does not support capability {LEASE_FENCING_CAPABILITY}"
+                ),
+                actual_revision: None,
+            }));
+        }
+        Ok(())
+    }
+
+    /// 抢占或接管跨机器资源租约（`pending` 态返回单调递增 `epoch`）。
+    /// Acquires or takes over a cross-machine resource lease in `pending` state.
+    pub async fn acquire_lease(
+        &self,
+        request: AcquireLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, ClientError> {
+        self.require_lease_fencing_support()?;
+        request.validate().map_err(ProtocolError::from)?;
+        let expected_type = request.resource_type.clone();
+        let expected_id = request.resource_id.clone();
+        let expected_owner = request.owner_instance.clone();
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::AcquireLease((&request).into()),
+            move |response| {
+                let Some(wire::response_envelope::Body::AcquireLease(reply)) = response.body else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "acquire_lease returned another response type",
+                    ));
+                };
+                let outcome: LeaseMutationOutcome = reply.try_into().map_err(ClientError::from)?;
+                if outcome.lease.resource_type != expected_type
+                    || outcome.lease.resource_id != expected_id
+                    || outcome.lease.owner_instance != expected_owner
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "acquire_lease response identity mismatch",
+                    ));
+                }
+                Ok(outcome)
+            },
+        )
+        .await
+    }
+
+    /// 激活未过期的 `pending` 租约为 `active`。
+    /// Activates an unexpired `pending` lease into `active`.
+    pub async fn activate_lease(
+        &self,
+        request: ActivateLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, ClientError> {
+        self.require_lease_fencing_support()?;
+        request.validate().map_err(ProtocolError::from)?;
+        let expected_type = request.resource_type.clone();
+        let expected_id = request.resource_id.clone();
+        let expected_era = request.authority_era;
+        let expected_epoch = request.epoch;
+        let expected_owner = request.owner_instance.clone();
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::ActivateLease((&request).into()),
+            move |response| {
+                let Some(wire::response_envelope::Body::ActivateLease(reply)) = response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "activate_lease returned another response type",
+                    ));
+                };
+                let outcome: LeaseMutationOutcome = reply.try_into().map_err(ClientError::from)?;
+                if outcome.lease.resource_type != expected_type
+                    || outcome.lease.resource_id != expected_id
+                    || outcome.lease.authority_era != expected_era
+                    || outcome.lease.epoch != expected_epoch
+                    || outcome.lease.owner_instance != expected_owner
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "activate_lease response identity mismatch",
+                    ));
+                }
+                Ok(outcome)
+            },
+        )
+        .await
+    }
+
+    /// 续租当前处于 `active` 且未过期的租约。
+    /// Renews an active, unexpired resource lease.
+    pub async fn renew_lease(
+        &self,
+        request: RenewLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, ClientError> {
+        self.require_lease_fencing_support()?;
+        request.validate().map_err(ProtocolError::from)?;
+        let expected_type = request.resource_type.clone();
+        let expected_id = request.resource_id.clone();
+        let expected_era = request.authority_era;
+        let expected_epoch = request.epoch;
+        let expected_owner = request.owner_instance.clone();
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::RenewLease((&request).into()),
+            move |response| {
+                let Some(wire::response_envelope::Body::RenewLease(reply)) = response.body else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "renew_lease returned another response type",
+                    ));
+                };
+                let outcome: LeaseMutationOutcome = reply.try_into().map_err(ClientError::from)?;
+                if outcome.lease.resource_type != expected_type
+                    || outcome.lease.resource_id != expected_id
+                    || outcome.lease.authority_era != expected_era
+                    || outcome.lease.epoch != expected_epoch
+                    || outcome.lease.owner_instance != expected_owner
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "renew_lease response identity mismatch",
+                    ));
+                }
+                Ok(outcome)
+            },
+        )
+        .await
+    }
+
+    /// 主动释放当前租约（`epoch` 永久保留不归零）。
+    /// Releases a `pending` or `active` lease while retaining its monotonic `epoch`.
+    pub async fn release_lease(
+        &self,
+        request: ReleaseLeaseRequest,
+    ) -> Result<LeaseMutationOutcome, ClientError> {
+        self.require_lease_fencing_support()?;
+        request.validate().map_err(ProtocolError::from)?;
+        let expected_type = request.resource_type.clone();
+        let expected_id = request.resource_id.clone();
+        let expected_era = request.authority_era;
+        let expected_epoch = request.epoch;
+        let expected_owner = request.owner_instance.clone();
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::ReleaseLease((&request).into()),
+            move |response| {
+                let Some(wire::response_envelope::Body::ReleaseLease(reply)) = response.body else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "release_lease returned another response type",
+                    ));
+                };
+                let outcome: LeaseMutationOutcome = reply.try_into().map_err(ClientError::from)?;
+                if outcome.lease.resource_type != expected_type
+                    || outcome.lease.resource_id != expected_id
+                    || outcome.lease.authority_era != expected_era
+                    || outcome.lease.epoch != expected_epoch
+                    || outcome.lease.owner_instance != expected_owner
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "release_lease response identity mismatch",
+                    ));
+                }
+                Ok(outcome)
+            },
+        )
+        .await
+    }
+
+    /// 只读查询租约记录与权威时钟/可写状态。
+    /// Read-only query for a resource lease, authority era, writability, and clock.
+    pub async fn get_lease(
+        &self,
+        request: GetLeaseRequest,
+    ) -> Result<GetLeaseOutcome, ClientError> {
+        self.require_lease_fencing_support()?;
+        request.validate().map_err(ProtocolError::from)?;
+        let expected_type = request.resource_type.clone();
+        let expected_id = request.resource_id.clone();
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::GetLease((&request).into()),
+            move |response| {
+                let Some(wire::response_envelope::Body::GetLease(reply)) = response.body else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "get_lease returned another response type",
+                    ));
+                };
+                let outcome: GetLeaseOutcome = reply.try_into().map_err(ClientError::from)?;
+                if let Some(ref lease) = outcome.lease
+                    && (lease.resource_type != expected_type || lease.resource_id != expected_id)
+                {
+                    return Err(ClientError::UnexpectedResponse(
+                        "get_lease response identity mismatch",
+                    ));
+                }
+                Ok(outcome)
+            },
+        )
+        .await
+    }
+
+    /// 备份恢复或权威重建后旋转租户 `authority_era`，使全部旧代次凭证立即失效。
+    /// Rotates tenant `authority_era` after backup restore, invalidating all prior credentials.
+    pub async fn rotate_lease_authority_era(
+        &self,
+        request: RotateLeaseAuthorityEraRequest,
+    ) -> Result<RotateLeaseAuthorityEraOutcome, ClientError> {
+        self.require_lease_fencing_support()?;
+        request.validate().map_err(ProtocolError::from)?;
+        let budget = RequestBudget::new(self.config.request_timeout)?;
+        self.call_parsed(
+            budget,
+            wire::request_envelope::Body::RotateLeaseAuthorityEra((&request).into()),
+            |response| {
+                let Some(wire::response_envelope::Body::RotateLeaseAuthorityEra(reply)) =
+                    response.body
+                else {
+                    return Err(ClientError::UnexpectedResponse(
+                        "rotate_lease_authority_era returned another response type",
+                    ));
+                };
+                let outcome: RotateLeaseAuthorityEraOutcome =
+                    reply.try_into().map_err(ClientError::from)?;
+                if outcome.new_authority_era <= outcome.previous_authority_era {
+                    return Err(ClientError::UnexpectedResponse(
+                        "rotate_lease_authority_era did not advance authority_era",
+                    ));
+                }
+                Ok(outcome)
+            },
+        )
+        .await
+    }
+
     pub async fn apply_multi_transaction(
         &self,
         request: MultiRecordTransactionalWrite,
     ) -> Result<MultiRecordTransactionalWriteOutcome, ClientError> {
-        self.apply_records(request, None).await
+        self.apply_records(request, None, &[]).await
+    }
+
+    /// 携带可选租约凭证执行多记录事务写入。
+    /// Applies a multi-record transactional write with optional same-transaction `LeaseFenceToken` enforcement.
+    pub async fn apply_multi_transaction_with_lease_fences(
+        &self,
+        request: MultiRecordTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, ClientError> {
+        self.apply_records(request, None, lease_fences).await
     }
 
     pub async fn commit_records(
@@ -1920,14 +2385,34 @@ impl DbProxyClient {
         request: MultiRecordTransactionalWrite,
         effects: tiangz_dbproxy_core::CommitEffects,
     ) -> Result<MultiRecordTransactionalWriteOutcome, ClientError> {
-        self.apply_records(request, Some(effects)).await
+        self.apply_records(request, Some(effects), &[]).await
+    }
+
+    /// 携带可选租约凭证原子提交多记录事务与通用效果。
+    /// Commits multi-record writes and effects with optional same-transaction `LeaseFenceToken` enforcement.
+    pub async fn commit_records_with_lease_fences(
+        &self,
+        request: MultiRecordTransactionalWrite,
+        effects: tiangz_dbproxy_core::CommitEffects,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<MultiRecordTransactionalWriteOutcome, ClientError> {
+        self.apply_records(request, Some(effects), lease_fences)
+            .await
     }
 
     async fn apply_records(
         &self,
         request: MultiRecordTransactionalWrite,
         effects: Option<tiangz_dbproxy_core::CommitEffects>,
+        lease_fences: &[LeaseFenceToken],
     ) -> Result<MultiRecordTransactionalWriteOutcome, ClientError> {
+        let wire_fences = if lease_fences.is_empty() {
+            Vec::new()
+        } else {
+            self.require_lease_fencing_support()?;
+            let normalized = normalize_lease_fences(lease_fences).map_err(ProtocolError::from)?;
+            to_wire_lease_fences(&normalized)
+        };
         let budget = RequestBudget::new(self.config.request_timeout)?;
         if request.writes.is_empty() || request.writes.len() > MAX_TRANSACTION_RECORDS {
             return Err(ClientError::InvalidConfig(
@@ -1964,6 +2449,7 @@ impl DbProxyClient {
                 result: request.result,
                 appends: effects.appends.iter().map(Into::into).collect(),
                 outbox_events: effects.outbox_events.iter().map(Into::into).collect(),
+                lease_fences: wire_fences,
             })
         } else {
             wire::request_envelope::Body::ApplyMultiTransaction(
@@ -1971,6 +2457,7 @@ impl DbProxyClient {
                     operation_id: request.operation_id,
                     writes: request.writes.iter().map(Into::into).collect(),
                     result: request.result,
+                    lease_fences: wire_fences,
                 },
             )
         };
@@ -2591,7 +3078,8 @@ fn is_mutating_request(body: &wire::request_envelope::Body) -> bool {
         | wire::request_envelope::Body::LoadMultiTransaction(_)
         | wire::request_envelope::Body::LoadTrade(_)
         | wire::request_envelope::Body::LoadTradeTransaction(_)
-        | wire::request_envelope::Body::GetProducerStreamResult(_) => false,
+        | wire::request_envelope::Body::GetProducerStreamResult(_)
+        | wire::request_envelope::Body::GetLease(_) => false,
         wire::request_envelope::Body::SaveSnapshot(_)
         | wire::request_envelope::Body::SaveMultiSnapshot(_)
         | wire::request_envelope::Body::EnqueueSnapshot(_)
@@ -2604,7 +3092,12 @@ fn is_mutating_request(body: &wire::request_envelope::Body) -> bool {
         | wire::request_envelope::Body::WriteProducerMultiTransaction(_)
         | wire::request_envelope::Body::SkipProducerStreamSeq(_)
         | wire::request_envelope::Body::AdvanceProducerWatermark(_)
-        | wire::request_envelope::Body::SealProducerEpoch(_) => true,
+        | wire::request_envelope::Body::SealProducerEpoch(_)
+        | wire::request_envelope::Body::AcquireLease(_)
+        | wire::request_envelope::Body::ActivateLease(_)
+        | wire::request_envelope::Body::RenewLease(_)
+        | wire::request_envelope::Body::ReleaseLease(_)
+        | wire::request_envelope::Body::RotateLeaseAuthorityEra(_) => true,
     }
 }
 
@@ -2632,6 +3125,12 @@ fn request_operation(body: &wire::request_envelope::Body) -> &'static str {
         wire::request_envelope::Body::SkipProducerStreamSeq(_) => "skip_producer_stream_seq",
         wire::request_envelope::Body::AdvanceProducerWatermark(_) => "advance_producer_watermark",
         wire::request_envelope::Body::SealProducerEpoch(_) => "seal_producer_epoch",
+        wire::request_envelope::Body::AcquireLease(_) => "acquire_lease",
+        wire::request_envelope::Body::ActivateLease(_) => "activate_lease",
+        wire::request_envelope::Body::RenewLease(_) => "renew_lease",
+        wire::request_envelope::Body::ReleaseLease(_) => "release_lease",
+        wire::request_envelope::Body::GetLease(_) => "get_lease",
+        wire::request_envelope::Body::RotateLeaseAuthorityEra(_) => "rotate_lease_authority_era",
     }
 }
 

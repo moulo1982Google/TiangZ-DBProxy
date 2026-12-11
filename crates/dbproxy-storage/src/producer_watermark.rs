@@ -11,14 +11,15 @@ use std::collections::HashMap;
 
 use tiangz_dbproxy_core::{
     AdvanceProducerWatermarkRequest, DEFAULT_MAX_UNACKED_WINDOW, GetProducerStreamResultRequest,
-    OpenProducerStreamRequest, PRODUCER_DIGEST_BYTES, PRODUCER_MULTI_TRANSACTION_OP_KIND,
-    PRODUCER_SKIP_OP_KIND, ProducerEnforcementMode, ProducerEpochSealOutcome,
-    ProducerMultiTransactionOutcome, ProducerMultiTransactionalWrite, ProducerStreamResultOutcome,
-    ProducerStreamResultRecord, ProducerStreamState, ProducerWatermarkAdvanceOutcome,
-    ProducerWatermarkStats, Revision, SealProducerEpochRequest, SkipProducerSeqOutcome,
-    SkipProducerStreamSeqRequest, StoreError, TransactionRecordReceipt,
+    LeaseFenceToken, OpenProducerStreamRequest, PRODUCER_DIGEST_BYTES,
+    PRODUCER_MULTI_TRANSACTION_OP_KIND, PRODUCER_SKIP_OP_KIND, ProducerEnforcementMode,
+    ProducerEpochSealOutcome, ProducerMultiTransactionOutcome, ProducerMultiTransactionalWrite,
+    ProducerStreamResultOutcome, ProducerStreamResultRecord, ProducerStreamState,
+    ProducerWatermarkAdvanceOutcome, ProducerWatermarkStats, Revision, SealProducerEpochRequest,
+    SkipProducerSeqOutcome, SkipProducerStreamSeqRequest, StoreError, TransactionRecordReceipt,
     compute_producer_skip_digest, decode_producer_result_outcome, encode_producer_result_outcome,
-    format_producer_operation_id, validate_max_unacked_window, validate_persisted_text,
+    format_producer_operation_id, normalize_lease_fences, validate_max_unacked_window,
+    validate_persisted_text,
 };
 use tokio_postgres::Transaction;
 
@@ -385,8 +386,26 @@ WHERE tenant_id = $1 AND producer_id = $2 AND epoch = $3
         tenant_id: &str,
         request: ProducerMultiTransactionalWrite,
     ) -> Result<(ProducerMultiTransactionOutcome, ProducerStreamObservation), StorageError> {
+        self.write_producer_multi_transaction_with_lease_fences(tenant_id, request, &[])
+            .await
+    }
+
+    /// 携带可选租约凭证在固定全局锁序下原子执行水位线多记录事务写入：
+    /// 先验租约凭证（`dbproxy_lease_authorities` -> 排序 `dbproxy_resource_leases`），再锁流元数据行与业务快照。
+    /// Atomically executes a lease-fenced watermarked multi-record write under global lock ordering.
+    pub async fn write_producer_multi_transaction_with_lease_fences(
+        &mut self,
+        tenant_id: &str,
+        request: ProducerMultiTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<(ProducerMultiTransactionOutcome, ProducerStreamObservation), StorageError> {
         validate_tenant_id(tenant_id)?;
         let normalized_writes = request.validate_persisted()?;
+        let normalized_fences = if lease_fences.is_empty() {
+            Vec::new()
+        } else {
+            normalize_lease_fences(lease_fences)?
+        };
         let operation_id = request.operation_id()?;
         let mut client = self
             .request_client(
@@ -399,6 +418,15 @@ WHERE tenant_id = $1 AND producer_id = $2 AND epoch = $3
         let _kind_timer = self.metrics.latency.start(Stage::PostgresWriteOperation);
         client.ensure_connected().await?;
         let transaction = client.transaction().await?;
+        if !normalized_fences.is_empty() {
+            crate::lease_authority::verify_lease_fences_in_tx(
+                &transaction,
+                tenant_id,
+                &normalized_fences,
+                self.is_lease_authority_writable(),
+            )
+            .await?;
+        }
         let stream = lock_stream_for_update(&transaction, tenant_id, &request.producer_id).await?;
         if request.owner_epoch != stream.owner_epoch {
             return Err(StoreError::ProducerOwnerEpochStale {
@@ -1242,10 +1270,22 @@ impl TieredSnapshotStore {
         tenant_id: &str,
         request: ProducerMultiTransactionalWrite,
     ) -> Result<(ProducerMultiTransactionOutcome, ProducerStreamObservation), StorageError> {
+        self.write_producer_multi_transaction_with_lease_fences(tenant_id, request, &[])
+            .await
+    }
+
+    /// 携带可选租约凭证原子提交水位线多记录事务，并在提交后同步 Redis 缓存。
+    /// Commits a lease-fenced watermarked multi-record write and synchronizes Redis cache post-commit.
+    pub async fn write_producer_multi_transaction_with_lease_fences(
+        &mut self,
+        tenant_id: &str,
+        request: ProducerMultiTransactionalWrite,
+        lease_fences: &[LeaseFenceToken],
+    ) -> Result<(ProducerMultiTransactionOutcome, ProducerStreamObservation), StorageError> {
         let committed_writes = request.writes.clone();
         let (outcome, observation) = self
             .postgres
-            .write_producer_multi_transaction(tenant_id, request)
+            .write_producer_multi_transaction_with_lease_fences(tenant_id, request, lease_fences)
             .await?;
         let snapshots = match &outcome {
             ProducerMultiTransactionOutcome::Applied { records, .. } => {

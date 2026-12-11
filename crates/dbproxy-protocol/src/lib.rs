@@ -10,11 +10,16 @@ use std::{collections::HashSet, io};
 use prost::Message;
 use thiserror::Error;
 use tiangz_dbproxy_core::{
+    AcquireLeaseRequest as CoreAcquireLeaseRequest,
+    ActivateLeaseRequest as CoreActivateLeaseRequest,
     AdvanceProducerWatermarkRequest as CoreAdvanceProducerWatermarkRequest,
+    GetLeaseOutcome as CoreGetLeaseOutcome, GetLeaseRequest as CoreGetLeaseRequest,
     GetProducerStreamResultRequest as CoreGetProducerStreamResultRequest,
-    LedgerPosting as CoreLedgerPosting, OpenProducerStreamRequest as CoreOpenProducerStreamRequest,
-    OutboxEvent as CoreOutboxEvent, PRODUCER_DIGEST_BYTES,
-    ProducerEnforcementMode as CoreProducerEnforcementMode,
+    LeaseFenceToken as CoreLeaseFenceToken, LeaseMutationOutcome as CoreLeaseMutationOutcome,
+    LeaseRecord as CoreLeaseRecord, LeaseState as CoreLeaseState,
+    LedgerPosting as CoreLedgerPosting, MAX_LEASE_FENCES,
+    OpenProducerStreamRequest as CoreOpenProducerStreamRequest, OutboxEvent as CoreOutboxEvent,
+    PRODUCER_DIGEST_BYTES, ProducerEnforcementMode as CoreProducerEnforcementMode,
     ProducerEpochSealOutcome as CoreProducerEpochSealOutcome,
     ProducerMultiTransactionOutcome as CoreProducerMultiTransactionOutcome,
     ProducerMultiTransactionalWrite as CoreProducerMultiTransactionalWrite,
@@ -22,13 +27,17 @@ use tiangz_dbproxy_core::{
     ProducerStreamResultRecord as CoreProducerStreamResultRecord,
     ProducerStreamState as CoreProducerStreamState,
     ProducerWatermarkAdvanceOutcome as CoreProducerWatermarkAdvanceOutcome,
-    RecordKey as CoreRecordKey, Revision, SealProducerEpochRequest as CoreSealProducerEpochRequest,
+    RecordKey as CoreRecordKey, ReleaseLeaseRequest as CoreReleaseLeaseRequest,
+    RenewLeaseRequest as CoreRenewLeaseRequest, Revision,
+    RotateLeaseAuthorityEraOutcome as CoreRotateLeaseAuthorityEraOutcome,
+    RotateLeaseAuthorityEraRequest as CoreRotateLeaseAuthorityEraRequest,
+    SealProducerEpochRequest as CoreSealProducerEpochRequest,
     SkipProducerSeqOutcome as CoreSkipProducerSeqOutcome,
     SkipProducerStreamSeqRequest as CoreSkipProducerStreamSeqRequest,
     SnapshotEnvelope as CoreSnapshotEnvelope, SnapshotWrite, StoreError,
     TradeEnvelope as CoreTradeEnvelope, TradeReceipt as CoreTradeReceipt,
     TradeState as CoreTradeState, TradeTransaction, TradeTransition as CoreTradeTransition,
-    TransactionRecordReceipt, TransactionalRecordWrite, TransactionalWrite,
+    TransactionRecordReceipt, TransactionalRecordWrite, TransactionalWrite, normalize_lease_fences,
     validate_producer_skip_reason,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -77,8 +86,14 @@ pub const PRE_OPERATION_EXPIRED_PROTOCOL_FINGERPRINT_V2: &str =
 pub const PRE_PRODUCER_WATERMARK_PROTOCOL_FINGERPRINT_V2: &str =
     "73f6ef61aec053466d00b7acaa90ce37b172e2cd3c6e9c365e286093ebcfe607";
 
+/// 新增跨机器租约控制面与写入凭证校验（`lease_fencing_v1`）之前的精确协议指纹（Wave 4A）；旧客户端保持完全兼容。
+/// Exact pre-lease-fencing schema (Wave 4A); legacy clients without `lease_fencing_v1` stay compatible.
+pub const PRE_LEASE_FENCING_PROTOCOL_FINGERPRINT_V2: &str =
+    "ca849d7a856b9acd5d1283f085c21d5cd302386221124777ced1b98d5b71736f";
+
 pub fn is_compatible_protocol_fingerprint(candidate: &str) -> bool {
     candidate == PROTOCOL_FINGERPRINT
+        || candidate == PRE_LEASE_FENCING_PROTOCOL_FINGERPRINT_V2
         || candidate == PRE_PRODUCER_WATERMARK_PROTOCOL_FINGERPRINT_V2
         || candidate == PRE_OPERATION_EXPIRED_PROTOCOL_FINGERPRINT_V2
         || candidate == LEGACY_PROTOCOL_FINGERPRINT_V2
@@ -308,6 +323,7 @@ impl From<&SnapshotWrite> for wire::SaveSnapshotRequest {
             payload: value.payload.clone(),
             expected_revision: value.expected_revision.map(|revision| revision.0),
             updated_at_unix_ms: value.updated_at_unix_ms,
+            lease_fences: Vec::new(),
         }
     }
 }
@@ -352,6 +368,7 @@ impl From<&TransactionalWrite> for wire::ApplyTransactionRequest {
             payload: value.payload.clone(),
             result: value.result.clone(),
             updated_at_unix_ms: value.updated_at_unix_ms,
+            lease_fences: Vec::new(),
         }
     }
 }
@@ -986,6 +1003,7 @@ impl From<&CoreProducerMultiTransactionalWrite> for wire::WriteProducerMultiTran
             request_digest: value.request_digest.to_vec(),
             writes: value.writes.iter().map(Into::into).collect(),
             result: value.result.clone(),
+            lease_fences: Vec::new(),
         }
     }
 }
@@ -1428,6 +1446,453 @@ impl TryFrom<wire::SealProducerEpochResponse> for CoreProducerEpochSealOutcome {
     }
 }
 
+fn wire_lease_state(state: CoreLeaseState) -> i32 {
+    match state {
+        CoreLeaseState::Pending => wire::LeaseState::Pending as i32,
+        CoreLeaseState::Active => wire::LeaseState::Active as i32,
+        CoreLeaseState::Released => wire::LeaseState::Released as i32,
+    }
+}
+
+fn core_lease_state(raw: i32, field: &'static str) -> Result<CoreLeaseState, ProtocolError> {
+    match wire::LeaseState::try_from(raw).ok() {
+        Some(wire::LeaseState::Pending) => Ok(CoreLeaseState::Pending),
+        Some(wire::LeaseState::Active) => Ok(CoreLeaseState::Active),
+        Some(wire::LeaseState::Released) => Ok(CoreLeaseState::Released),
+        Some(wire::LeaseState::Unspecified) | None => Err(ProtocolError::InvalidField(field)),
+    }
+}
+
+impl From<&CoreLeaseFenceToken> for wire::LeaseFenceToken {
+    fn from(value: &CoreLeaseFenceToken) -> Self {
+        Self {
+            resource_type: value.resource_type.clone(),
+            resource_id: value.resource_id.clone(),
+            authority_era: value.authority_era,
+            epoch: value.epoch,
+            owner_instance: value.owner_instance.clone(),
+        }
+    }
+}
+
+impl TryFrom<wire::LeaseFenceToken> for CoreLeaseFenceToken {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::LeaseFenceToken) -> Result<Self, Self::Error> {
+        let token = Self {
+            resource_type: value.resource_type,
+            resource_id: value.resource_id,
+            authority_era: value.authority_era,
+            epoch: value.epoch,
+            owner_instance: value.owner_instance,
+        };
+        token.validate()?;
+        Ok(token)
+    }
+}
+
+/// 将线协议租约写入凭证列表解析并按稳定资源键顺序规范化（去重相同项、拒绝同资源矛盾凭证）。
+/// Parses and normalizes wire lease fencing tokens in deterministic resource order.
+pub fn parse_wire_lease_fences(
+    fences: &[wire::LeaseFenceToken],
+) -> Result<Vec<CoreLeaseFenceToken>, ProtocolError> {
+    if fences.len() > MAX_LEASE_FENCES {
+        return Err(ProtocolError::InvalidField("lease_fences"));
+    }
+    let parsed = fences
+        .iter()
+        .cloned()
+        .map(CoreLeaseFenceToken::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(normalize_lease_fences(&parsed)?)
+}
+
+/// 将领域租约写入凭证列表编码为线协议格式。
+/// Encodes core lease fencing tokens to wire protobuf messages.
+pub fn to_wire_lease_fences(fences: &[CoreLeaseFenceToken]) -> Vec<wire::LeaseFenceToken> {
+    fences.iter().map(Into::into).collect()
+}
+
+impl From<&CoreLeaseRecord> for wire::LeaseRecord {
+    fn from(value: &CoreLeaseRecord) -> Self {
+        Self {
+            tenant_id: value.tenant_id.clone(),
+            resource_type: value.resource_type.clone(),
+            resource_id: value.resource_id.clone(),
+            authority_era: value.authority_era,
+            epoch: value.epoch,
+            owner_instance: value.owner_instance.clone(),
+            state: wire_lease_state(value.state),
+            expires_at_unix_ms: value.expires_at_unix_ms,
+            revision: value.revision,
+            authority_now_unix_ms: value.authority_now_unix_ms,
+        }
+    }
+}
+
+impl TryFrom<wire::LeaseRecord> for CoreLeaseRecord {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::LeaseRecord) -> Result<Self, Self::Error> {
+        validate_text(&value.tenant_id, "lease_record.tenant_id", 64)?;
+        tiangz_dbproxy_core::validate_lease_resource_type(&value.resource_type)?;
+        tiangz_dbproxy_core::validate_lease_resource_id(&value.resource_id)?;
+        tiangz_dbproxy_core::validate_positive_lease_u64(
+            value.authority_era,
+            "lease_record.authority_era",
+        )?;
+        tiangz_dbproxy_core::validate_positive_lease_u64(value.epoch, "lease_record.epoch")?;
+        tiangz_dbproxy_core::validate_lease_owner_instance(&value.owner_instance)?;
+        let state = core_lease_state(value.state, "lease_record.state")?;
+        validate_persisted_u64(value.expires_at_unix_ms, "lease_record.expires_at_unix_ms")?;
+        tiangz_dbproxy_core::validate_positive_lease_u64(value.revision, "lease_record.revision")?;
+        validate_persisted_u64(
+            value.authority_now_unix_ms,
+            "lease_record.authority_now_unix_ms",
+        )?;
+        Ok(Self {
+            tenant_id: value.tenant_id,
+            resource_type: value.resource_type,
+            resource_id: value.resource_id,
+            authority_era: value.authority_era,
+            epoch: value.epoch,
+            owner_instance: value.owner_instance,
+            state,
+            expires_at_unix_ms: value.expires_at_unix_ms,
+            revision: value.revision,
+            authority_now_unix_ms: value.authority_now_unix_ms,
+        })
+    }
+}
+
+impl From<&CoreAcquireLeaseRequest> for wire::AcquireLeaseRequest {
+    fn from(value: &CoreAcquireLeaseRequest) -> Self {
+        Self {
+            resource_type: value.resource_type.clone(),
+            resource_id: value.resource_id.clone(),
+            owner_instance: value.owner_instance.clone(),
+            ttl_ms: value.ttl_ms,
+            pending_ttl_ms: value.pending_ttl_ms,
+            request_id: value.request_id.clone(),
+        }
+    }
+}
+
+impl TryFrom<wire::AcquireLeaseRequest> for CoreAcquireLeaseRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::AcquireLeaseRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            resource_type: value.resource_type,
+            resource_id: value.resource_id,
+            owner_instance: value.owner_instance,
+            ttl_ms: value.ttl_ms,
+            pending_ttl_ms: value.pending_ttl_ms,
+            request_id: value.request_id,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+impl From<&CoreLeaseMutationOutcome> for wire::AcquireLeaseResponse {
+    fn from(value: &CoreLeaseMutationOutcome) -> Self {
+        Self {
+            lease: Some((&value.lease).into()),
+            idempotent_replay: value.idempotent_replay,
+        }
+    }
+}
+
+impl TryFrom<wire::AcquireLeaseResponse> for CoreLeaseMutationOutcome {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::AcquireLeaseResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            lease: value
+                .lease
+                .ok_or(ProtocolError::MissingField("acquire_lease.lease"))?
+                .try_into()?,
+            idempotent_replay: value.idempotent_replay,
+            takeover_duration_ms: None,
+        })
+    }
+}
+
+impl From<&CoreActivateLeaseRequest> for wire::ActivateLeaseRequest {
+    fn from(value: &CoreActivateLeaseRequest) -> Self {
+        Self {
+            resource_type: value.resource_type.clone(),
+            resource_id: value.resource_id.clone(),
+            authority_era: value.authority_era,
+            epoch: value.epoch,
+            owner_instance: value.owner_instance.clone(),
+            request_id: value.request_id.clone(),
+        }
+    }
+}
+
+impl TryFrom<wire::ActivateLeaseRequest> for CoreActivateLeaseRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::ActivateLeaseRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            resource_type: value.resource_type,
+            resource_id: value.resource_id,
+            authority_era: value.authority_era,
+            epoch: value.epoch,
+            owner_instance: value.owner_instance,
+            request_id: value.request_id,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+impl From<&CoreLeaseMutationOutcome> for wire::ActivateLeaseResponse {
+    fn from(value: &CoreLeaseMutationOutcome) -> Self {
+        Self {
+            lease: Some((&value.lease).into()),
+            idempotent_replay: value.idempotent_replay,
+        }
+    }
+}
+
+impl TryFrom<wire::ActivateLeaseResponse> for CoreLeaseMutationOutcome {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::ActivateLeaseResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            lease: value
+                .lease
+                .ok_or(ProtocolError::MissingField("activate_lease.lease"))?
+                .try_into()?,
+            idempotent_replay: value.idempotent_replay,
+            takeover_duration_ms: None,
+        })
+    }
+}
+
+impl From<&CoreRenewLeaseRequest> for wire::RenewLeaseRequest {
+    fn from(value: &CoreRenewLeaseRequest) -> Self {
+        Self {
+            resource_type: value.resource_type.clone(),
+            resource_id: value.resource_id.clone(),
+            authority_era: value.authority_era,
+            epoch: value.epoch,
+            owner_instance: value.owner_instance.clone(),
+            ttl_ms: value.ttl_ms,
+            request_id: value.request_id.clone(),
+        }
+    }
+}
+
+impl TryFrom<wire::RenewLeaseRequest> for CoreRenewLeaseRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::RenewLeaseRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            resource_type: value.resource_type,
+            resource_id: value.resource_id,
+            authority_era: value.authority_era,
+            epoch: value.epoch,
+            owner_instance: value.owner_instance,
+            ttl_ms: value.ttl_ms,
+            request_id: value.request_id,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+impl From<&CoreLeaseMutationOutcome> for wire::RenewLeaseResponse {
+    fn from(value: &CoreLeaseMutationOutcome) -> Self {
+        Self {
+            lease: Some((&value.lease).into()),
+            idempotent_replay: value.idempotent_replay,
+        }
+    }
+}
+
+impl TryFrom<wire::RenewLeaseResponse> for CoreLeaseMutationOutcome {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::RenewLeaseResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            lease: value
+                .lease
+                .ok_or(ProtocolError::MissingField("renew_lease.lease"))?
+                .try_into()?,
+            idempotent_replay: value.idempotent_replay,
+            takeover_duration_ms: None,
+        })
+    }
+}
+
+impl From<&CoreReleaseLeaseRequest> for wire::ReleaseLeaseRequest {
+    fn from(value: &CoreReleaseLeaseRequest) -> Self {
+        Self {
+            resource_type: value.resource_type.clone(),
+            resource_id: value.resource_id.clone(),
+            authority_era: value.authority_era,
+            epoch: value.epoch,
+            owner_instance: value.owner_instance.clone(),
+            request_id: value.request_id.clone(),
+        }
+    }
+}
+
+impl TryFrom<wire::ReleaseLeaseRequest> for CoreReleaseLeaseRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::ReleaseLeaseRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            resource_type: value.resource_type,
+            resource_id: value.resource_id,
+            authority_era: value.authority_era,
+            epoch: value.epoch,
+            owner_instance: value.owner_instance,
+            request_id: value.request_id,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+impl From<&CoreLeaseMutationOutcome> for wire::ReleaseLeaseResponse {
+    fn from(value: &CoreLeaseMutationOutcome) -> Self {
+        Self {
+            lease: Some((&value.lease).into()),
+            idempotent_replay: value.idempotent_replay,
+        }
+    }
+}
+
+impl TryFrom<wire::ReleaseLeaseResponse> for CoreLeaseMutationOutcome {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::ReleaseLeaseResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            lease: value
+                .lease
+                .ok_or(ProtocolError::MissingField("release_lease.lease"))?
+                .try_into()?,
+            idempotent_replay: value.idempotent_replay,
+            takeover_duration_ms: None,
+        })
+    }
+}
+
+impl From<&CoreGetLeaseRequest> for wire::GetLeaseRequest {
+    fn from(value: &CoreGetLeaseRequest) -> Self {
+        Self {
+            resource_type: value.resource_type.clone(),
+            resource_id: value.resource_id.clone(),
+        }
+    }
+}
+
+impl TryFrom<wire::GetLeaseRequest> for CoreGetLeaseRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::GetLeaseRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            resource_type: value.resource_type,
+            resource_id: value.resource_id,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+impl From<&CoreGetLeaseOutcome> for wire::GetLeaseResponse {
+    fn from(value: &CoreGetLeaseOutcome) -> Self {
+        Self {
+            lease: value.lease.as_ref().map(Into::into),
+            authority_era: value.authority_era,
+            authority_writable: value.authority_writable,
+            authority_now_unix_ms: value.authority_now_unix_ms,
+        }
+    }
+}
+
+impl TryFrom<wire::GetLeaseResponse> for CoreGetLeaseOutcome {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::GetLeaseResponse) -> Result<Self, Self::Error> {
+        tiangz_dbproxy_core::validate_positive_lease_u64(
+            value.authority_era,
+            "get_lease.authority_era",
+        )?;
+        validate_persisted_u64(
+            value.authority_now_unix_ms,
+            "get_lease.authority_now_unix_ms",
+        )?;
+        Ok(Self {
+            lease: value.lease.map(TryInto::try_into).transpose()?,
+            authority_era: value.authority_era,
+            authority_writable: value.authority_writable,
+            authority_now_unix_ms: value.authority_now_unix_ms,
+        })
+    }
+}
+
+impl From<&CoreRotateLeaseAuthorityEraRequest> for wire::RotateLeaseAuthorityEraRequest {
+    fn from(value: &CoreRotateLeaseAuthorityEraRequest) -> Self {
+        Self {
+            reason: value.reason.clone(),
+        }
+    }
+}
+
+impl TryFrom<wire::RotateLeaseAuthorityEraRequest> for CoreRotateLeaseAuthorityEraRequest {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::RotateLeaseAuthorityEraRequest) -> Result<Self, Self::Error> {
+        let request = Self {
+            reason: value.reason,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+impl From<CoreRotateLeaseAuthorityEraOutcome> for wire::RotateLeaseAuthorityEraResponse {
+    fn from(value: CoreRotateLeaseAuthorityEraOutcome) -> Self {
+        Self {
+            previous_authority_era: value.previous_authority_era,
+            new_authority_era: value.new_authority_era,
+            invalidated_leases: value.invalidated_leases,
+            rotated_at_unix_ms: value.rotated_at_unix_ms,
+        }
+    }
+}
+
+impl TryFrom<wire::RotateLeaseAuthorityEraResponse> for CoreRotateLeaseAuthorityEraOutcome {
+    type Error = ProtocolError;
+
+    fn try_from(value: wire::RotateLeaseAuthorityEraResponse) -> Result<Self, Self::Error> {
+        tiangz_dbproxy_core::validate_positive_lease_u64(
+            value.previous_authority_era,
+            "rotate_lease_authority_era.previous_authority_era",
+        )?;
+        tiangz_dbproxy_core::validate_positive_lease_u64(
+            value.new_authority_era,
+            "rotate_lease_authority_era.new_authority_era",
+        )?;
+        validate_persisted_u64(
+            value.rotated_at_unix_ms,
+            "rotate_lease_authority_era.rotated_at_unix_ms",
+        )?;
+        Ok(Self {
+            previous_authority_era: value.previous_authority_era,
+            new_authority_era: value.new_authority_era,
+            invalidated_leases: value.invalidated_leases,
+            rotated_at_unix_ms: value.rotated_at_unix_ms,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1475,6 +1940,9 @@ mod tests {
     #[test]
     fn protocol_fingerprint_compatibility_is_explicit_and_bounded() {
         assert!(is_compatible_protocol_fingerprint(PROTOCOL_FINGERPRINT));
+        assert!(is_compatible_protocol_fingerprint(
+            PRE_LEASE_FENCING_PROTOCOL_FINGERPRINT_V2
+        ));
         assert!(is_compatible_protocol_fingerprint(
             PRE_PRODUCER_WATERMARK_PROTOCOL_FINGERPRINT_V2
         ));
@@ -1542,6 +2010,7 @@ mod tests {
                 payload: vec![0, 1, 2],
                 expected_revision: None,
                 updated_at_unix_ms: (i64::MAX as u64) + 1,
+                lease_fences: Vec::new(),
             }),
             Err(ProtocolError::InvalidField(
                 "save_snapshot.updated_at_unix_ms"

@@ -411,6 +411,7 @@ async fn postgres_snapshot_table_uses_32_hash_partitions() {
             (17, "retired-operation-purge".to_string()),
             (18, "producer-watermarks".to_string()),
             (19, "immutable-fact-archive".to_string()),
+            (20, "lease-authority".to_string()),
         ]
     );
 

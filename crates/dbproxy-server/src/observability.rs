@@ -53,11 +53,17 @@ pub(crate) enum RpcOperation {
     SkipProducerStreamSeq,
     AdvanceProducerWatermark,
     SealProducerEpoch,
+    AcquireLease,
+    ActivateLease,
+    RenewLease,
+    ReleaseLease,
+    GetLease,
+    RotateLeaseAuthorityEra,
     Invalid,
 }
 
 impl RpcOperation {
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 27] = [
         Self::LoadSnapshot,
         Self::LoadMultiSnapshot,
         Self::SaveSnapshot,
@@ -78,6 +84,12 @@ impl RpcOperation {
         Self::SkipProducerStreamSeq,
         Self::AdvanceProducerWatermark,
         Self::SealProducerEpoch,
+        Self::AcquireLease,
+        Self::ActivateLease,
+        Self::RenewLease,
+        Self::ReleaseLease,
+        Self::GetLease,
+        Self::RotateLeaseAuthorityEra,
         Self::Invalid,
     ];
 
@@ -107,6 +119,12 @@ impl RpcOperation {
             Self::SkipProducerStreamSeq => "skip_producer_stream_seq",
             Self::AdvanceProducerWatermark => "advance_producer_watermark",
             Self::SealProducerEpoch => "seal_producer_epoch",
+            Self::AcquireLease => "acquire_lease",
+            Self::ActivateLease => "activate_lease",
+            Self::RenewLease => "renew_lease",
+            Self::ReleaseLease => "release_lease",
+            Self::GetLease => "get_lease",
+            Self::RotateLeaseAuthorityEra => "rotate_lease_authority_era",
             Self::Invalid => "invalid",
         }
     }
@@ -151,6 +169,14 @@ impl RpcOperation {
                 Self::AdvanceProducerWatermark
             }
             Some(wire::request_envelope::Body::SealProducerEpoch(_)) => Self::SealProducerEpoch,
+            Some(wire::request_envelope::Body::AcquireLease(_)) => Self::AcquireLease,
+            Some(wire::request_envelope::Body::ActivateLease(_)) => Self::ActivateLease,
+            Some(wire::request_envelope::Body::RenewLease(_)) => Self::RenewLease,
+            Some(wire::request_envelope::Body::ReleaseLease(_)) => Self::ReleaseLease,
+            Some(wire::request_envelope::Body::GetLease(_)) => Self::GetLease,
+            Some(wire::request_envelope::Body::RotateLeaseAuthorityEra(_)) => {
+                Self::RotateLeaseAuthorityEra
+            }
             None => Self::Invalid,
         }
     }
@@ -316,6 +342,22 @@ pub struct DbProxyMetrics {
     fact_archive_hot_table_bytes: AtomicU64,
     fact_archive_hot_index_bytes: AtomicU64,
     fact_archive_cold_copy_bytes: AtomicU64,
+    lease_grants_initial: AtomicU64,
+    lease_grants_takeover: AtomicU64,
+    lease_activations: AtomicU64,
+    lease_renews: AtomicU64,
+    lease_releases: AtomicU64,
+    lease_era_rotations: AtomicU64,
+    lease_fenced: AtomicU64,
+    lease_conflicts: AtomicU64,
+    lease_authority_unavailable: AtomicU64,
+    lease_result_unknown: AtomicU64,
+    lease_grant_duration_micros: AtomicU64,
+    lease_grant_duration_count: AtomicU64,
+    lease_grant_duration_buckets: [AtomicU64; DURATION_BUCKETS_SECONDS.len()],
+    lease_takeover_duration_micros: AtomicU64,
+    lease_takeover_duration_count: AtomicU64,
+    lease_takeover_duration_buckets: [AtomicU64; DURATION_BUCKETS_SECONDS.len()],
     backlog_committed: AtomicU64,
     backlog_quarantined_polls: AtomicU64,
     backlog_quarantined_items: AtomicU64,
@@ -407,6 +449,22 @@ impl Default for DbProxyMetrics {
             fact_archive_hot_table_bytes: AtomicU64::new(0),
             fact_archive_hot_index_bytes: AtomicU64::new(0),
             fact_archive_cold_copy_bytes: AtomicU64::new(0),
+            lease_grants_initial: AtomicU64::new(0),
+            lease_grants_takeover: AtomicU64::new(0),
+            lease_activations: AtomicU64::new(0),
+            lease_renews: AtomicU64::new(0),
+            lease_releases: AtomicU64::new(0),
+            lease_era_rotations: AtomicU64::new(0),
+            lease_fenced: AtomicU64::new(0),
+            lease_conflicts: AtomicU64::new(0),
+            lease_authority_unavailable: AtomicU64::new(0),
+            lease_result_unknown: AtomicU64::new(0),
+            lease_grant_duration_micros: AtomicU64::new(0),
+            lease_grant_duration_count: AtomicU64::new(0),
+            lease_grant_duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            lease_takeover_duration_micros: AtomicU64::new(0),
+            lease_takeover_duration_count: AtomicU64::new(0),
+            lease_takeover_duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             backlog_committed: AtomicU64::new(0),
             backlog_quarantined_polls: AtomicU64::new(0),
             backlog_quarantined_items: AtomicU64::new(0),
@@ -580,6 +638,80 @@ impl DbProxyMetrics {
     pub(crate) fn producer_observed_expired_predicted(&self) {
         self.producer_observed_expired_predictions
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 记录一次新的租约授予与授予耗时（低基数：仅区分 initial/takeover，绝不含 resource_id）。
+    /// Records a fresh lease grant and its latency (low-cardinality; never includes resource_id).
+    pub(crate) fn lease_granted(&self, takeover: bool, elapsed: Duration) {
+        if takeover {
+            self.lease_grants_takeover.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.lease_grants_initial.fetch_add(1, Ordering::Relaxed);
+        }
+        let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
+        self.lease_grant_duration_micros
+            .fetch_add(micros, Ordering::Relaxed);
+        self.lease_grant_duration_count
+            .fetch_add(1, Ordering::Relaxed);
+        let secs = elapsed.as_secs_f64();
+        for (index, bound) in DURATION_BUCKETS_SECONDS.iter().enumerate() {
+            if secs <= *bound {
+                self.lease_grant_duration_buckets[index].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// 记录一次新的租约激活及可选接管切换耗时（低基数，无业务键标签）。
+    /// Records a fresh lease activation and optional takeover handover duration.
+    pub(crate) fn lease_activated(&self, takeover_duration_ms: Option<u64>) {
+        self.lease_activations.fetch_add(1, Ordering::Relaxed);
+        if let Some(duration_ms) = takeover_duration_ms {
+            let micros = duration_ms.saturating_mul(1_000);
+            self.lease_takeover_duration_micros
+                .fetch_add(micros, Ordering::Relaxed);
+            self.lease_takeover_duration_count
+                .fetch_add(1, Ordering::Relaxed);
+            let secs = duration_ms as f64 / 1_000.0;
+            for (index, bound) in DURATION_BUCKETS_SECONDS.iter().enumerate() {
+                if secs <= *bound {
+                    self.lease_takeover_duration_buckets[index].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn lease_renewed(&self) {
+        self.lease_renews.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn lease_released(&self) {
+        self.lease_releases.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn lease_era_rotated(&self) {
+        self.lease_era_rotations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn lease_error_observed(&self, code: wire::ErrorCode) {
+        match code {
+            wire::ErrorCode::LeaseFenced => {
+                self.lease_fenced.fetch_add(1, Ordering::Relaxed);
+            }
+            wire::ErrorCode::LeaseConflict => {
+                self.lease_conflicts.fetch_add(1, Ordering::Relaxed);
+            }
+            wire::ErrorCode::LeaseAuthorityUnavailable => {
+                self.lease_authority_unavailable
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    /// 记录一次租约变更或受保护写的结果未知事件（如提交后响应无法写回或后端返回不确定存储故障）。
+    /// Records an ambiguous/unknown outcome for a lease mutation or lease-fenced write (low-cardinality).
+    pub(crate) fn lease_result_unknown(&self) {
+        self.lease_result_unknown.fetch_add(1, Ordering::Relaxed);
     }
 
     /// 标记业务监听和存储后端已经就绪。 / Mark the business listener and storage backend ready.
@@ -1514,6 +1646,149 @@ impl DbProxyMetrics {
         );
         metric_header(
             &mut output,
+            "dbproxy_lease_grants_total",
+            "Fresh authoritative lease grants by bounded kind (initial or takeover)",
+            "counter",
+        );
+        writeln!(
+            output,
+            "dbproxy_lease_grants_total{{kind=\"initial\"}} {}",
+            self.lease_grants_initial.load(Ordering::Relaxed)
+        )
+        .unwrap();
+        writeln!(
+            output,
+            "dbproxy_lease_grants_total{{kind=\"takeover\"}} {}",
+            self.lease_grants_takeover.load(Ordering::Relaxed)
+        )
+        .unwrap();
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_takeovers_total",
+            "Authoritative lease takeovers that advanced a resource epoch beyond 1",
+            "counter",
+            &self.lease_grants_takeover,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_activations_total",
+            "Fresh lease activations transitioning pending to active",
+            "counter",
+            &self.lease_activations,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_renews_total",
+            "Fresh authoritative lease renewals",
+            "counter",
+            &self.lease_renews,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_releases_total",
+            "Fresh authoritative lease releases",
+            "counter",
+            &self.lease_releases,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_era_rotations_total",
+            "Lease authority era rotations completed",
+            "counter",
+            &self.lease_era_rotations,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_fenced_total",
+            "Lease operations and protected writes rejected with LEASE_FENCED",
+            "counter",
+            &self.lease_fenced,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_conflict_total",
+            "Lease requests rejected with LEASE_CONFLICT",
+            "counter",
+            &self.lease_conflicts,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_authority_unavailable_total",
+            "Lease operations and protected writes rejected because lease authority is unavailable",
+            "counter",
+            &self.lease_authority_unavailable,
+        );
+        write_atomic_metric(
+            &mut output,
+            "dbproxy_lease_result_unknown_total",
+            "Lease mutations and lease-fenced writes whose outcome became unknown to the caller",
+            "counter",
+            &self.lease_result_unknown,
+        );
+        metric_header(
+            &mut output,
+            "dbproxy_lease_grant_duration_seconds",
+            "Latency of fresh authoritative lease grants",
+            "histogram",
+        );
+        let grant_count = self.lease_grant_duration_count.load(Ordering::Relaxed);
+        for (index, bound) in DURATION_BUCKETS_SECONDS.iter().enumerate() {
+            writeln!(
+                output,
+                "dbproxy_lease_grant_duration_seconds_bucket{{le=\"{bound}\"}} {}",
+                self.lease_grant_duration_buckets[index].load(Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(
+            output,
+            "dbproxy_lease_grant_duration_seconds_bucket{{le=\"+Inf\"}} {grant_count}"
+        )
+        .unwrap();
+        writeln!(
+            output,
+            "dbproxy_lease_grant_duration_seconds_sum {:.6}",
+            self.lease_grant_duration_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        )
+        .unwrap();
+        writeln!(
+            output,
+            "dbproxy_lease_grant_duration_seconds_count {grant_count}"
+        )
+        .unwrap();
+        metric_header(
+            &mut output,
+            "dbproxy_lease_takeover_duration_seconds",
+            "Elapsed time from takeover AcquireLease to ActivateLease",
+            "histogram",
+        );
+        let takeover_count = self.lease_takeover_duration_count.load(Ordering::Relaxed);
+        for (index, bound) in DURATION_BUCKETS_SECONDS.iter().enumerate() {
+            writeln!(
+                output,
+                "dbproxy_lease_takeover_duration_seconds_bucket{{le=\"{bound}\"}} {}",
+                self.lease_takeover_duration_buckets[index].load(Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(
+            output,
+            "dbproxy_lease_takeover_duration_seconds_bucket{{le=\"+Inf\"}} {takeover_count}"
+        )
+        .unwrap();
+        writeln!(
+            output,
+            "dbproxy_lease_takeover_duration_seconds_sum {:.6}",
+            self.lease_takeover_duration_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0
+        )
+        .unwrap();
+        writeln!(
+            output,
+            "dbproxy_lease_takeover_duration_seconds_count {takeover_count}"
+        )
+        .unwrap();
+        metric_header(
+            &mut output,
             "dbproxy_backlog_polls_total",
             "Snapshot backlog worker outcomes",
             "counter",
@@ -1654,7 +1929,7 @@ pub(crate) enum HandshakeRejection {
     UnsupportedCapability,
 }
 
-const ERROR_CODE_NAMES: [&str; 16] = [
+const ERROR_CODE_NAMES: [&str; 19] = [
     "invalid_request",
     "unauthorized",
     "protocol_mismatch",
@@ -1671,6 +1946,9 @@ const ERROR_CODE_NAMES: [&str; 16] = [
     "producer_fenced",
     "producer_watermark_conflict",
     "producer_window_exceeded",
+    "lease_fenced",
+    "lease_conflict",
+    "lease_authority_unavailable",
 ];
 
 // 顺序与 `DurableQueueMetricResult` 的判别值一致。 / Order matches `DurableQueueMetricResult`.
@@ -1761,6 +2039,9 @@ fn error_code_index(code: wire::ErrorCode) -> usize {
         wire::ErrorCode::ProducerFenced => 13,
         wire::ErrorCode::ProducerWatermarkConflict => 14,
         wire::ErrorCode::ProducerWindowExceeded => 15,
+        wire::ErrorCode::LeaseFenced => 16,
+        wire::ErrorCode::LeaseConflict => 17,
+        wire::ErrorCode::LeaseAuthorityUnavailable => 18,
     }
 }
 

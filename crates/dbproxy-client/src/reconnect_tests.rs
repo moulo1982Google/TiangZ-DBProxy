@@ -1360,6 +1360,7 @@ fn is_mutating_request_classifies_all_14_rpc_variants() {
         payload: Vec::new(),
         expected_revision: None,
         updated_at_unix_ms: 1,
+        lease_fences: Vec::new(),
     };
     let read_bodies = [
         wire::request_envelope::Body::LoadSnapshot(wire::LoadSnapshotRequest {
@@ -1387,6 +1388,10 @@ fn is_mutating_request_classifies_all_14_rpc_variants() {
             operation_id: "op".to_string(),
             trade_id: "t".to_string(),
         }),
+        wire::request_envelope::Body::GetLease(wire::GetLeaseRequest {
+            resource_type: "map_instance".to_string(),
+            resource_id: "r".to_string(),
+        }),
     ];
     for body in &read_bodies {
         assert!(!is_mutating_request(body), "expected read-only: {body:?}");
@@ -1395,6 +1400,7 @@ fn is_mutating_request_classifies_all_14_rpc_variants() {
         wire::request_envelope::Body::SaveSnapshot(write.clone()),
         wire::request_envelope::Body::SaveMultiSnapshot(wire::SaveMultiSnapshotRequest {
             writes: vec![write.clone()],
+            lease_fences: Vec::new(),
         }),
         wire::request_envelope::Body::EnqueueSnapshot(wire::EnqueueSnapshotRequest {
             write: Some(write.clone()),
@@ -1411,11 +1417,13 @@ fn is_mutating_request_classifies_all_14_rpc_variants() {
             payload: Vec::new(),
             result: Vec::new(),
             updated_at_unix_ms: 1,
+            lease_fences: Vec::new(),
         }),
         wire::request_envelope::Body::ApplyMultiTransaction(wire::ApplyMultiTransactionRequest {
             operation_id: "op".to_string(),
             writes: Vec::new(),
             result: Vec::new(),
+            lease_fences: Vec::new(),
         }),
         wire::request_envelope::Body::ApplyTradeTransaction(wire::ApplyTradeTransactionRequest {
             operation_id: "op".to_string(),
@@ -1431,7 +1439,46 @@ fn is_mutating_request_classifies_all_14_rpc_variants() {
             result: Vec::new(),
             appends: Vec::new(),
             outbox_events: Vec::new(),
+            lease_fences: Vec::new(),
         }),
+        wire::request_envelope::Body::AcquireLease(wire::AcquireLeaseRequest {
+            resource_type: "map_instance".to_string(),
+            resource_id: "r".to_string(),
+            owner_instance: "owner".to_string(),
+            ttl_ms: 1000,
+            pending_ttl_ms: 500,
+            request_id: "req".to_string(),
+        }),
+        wire::request_envelope::Body::ActivateLease(wire::ActivateLeaseRequest {
+            resource_type: "map_instance".to_string(),
+            resource_id: "r".to_string(),
+            authority_era: 1,
+            epoch: 1,
+            owner_instance: "owner".to_string(),
+            request_id: "req".to_string(),
+        }),
+        wire::request_envelope::Body::RenewLease(wire::RenewLeaseRequest {
+            resource_type: "map_instance".to_string(),
+            resource_id: "r".to_string(),
+            authority_era: 1,
+            epoch: 1,
+            owner_instance: "owner".to_string(),
+            ttl_ms: 1000,
+            request_id: "req".to_string(),
+        }),
+        wire::request_envelope::Body::ReleaseLease(wire::ReleaseLeaseRequest {
+            resource_type: "map_instance".to_string(),
+            resource_id: "r".to_string(),
+            authority_era: 1,
+            epoch: 1,
+            owner_instance: "owner".to_string(),
+            request_id: "req".to_string(),
+        }),
+        wire::request_envelope::Body::RotateLeaseAuthorityEra(
+            wire::RotateLeaseAuthorityEraRequest {
+                reason: "restore".to_string(),
+            },
+        ),
     ];
     for body in &write_bodies {
         assert!(is_mutating_request(body), "expected mutating: {body:?}");

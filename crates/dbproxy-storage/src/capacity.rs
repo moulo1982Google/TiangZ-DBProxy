@@ -78,6 +78,21 @@ const TABLES: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
+        "dbproxy_lease_authorities",
+        "lease_authority_state",
+        Some("updated_at"),
+    ),
+    (
+        "dbproxy_resource_leases",
+        "resource_lease_state",
+        Some("updated_at"),
+    ),
+    (
+        "dbproxy_lease_requests",
+        "lease_request_receipt",
+        Some("created_at"),
+    ),
+    (
         "dbproxy_schema_migrations",
         "schema_metadata",
         Some("applied_at"),

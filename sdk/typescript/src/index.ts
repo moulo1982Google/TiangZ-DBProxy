@@ -74,6 +74,58 @@ export {
   type DbProxySkipProducerStreamSeqResult,
 } from "./producer-watermark.js";
 
+import {
+  DBPROXY_LEASE_FENCING_CAPABILITY,
+  LeaseRecordToFenceToken,
+  NormalizeLeaseFences,
+  cloneAcquireLeaseRequest,
+  cloneActivateLeaseRequest,
+  cloneGetLeaseRequest,
+  cloneGetLeaseResult,
+  cloneLeaseMutationResult,
+  cloneOptionalLeaseFences,
+  cloneReleaseLeaseRequest,
+  cloneRenewLeaseRequest,
+  cloneRotateLeaseAuthorityEraRequest,
+  cloneRotateLeaseAuthorityEraResult,
+  type DbProxyAcquireLeaseRequest,
+  type DbProxyActivateLeaseRequest,
+  type DbProxyGetLeaseRequest,
+  type DbProxyGetLeaseResult,
+  type DbProxyLeaseFenceToken,
+  type DbProxyLeaseMutationResult,
+  type DbProxyLeaseRecord,
+  type DbProxyLeaseState,
+  type DbProxyReleaseLeaseRequest,
+  type DbProxyRenewLeaseRequest,
+  type DbProxyRotateLeaseAuthorityEraRequest,
+  type DbProxyRotateLeaseAuthorityEraResult,
+} from "./lease-authority.js";
+export {
+  DBPROXY_LEASE_FENCING_CAPABILITY,
+  DBPROXY_MAX_LEASE_FENCES,
+  DBPROXY_MAX_LEASE_OWNER_INSTANCE_BYTES,
+  DBPROXY_MAX_LEASE_REQUEST_ID_BYTES,
+  DBPROXY_MAX_LEASE_RESOURCE_ID_BYTES,
+  DBPROXY_MAX_LEASE_RESOURCE_TYPE_BYTES,
+  DBPROXY_MAX_LEASE_ROTATION_REASON_BYTES,
+  DBPROXY_MAX_LEASE_TTL_MS,
+  LeaseRecordToFenceToken,
+  NormalizeLeaseFences,
+  type DbProxyAcquireLeaseRequest,
+  type DbProxyActivateLeaseRequest,
+  type DbProxyGetLeaseRequest,
+  type DbProxyGetLeaseResult,
+  type DbProxyLeaseFenceToken,
+  type DbProxyLeaseMutationResult,
+  type DbProxyLeaseRecord,
+  type DbProxyLeaseState,
+  type DbProxyReleaseLeaseRequest,
+  type DbProxyRenewLeaseRequest,
+  type DbProxyRotateLeaseAuthorityEraRequest,
+  type DbProxyRotateLeaseAuthorityEraResult,
+} from "./lease-authority.js";
+
 export {
   DBPROXY_PROTOCOL_FINGERPRINT,
   DBPROXY_PROTOCOL_VERSION,
@@ -116,7 +168,13 @@ export enum DbProxyErrorCode {
   ProducerWatermarkConflict = 2009,
   /** 写入序号超出未确认准入窗口或指向未分配的未来 epoch。 */
   ProducerWindowExceeded = 2010,
+  /** 租约写入凭证或租约操作代次已过期、非活跃、已到期、所有者或 authorityEra 不匹配。 */
+  LeaseFenced = 2011,
+  /** 资源租约仍由未过期所有者持有或相同 requestId 参数摘要冲突。 */
+  LeaseConflict = 2012,
   StorageUnavailable = 3001,
+  /** 租约权威失去可写主或仲裁多数派，严禁本地降级授予。 */
+  LeaseAuthorityUnavailable = 3002,
   Internal = 9000,
 }
 
@@ -145,6 +203,8 @@ export interface DbProxySnapshotWrite {
   /** undefined表示无条件写，0n表示只允许首次创建。 / undefined is unconditional; 0n is create-only. */
   readonly expectedRevision?: bigint;
   readonly updatedAtUnixMs: bigint;
+  /** 可选：携带跨机器租约写入凭证以在同事务内校验活跃未过期租约。 */
+  readonly leaseFences?: readonly DbProxyLeaseFenceToken[];
 }
 
 export interface DbProxySnapshotWriteResult {
@@ -175,6 +235,8 @@ export interface DbProxyTransactionalWrite {
   readonly payload: Uint8Array;
   readonly result: Uint8Array;
   readonly updatedAtUnixMs: bigint;
+  /** 可选：携带跨机器租约写入凭证以在同事务内校验活跃未过期租约。 */
+  readonly leaseFences?: readonly DbProxyLeaseFenceToken[];
 }
 
 export interface DbProxyTransactionalWriteResult {
@@ -203,6 +265,8 @@ export interface DbProxyMultiTransactionalWrite {
   readonly operationId: string;
   readonly writes: readonly DbProxyTransactionalRecordWrite[];
   readonly result: Uint8Array;
+  /** 可选：携带跨机器租约写入凭证以在同事务内校验活跃未过期租约。 */
+  readonly leaseFences?: readonly DbProxyLeaseFenceToken[];
 }
 
 export interface DbProxyMultiTransactionRecordReceipt {
@@ -357,6 +421,37 @@ export interface DbProxyTransport {
   readonly supportsOutboxRelay?: boolean;
   /** 仅在宿主/服务端握手协商确认 `producer_watermark_v1` 能力后设为 true。 / True only after verifying `producer_watermark_v1`. */
   readonly supportsProducerWatermark?: boolean;
+  /** 仅在宿主/服务端握手协商确认 `lease_fencing_v1` 能力后设为 true。 / True only after verifying `lease_fencing_v1`. */
+  readonly supportsLeaseFencing?: boolean;
+  acquireLease?(
+    request: DbProxyAcquireLeaseRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxyLeaseMutationResult>;
+  activateLease?(
+    request: DbProxyActivateLeaseRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxyLeaseMutationResult>;
+  renewLease?(
+    request: DbProxyRenewLeaseRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxyLeaseMutationResult>;
+  releaseLease?(
+    request: DbProxyReleaseLeaseRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxyLeaseMutationResult>;
+  getLease?(
+    request: DbProxyGetLeaseRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxyGetLeaseResult>;
+  rotateLeaseAuthorityEra?(
+    request: DbProxyRotateLeaseAuthorityEraRequest,
+    options?: DbProxyRequestOptions,
+  ): Promise<DbProxyRotateLeaseAuthorityEraResult>;
+  saveMultiWithLeaseFences?(
+    writes: readonly DbProxySnapshotWrite[],
+    leaseFences: readonly DbProxyLeaseFenceToken[],
+    options?: DbProxyRequestOptions,
+  ): Promise<readonly DbProxyBatchSnapshotWriteResult[]>;
   commitRecords?(write: DbProxyRecordCommit, options?: DbProxyRequestOptions): Promise<DbProxyMultiTransactionalWriteResult>;
   openProducerStream?(
     request: DbProxyOpenProducerStreamRequest,
@@ -485,6 +580,9 @@ export class DbProxyClient {
   CommitRecords(write: DbProxyRecordCommit): Promise<DbProxyMultiTransactionalWriteResult> {
     const stable = { ...cloneMultiTransactionalWrite(write), ...CloneDbProxyCommitEffects(write) };
     rejectReservedLegacyOperationId(stable.operationId);
+    if (stable.leaseFences && stable.leaseFences.length > 0) {
+      this.requireLeaseFencingSupport();
+    }
     if (stable.outboxEvents.some(event => event.topic.startsWith("dbproxy.relay.v1.")) && this.transport.supportsOutboxRelay !== true) {
       throw new Error("DBProxy transport has not verified Outbox Relay support");
     }
@@ -568,6 +666,9 @@ export class DbProxyClient {
 
   Save(write: DbProxySnapshotWrite): Promise<DbProxySnapshotWriteResult> {
     const stable = cloneSnapshotWrite(write);
+    if (stable.leaseFences && stable.leaseFences.length > 0) {
+      this.requireLeaseFencingSupport();
+    }
     return this.transport.save(stable, ...this.requestOptions()).then((result) =>
       cloneSnapshotWriteResult(result, stable.expectedRevision, "save")
     );
@@ -575,8 +676,25 @@ export class DbProxyClient {
 
   SaveMulti(
     writes: readonly DbProxySnapshotWrite[],
+    leaseFences?: readonly DbProxyLeaseFenceToken[],
   ): Promise<readonly DbProxyBatchSnapshotWriteResult[]> {
     const stableWrites = cloneBatchSnapshotWrites(writes, false);
+    const stableBatchFences = cloneOptionalLeaseFences(leaseFences);
+    const hasItemFences = stableWrites.some((item) => item.leaseFences && item.leaseFences.length > 0);
+    if ((stableBatchFences && stableBatchFences.length > 0) || hasItemFences) {
+      this.requireLeaseFencingSupport();
+    }
+    if (stableBatchFences && stableBatchFences.length > 0) {
+      if (!this.transport.saveMultiWithLeaseFences) {
+        throw new DbProxyRemoteError(
+          DbProxyErrorCode.UnsupportedCapability,
+          `DBProxy transport has not implemented batch ${DBPROXY_LEASE_FENCING_CAPABILITY} support for SaveMulti`,
+        );
+      }
+      return this.transport
+        .saveMultiWithLeaseFences(stableWrites, stableBatchFences, ...this.requestOptions())
+        .then((results) => cloneBatchWriteResults(results, stableWrites));
+    }
     return this.transport.saveMulti(stableWrites, ...this.requestOptions()).then((results) =>
       cloneBatchWriteResults(results, stableWrites)
     );
@@ -585,6 +703,9 @@ export class DbProxyClient {
   EnqueueSnapshot(write: DbProxySnapshotWrite): Promise<void> {
     if (write.expectedRevision !== undefined) {
       throw new TypeError("queued snapshots cannot carry expectedRevision");
+    }
+    if (write.leaseFences && write.leaseFences.length > 0) {
+      throw new TypeError("queued snapshots cannot carry leaseFences");
     }
     return this.transport.enqueueSnapshot(cloneSnapshotWrite(write), ...this.requestOptions());
   }
@@ -603,6 +724,9 @@ export class DbProxyClient {
   ): Promise<DbProxyTransactionalWriteResult> {
     const stable = cloneTransactionalWrite(write);
     rejectReservedLegacyOperationId(stable.operationId);
+    if (stable.leaseFences && stable.leaseFences.length > 0) {
+      this.requireLeaseFencingSupport();
+    }
     return this.transport.applyTransaction(stable, ...this.requestOptions()).then((result) => {
       if (result.disposition !== "applied" && result.disposition !== "duplicate") {
         throw new TypeError("transaction returned an invalid disposition");
@@ -648,6 +772,9 @@ export class DbProxyClient {
   ): Promise<DbProxyMultiTransactionalWriteResult> {
     const stable = cloneMultiTransactionalWrite(write);
     rejectReservedLegacyOperationId(stable.operationId);
+    if (stable.leaseFences && stable.leaseFences.length > 0) {
+      this.requireLeaseFencingSupport();
+    }
     return this.transport.applyMultiTransaction(stable, ...this.requestOptions()).then((result) => {
       if (result.disposition !== "applied" && result.disposition !== "duplicate") {
         throw new TypeError("multiTransaction returned an invalid disposition");
@@ -813,6 +940,10 @@ export class DbProxyClient {
       throw new TypeError("producer.requestDigest does not match canonical request body");
     }
     const expectedOperationId = FormatProducerOperationId(producerId, epoch, seq);
+    const leaseFences = cloneOptionalLeaseFences(request.leaseFences);
+    if (leaseFences && leaseFences.length > 0) {
+      this.requireLeaseFencingSupport();
+    }
     const stable: DbProxyResolvedProducerMultiTransactionalWrite = {
       producerId,
       ownerEpoch,
@@ -821,6 +952,7 @@ export class DbProxyClient {
       requestDigest,
       writes,
       result,
+      ...(leaseFences ? { leaseFences } : {}),
     };
     return this.transport
       .writeProducerMultiTransaction(stable, ...this.requestOptions())
@@ -1025,6 +1157,153 @@ export class DbProxyClient {
         };
       });
   }
+
+  private requireLeaseFencingSupport(): void {
+    if (this.transport.supportsLeaseFencing !== true) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not verified ${DBPROXY_LEASE_FENCING_CAPABILITY} support`,
+      );
+    }
+  }
+
+  /** 抢占或接管跨机器资源租约（`pending` 态返回单调递增 `epoch`）。 */
+  AcquireLease(request: DbProxyAcquireLeaseRequest): Promise<DbProxyLeaseMutationResult> {
+    this.requireLeaseFencingSupport();
+    if (!this.transport.acquireLease) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not implemented ${DBPROXY_LEASE_FENCING_CAPABILITY} AcquireLease`,
+      );
+    }
+    const stable = cloneAcquireLeaseRequest(request);
+    return this.transport.acquireLease(stable, ...this.requestOptions()).then((reply) => {
+      const cloned = cloneLeaseMutationResult(reply);
+      if (
+        cloned.lease.resourceType !== stable.resourceType
+        || cloned.lease.resourceId !== stable.resourceId
+        || cloned.lease.ownerInstance !== stable.ownerInstance
+      ) {
+        throw new TypeError("acquireLease response identity does not match request");
+      }
+      return cloned;
+    });
+  }
+
+  /** 激活处于 `pending` 且未过期的租约为 `active`。 */
+  ActivateLease(request: DbProxyActivateLeaseRequest): Promise<DbProxyLeaseMutationResult> {
+    this.requireLeaseFencingSupport();
+    if (!this.transport.activateLease) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not implemented ${DBPROXY_LEASE_FENCING_CAPABILITY} ActivateLease`,
+      );
+    }
+    const stable = cloneActivateLeaseRequest(request);
+    return this.transport.activateLease(stable, ...this.requestOptions()).then((reply) => {
+      const cloned = cloneLeaseMutationResult(reply);
+      if (
+        cloned.lease.resourceType !== stable.resourceType
+        || cloned.lease.resourceId !== stable.resourceId
+        || cloned.lease.authorityEra !== stable.authorityEra
+        || cloned.lease.epoch !== stable.epoch
+        || cloned.lease.ownerInstance !== stable.ownerInstance
+      ) {
+        throw new TypeError("activateLease response identity does not match request");
+      }
+      return cloned;
+    });
+  }
+
+  /** 续租处于 `active` 且未过期的租约。 */
+  RenewLease(request: DbProxyRenewLeaseRequest): Promise<DbProxyLeaseMutationResult> {
+    this.requireLeaseFencingSupport();
+    if (!this.transport.renewLease) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not implemented ${DBPROXY_LEASE_FENCING_CAPABILITY} RenewLease`,
+      );
+    }
+    const stable = cloneRenewLeaseRequest(request);
+    return this.transport.renewLease(stable, ...this.requestOptions()).then((reply) => {
+      const cloned = cloneLeaseMutationResult(reply);
+      if (
+        cloned.lease.resourceType !== stable.resourceType
+        || cloned.lease.resourceId !== stable.resourceId
+        || cloned.lease.authorityEra !== stable.authorityEra
+        || cloned.lease.epoch !== stable.epoch
+        || cloned.lease.ownerInstance !== stable.ownerInstance
+      ) {
+        throw new TypeError("renewLease response identity does not match request");
+      }
+      return cloned;
+    });
+  }
+
+  /** 主动释放租约（保留最后 `epoch` 绝不归零）。 */
+  ReleaseLease(request: DbProxyReleaseLeaseRequest): Promise<DbProxyLeaseMutationResult> {
+    this.requireLeaseFencingSupport();
+    if (!this.transport.releaseLease) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not implemented ${DBPROXY_LEASE_FENCING_CAPABILITY} ReleaseLease`,
+      );
+    }
+    const stable = cloneReleaseLeaseRequest(request);
+    return this.transport.releaseLease(stable, ...this.requestOptions()).then((reply) => {
+      const cloned = cloneLeaseMutationResult(reply);
+      if (
+        cloned.lease.resourceType !== stable.resourceType
+        || cloned.lease.resourceId !== stable.resourceId
+        || cloned.lease.authorityEra !== stable.authorityEra
+        || cloned.lease.epoch !== stable.epoch
+        || cloned.lease.ownerInstance !== stable.ownerInstance
+      ) {
+        throw new TypeError("releaseLease response identity does not match request");
+      }
+      return cloned;
+    });
+  }
+
+  /** 只读查询租约记录与权威代次/可写态/时钟。 */
+  GetLease(request: DbProxyGetLeaseRequest): Promise<DbProxyGetLeaseResult> {
+    this.requireLeaseFencingSupport();
+    if (!this.transport.getLease) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not implemented ${DBPROXY_LEASE_FENCING_CAPABILITY} GetLease`,
+      );
+    }
+    const stable = cloneGetLeaseRequest(request);
+    return this.transport.getLease(stable, ...this.requestOptions()).then((reply) => {
+      const cloned = cloneGetLeaseResult(reply);
+      if (
+        cloned.lease
+        && (cloned.lease.resourceType !== stable.resourceType
+          || cloned.lease.resourceId !== stable.resourceId)
+      ) {
+        throw new TypeError("getLease response identity does not match request");
+      }
+      return cloned;
+    });
+  }
+
+  /** 备份恢复后旋转 `authorityEra`，使所有旧代次凭证立即失效。 */
+  RotateLeaseAuthorityEra(
+    request: DbProxyRotateLeaseAuthorityEraRequest,
+  ): Promise<DbProxyRotateLeaseAuthorityEraResult> {
+    this.requireLeaseFencingSupport();
+    if (!this.transport.rotateLeaseAuthorityEra) {
+      throw new DbProxyRemoteError(
+        DbProxyErrorCode.UnsupportedCapability,
+        `DBProxy transport has not implemented ${DBPROXY_LEASE_FENCING_CAPABILITY} RotateLeaseAuthorityEra`,
+      );
+    }
+    const stable = cloneRotateLeaseAuthorityEraRequest(request);
+    return this.transport
+      .rotateLeaseAuthorityEra(stable, ...this.requestOptions())
+      .then(cloneRotateLeaseAuthorityEraResult);
+  }
 }
 
 function rejectReservedLegacyOperationId(operationId: string): void {
@@ -1102,6 +1381,8 @@ function cloneProducerStreamResult(record: DbProxyProducerStreamResult): DbProxy
 }
 
 void DBPROXY_PRODUCER_DIGEST_BYTES;
+void LeaseRecordToFenceToken;
+void NormalizeLeaseFences;
 
 /** 校验、复制并规范化事务效果，避免等待期间调用者修改缓冲区。 / Validates and snapshots effects before asynchronous submission. */
 export function CloneDbProxyCommitEffects(effects: DbProxyCommitEffects): DbProxyCommitEffects {
@@ -1138,6 +1419,7 @@ function cloneSnapshot(snapshot: DbProxySnapshotEnvelope): DbProxySnapshotEnvelo
 }
 
 function cloneSnapshotWrite(write: DbProxySnapshotWrite): DbProxySnapshotWrite {
+  const leaseFences = cloneOptionalLeaseFences(write.leaseFences);
   return {
     requestId: requireText(
       write.requestId,
@@ -1152,12 +1434,14 @@ function cloneSnapshotWrite(write: DbProxySnapshotWrite): DbProxySnapshotWrite {
       ? undefined
       : requirePersistedUint64(write.expectedRevision, "write.expectedRevision"),
     updatedAtUnixMs: requirePersistedUint64(write.updatedAtUnixMs, "write.updatedAtUnixMs"),
+    ...(leaseFences ? { leaseFences } : {}),
   };
 }
 
 function cloneTransactionalWrite(
   write: DbProxyTransactionalWrite,
 ): DbProxyTransactionalWrite {
+  const leaseFences = cloneOptionalLeaseFences(write.leaseFences);
   return {
     operationId: requireText(
       write.operationId,
@@ -1177,6 +1461,7 @@ function cloneTransactionalWrite(
       write.updatedAtUnixMs,
       "transaction.updatedAtUnixMs",
     ),
+    ...(leaseFences ? { leaseFences } : {}),
   };
 }
 
@@ -1214,10 +1499,12 @@ function cloneMultiTransactionalWrite(
   if (recordNames.size !== writes.length) {
     throw new TypeError("multiTransaction.writes cannot contain duplicate records");
   }
+  const leaseFences = cloneOptionalLeaseFences(write.leaseFences);
   return {
     operationId,
     writes,
     result: copyBytes(write.result),
+    ...(leaseFences ? { leaseFences } : {}),
   };
 }
 
@@ -1280,6 +1567,9 @@ function cloneBatchSnapshotWrites(
   }
   if (requireUnconditional && cloned.some((item) => item.expectedRevision !== undefined)) {
     throw new TypeError("queued snapshots cannot carry expectedRevision");
+  }
+  if (requireUnconditional && cloned.some((item) => item.leaseFences && item.leaseFences.length > 0)) {
+    throw new TypeError("queued snapshots cannot carry leaseFences");
   }
   return cloned;
 }
