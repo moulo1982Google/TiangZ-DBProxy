@@ -2,7 +2,7 @@
 
 关于已发现的提交等待与读写连接排队，参见[诊断报告](acceptance-stall-diagnosis-20260922.md)。`-ReadConnection dedicated` 只启用诊断适配器，不能用其结果宣称正式服务已经修复。
 
-`-ReadConnection pooled` 使用正式 StorageBackend 的每租户 2 条共享读池，与原 4 条写分片分开；`shared` 显式禁用读池用于旧行为对照，`dedicated` 仍是历史单条读取诊断适配器。正式配置说明见[PG 读取连接池](postgres-read-pool.md)。
+`-ReadConnection pooled` 使用正式 StorageBackend 的每租户 2 条共享读池，与原 4 条写分片分开；`shared` 显式禁用读池用于旧行为对照，`dedicated` 仍是历史单条读取诊断适配器。正式配置说明见[PG 读取连接池](../postgres-read-pool.md)。
 
 这是综合验收前的工具校准，不是完整性能验收。入口为 `tools/run_receipt_probe.ps1`，两个 release example 分别作为独立的服务进程、发压进程运行。
 

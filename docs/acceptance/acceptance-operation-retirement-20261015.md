@@ -1,3 +1,5 @@
+> 已归档，现行多记录回执退休与迁移规则见 [记录删除与幂等回执保留期](../record-deletion-and-receipt-retention.md) 与 [迁移 018–020 与回退限制](../migrations-and-downgrade.md)。
+
 # 多记录事务回执退休：负载对照（2026-10-15）
 
 结论：**通过。** 每秒 200 请求、写入全部是两条记录的 `CommitRecords` 时，开启回执退休（B2）和关闭（B1）相比：

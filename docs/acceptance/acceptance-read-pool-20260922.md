@@ -8,7 +8,7 @@
 
 - storage 新增固定大小主库读池：空闲队列、有限等待、连接归还、原有重连/冷却策略。所有分片共享同一个池；没有新建从库或每分片各开一个读池。
 - 独立快照、批量快照、缓存回源、事务/多记录/通用提交回执、交易及交易回执读取使用该池。写事务内部 SQL 仍在写连接和原事务中执行。
-- server 增加 `postgresReadConnections`，默认 2、0 显式恢复共用模式、最大 64；本地 JSON 和 schema 同步。记录 `postgres_read_pool_wait` 和逐租户启动连接预算。完整语义见[读池手册](postgres-read-pool.md)。
+- server 增加 `postgresReadConnections`，默认 2、0 显式恢复共用模式、最大 64；本地 JSON 和 schema 同步。记录 `postgres_read_pool_wait` 和逐租户启动连接预算。完整语义见[读池手册](../postgres-read-pool.md)。
 - examples/脚本增加 `pooled` 模式，使用正式实现；保留原共用模式和历史诊断原型以便对照。没有更改客户端 SDK 或网络协议。
 
 当前每租户每实例常驻 PG 为 `shards + postgresReadConnections + 2`，本配置 8 条。短测运行中实际观察到 9 条连接，其中 1 条是仅测试宿主存在的 PG 状态采样连接。多租户/实例部署前必须合计，并为管理员、监控及保留连接留余量；例如两个实例各两个 8 连接租户就已超过测试库 max_connections=30。

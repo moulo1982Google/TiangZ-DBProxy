@@ -78,7 +78,7 @@ powershell -ExecutionPolicy Bypass -File tools/run_fault_soak.ps1
 
 结果写入仓库外层的 `.build-tmp/dbproxy-fault-drill/<timestamp>-<duration>s`：`workload.stdout.log` 是每分钟业务计数和最终对账，`events.jsonl` 是故障时间线，`samples.jsonl` 保存 DBProxy 指标与容器资源快照。脚本用 `finally` 恢复两个容器；成功标准是最终逐玩家对账通过、无缺失快照、无低于已确认 revision 的读取、三个队列归零且 cache repair/Outbox 死信均为零。
 
-2026-08-27 已在本机以 PostgreSQL 18.4、Redis 8.8.1（AOF `everysec`）完成 100 玩家、7,200 秒正式演练。逐玩家最终对账通过，Redis 强杀前后 backlog 均为 100，三个队列最终归零，缓存修复与 Outbox 死信均为 0。完整计数、资源峰值和演练发现见[两小时故障演练报告](fault-soak-report-2026-08-27.md)。
+2026-08-27 已在本机以 PostgreSQL 18.4、Redis 8.8.1（AOF `everysec`）完成 100 玩家、7,200 秒正式演练。逐玩家最终对账通过，Redis 强杀前后 backlog 均为 100，三个队列最终归零，缓存修复与 Outbox 死信均为 0。完整计数、资源峰值和演练发现见[两小时故障演练报告](acceptance/fault-soak-report-2026-08-27.md)。
 
 演练结束后释放笔记本内存但保留数据卷：
 

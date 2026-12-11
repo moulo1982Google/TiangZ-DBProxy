@@ -1,6 +1,6 @@
 # 交易安全、托管状态机与 Outbox
 
-> 本文描述暂留兼容的 Trade API。新领域使用 CommitRecords 将版本化记录、追加事实和事件组合提交，状态迁移与记账规则由领域实现。当前 TiangZ 在线玩家交易已接入审计/事件，但完整持久托管状态机尚未迁移。Outbox 自迁移 008 起也可以来自通用事务，不再强制要求 trade_id；旧 worker 必须先升级。见[通用持久化计划](generic-persistence-plan.md)。
+> 本文描述暂留兼容的 Trade API。新领域使用 CommitRecords 将版本化记录、追加事实和事件组合提交，状态迁移与记账规则由领域实现。当前 TiangZ 在线玩家交易已接入审计/事件，但完整持久托管状态机尚未迁移。Outbox 自迁移 008 起也可以来自通用事务，不再强制要求 trade_id；旧 worker 必须先升级。见[通用持久化计划](history/generic-persistence-plan.md)。
 
 本实现把一次交易中必须同生共死的持久化结果放进同一个 PostgreSQL 事务：交易状态、相关快照 Revision、不可变账本、幂等回执、缓存修复任务和 Outbox 事件。Redis 不参与交易提交判定。
 

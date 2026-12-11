@@ -5,7 +5,7 @@
 - 协议与错误码契约见 [网络协议 v2](network-protocol.md)
 - 独立租约控制面部署与恢复见 [LeaseAuthority 运维指南](lease-authority-ops.md)
 - 既有普通回执与多记录事务回执清理见 [记录删除与幂等回执保留期](record-deletion-and-receipt-retention.md)
-- 真实 PostgreSQL 18.6 集成验收证据见 [v0.8 PostgreSQL 18.6 验收报告](acceptance-v0.8-postgres-20261211.md)
+- 真实 PostgreSQL 18.6 集成验收证据见 [v0.8 PostgreSQL 18.6 验收报告](acceptance/acceptance-v0.8-postgres-20261211.md)
 
 ## 1. 迁移清单（无 DOWN 迁移）
 

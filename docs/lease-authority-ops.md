@@ -4,7 +4,7 @@
 
 - 线协议与错误码见 [网络协议 v2](network-protocol.md)
 - 数据库迁移 `020`、回执保留期与回退限制见 [迁移 018–020 与回退限制](migrations-and-downgrade.md)
-- 真实 PostgreSQL 18.6 验收证据见 [v0.8 PostgreSQL 18.6 验收报告](acceptance-v0.8-postgres-20261211.md)
+- 真实 PostgreSQL 18.6 验收证据见 [v0.8 PostgreSQL 18.6 验收报告](acceptance/acceptance-v0.8-postgres-20261211.md)
 
 ## 1. 服务定位与运行模式
 

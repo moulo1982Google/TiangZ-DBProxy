@@ -54,7 +54,7 @@
 ## 建议先读的文档
 
 1. [总体测试计划](acceptance-performance-fault-test-plan.md)：38 项（功能 15、性能 9、故障 14），尚未全部验收。
-2. [PG 读取连接池](postgres-read-pool.md)和[实现验证](acceptance-read-pool-20260922.md)：正式代码、连接预算及 T/U 失败。
+2. [PG 读取连接池](../postgres-read-pool.md)和[实现验证](acceptance-read-pool-20260922.md)：正式代码、连接预算及 T/U 失败。
 3. [定时等待定位](acceptance-pacing-diagnosis-20260922.md)：压测程序本身晚发的原因证据与可选校准。
 4. [校准后三分钟短测](acceptance-calibrated-short-20260922.md)：最新自然负载结果。
 5. [SDK/TCP 故障验证](acceptance-tcp-fault-20260922.md)：最新慢写隔离、断连与重试结果及未测边界。

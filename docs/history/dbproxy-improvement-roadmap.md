@@ -1,3 +1,5 @@
+> 已归档，现行能力与演进状态见 [能力清单](../capabilities.md) 与 [迁移 018–020 与回退限制](../migrations-and-downgrade.md)。
+
 # DBProxy 改进路线图与完成状态
 
 ## 当前本地工作：通用持久化边界
@@ -34,7 +36,7 @@
 - [x] 严格恢复部署把 AOF backlog/Outbox 与易失快照缓存拆到两个 Redis；缓存重启为空并回源 PostgreSQL，避免 AOF 恢复旧 freshness 产生短暂旧读。
 - [x] 正确性 soak 与最终日志审计均将任何低于已确认 Revision 的读取作为失败，而不只检查最终收敛。
 
-演练命令和故障处理见[持久化与故障恢复手册](durability-recovery-runbook.md)。
+演练命令和故障处理见[持久化与故障恢复手册](../durability-recovery-runbook.md)。
 
 ## 已完成：交易安全
 
@@ -46,7 +48,7 @@
 - [x] 多记录最终写入再次携带 expected Revision，封闭首次创建记录的跨 API 并发窗口。
 - [x] Rust Core/客户端、协议 v2、服务端、MemoryBackend 和 TypeScript SDK 全链路支持。
 
-业务层仍负责所有权、余额、价格、资格和玩家交易锁；详见[交易安全、托管状态机与 Outbox](trade-safety-and-outbox.md)。
+业务层仍负责所有权、余额、价格、资格和玩家交易锁；详见[交易安全、托管状态机与 Outbox](../trade-safety-and-outbox.md)。
 
 ## 已完成：PostgreSQL Outbox worker
 
@@ -73,9 +75,9 @@
 - [x] advisory lock 使用 scope + 长度前缀，消除合法冒号键的确定性别名。
 - [x] 补齐旧事务查询/提交 RPC 的 operation ID 网络长度上限。
 
-完整审视记录见[代码审视记录](dbproxy-code-review.md)。
+完整审视记录见[代码审视记录](../dbproxy-code-review.md)。
 
-2026-08-27 的[100 玩家两小时故障演练](fault-soak-report-2026-08-27.md)已通过数据安全和自动恢复验收。演练后继续完成：
+2026-08-27 的[100 玩家两小时故障演练](../acceptance/fault-soak-report-2026-08-27.md)已通过数据安全和自动恢复验收。演练后继续完成：
 
 - [x] 真实存储 readiness 依赖 PostgreSQL 与 Redis 健康，并增加 `/dependencies`、`dbproxy_dependency_up`、告警和 Dashboard；
 - [x] Redis backlog 的 AOF 入队、worker lease/ACK、stats 使用独立连接，消除跨职责连接锁等待；
@@ -128,7 +130,7 @@
 - [x] 真实 PostgreSQL 测试验证 catalog 布局和实际行路由。
 - [x] 分区数量属于 schema migration，不与 `storage.shards` 连接并发参数绑定。
 
-布局、开发库重建和未来扩容规则见[PostgreSQL 快照分区](postgresql-partitioning.md)。
+布局、开发库重建和未来扩容规则见[PostgreSQL 快照分区](../postgresql-partitioning.md)。
 
 ## 明确延期
 

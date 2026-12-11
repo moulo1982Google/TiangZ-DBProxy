@@ -188,7 +188,7 @@ Linux 上原生崩溃不写文本记录：信号处理函数里能安全做的�
   - Windows：访问冲突自测，退出码 `0xC0000005`，`.dmp` 以 `MDMP` 开头，文本记录含异常码与访问地址，`maxDumps` 生效；
   - Windows：栈溢出自测，退出码 `0xC00000FD`，`.dmp` 与 `EXCEPTION_STACK_OVERFLOW` 文本记录都写出；
   - Unix：`abort` 自测，进程死于 SIGABRT，启动日志含 core 上限调整结果（只在 CI 的 Linux 上跑）。
-- 2026-10-16 本机 Windows 结果与未验证项见发布说明 `RELEASE-v0.7.4.md`。
+- 2026-10-16 本机 Windows 结果与未验证项见发布说明 [RELEASE-v0.7.4.md](releases/RELEASE-v0.7.4.md)。
 
 ---
 

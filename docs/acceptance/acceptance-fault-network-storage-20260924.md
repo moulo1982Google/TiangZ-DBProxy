@@ -1,3 +1,5 @@
+> 已归档，现行持久化与故障恢复手册见 [持久化与故障恢复手册](../durability-recovery-runbook.md) 与 [验收归档索引](README.md)。
+
 # 持续负载下的网络与存储故障：F06、F10（2026-09-24）
 
 都在服务器容器里跑，沿用[持续负载单项注入](acceptance-fault-under-load-20260922.md)的框架：每秒 200 请求，读写各半，32 在途，std 定时，读池 4 写 + 2 读。每轮先正常跑 30 秒，然后注入故障，释放后再正常跑到结束。判定规则在开跑前写进 `fault-plan.json`，由 `tools/analyze_fault_load.mjs` 按阶段判定（规则第 2 版）：

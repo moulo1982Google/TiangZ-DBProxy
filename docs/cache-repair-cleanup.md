@@ -35,7 +35,7 @@
 
 ## 最终验收状态
 
-r6 在 NVMe PG 路径下完整 30 分钟、五次故障及最终对账通过；机械盘候选的失败保留，缓存清理代码的精确回归与整体验收结果分别说明，见[最终报告](storage-path-acceptance-2026-09-07.md)。
+r6 在 NVMe PG 路径下完整 30 分钟、五次故障及最终对账通过；机械盘候选的失败保留，缓存清理代码的精确回归与整体验收结果分别说明，见[最终报告](acceptance/storage-path-acceptance-2026-09-07.md)。
 
 ## 批量清理与请求事务的死锁（2026-10-17 修复）
 
@@ -68,4 +68,4 @@ v0.7.4、`postgresRedis` 后端、2 个请求分片、1000 客户端 16 小时�
 ### 同版本修复的相关问题：重复请求比对的排序规则
 
 - 评审中发现：`commit_records` 与交易的重复请求路径、多记录回执查询用 SQL 的 `ORDER BY namespace, record_key`（交易另有分录号、事件号）读回已存行，按数据库默认排序规则排序，再与按 Rust 字节序排好的请求逐条比对。两种顺序不同的键会把合法重试判成 `OperationIdConflict`；交易的重复路径还会按这个顺序写修复行。
-- 0.7.5 同版本修复：这些 `ORDER BY` 都显式加 `COLLATE "C"`，与 Rust 字节序一致。详见 [交易安全与 Outbox](trade-safety-and-outbox.md#故障语义) 与 [RELEASE-v0.7.5.md](../RELEASE-v0.7.5.md)。
+- 0.7.5 同版本修复：这些 `ORDER BY` 都显式加 `COLLATE "C"`，与 Rust 字节序一致。详见 [交易安全与 Outbox](trade-safety-and-outbox.md#故障语义) 与 [RELEASE-v0.7.5.md](releases/RELEASE-v0.7.5.md)。

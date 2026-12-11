@@ -44,7 +44,7 @@
 
 ## 早先 Windows 环境记录（不作为规定镜像验收）
 
-该环境由助手在未取得环境变更授权时自行搭建，流程不符合随后明确的[测试环境与授权约定](../deploy/local/README.md#测试环境与授权约定)。保留真实结果以便追溯，不能用这些结果代替上面的 Docker 复验。
+该环境由助手在未取得环境变更授权时自行搭建，流程不符合随后明确的[测试环境与授权约定](../../deploy/local/README.md#测试环境与授权约定)。保留真实结果以便追溯，不能用这些结果代替上面的 Docker 复验。
 
 Windows 本机隔离 PostgreSQL 18.6，使用 EDB 的 Windows 二进制发行包；新建临时集群，`shared_buffers=128MB`、`max_connections=40`，仅监听回环地址。Redis 使用 redis-windows 项目的 8.8.1 MSYS2 便携版本，核对发行附件 SHA-256，开启 AOF/everysec。均未安装系统服务，也未连接业务数据库。Linux CI 使用仓库已有的 PostgreSQL 18.4 镜像。
 

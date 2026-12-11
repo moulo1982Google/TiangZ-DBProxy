@@ -1,6 +1,6 @@
 # 参与贡献 / Contributing
 
-感谢你愿意改进 TiangZ DBProxy。这份文件只讲提交改动前最需要知道的事，更多背景在 [README](README.md) 和 [docs/](docs/)。
+感谢你愿意改进 TiangZ DBProxy。这份文件只讲提交改动前最需要知道的事，更多背景在 [README](README.md) 和 [文档索引](docs/README.md)。
 
 ## 先谈再写
 

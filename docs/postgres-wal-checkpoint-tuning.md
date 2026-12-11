@@ -2,7 +2,7 @@
 
 结论：`max_wal_size` 等 WAL/检查点参数**不影响正确性，对平均延迟和 P99 也基本没有影响**，只影响最慢的那一小撮写入（几十毫秒级的偶发慢写）。它属于部署调优，不是必须立即处理的问题。选用云 PostgreSQL 时，存储档位（IOPS/吞吐）的影响往往比这个参数更大。
 
-本文依据 2026-09-23 服务器容器环境的实测：[写入尖峰定位](acceptance-spike-localization-20260923.md)与 [P08 两小时第二轮](acceptance-p08-2h-20260923.md)。
+本文依据 2026-09-23 服务器容器环境的实测：[写入尖峰定位](acceptance/acceptance-spike-localization-20260923.md)与 [P08 两小时第二轮](acceptance/acceptance-p08-2h-20260923.md)。
 
 ## 机制
 

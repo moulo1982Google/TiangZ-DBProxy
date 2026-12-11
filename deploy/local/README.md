@@ -14,7 +14,7 @@
 - PostgreSQL：`postgres:18.6-bookworm`
 - Redis：`redis:8.8.1-trixie`
 
-2026-09-22 已经用户授权从 PG 18.4 升至 18.6；原测试库数据核对、升级后读写和新库回归均通过，见[升级验证记录](../../docs/postgresql-18.6-upgrade-20260922.md)。历史报告保留当时使用的版本。
+2026-09-22 已经用户授权从 PG 18.4 升至 18.6；原测试库数据核对、升级后读写和新库回归均通过，见[升级验证记录](../../docs/acceptance/postgresql-18.6-upgrade-20260922.md)。历史报告保留当时使用的版本。
 
 缺少 Docker 或数据库时，应报告“代码和用例已就绪，真实环境测试待执行”，等待用户安排。不得把“继续”“推进开发”解释为环境准备授权；不得自行下载安装 Docker、数据库软件或便携包，也不得擅自改用其他数据库版本、Windows 移植版或远程服务来补齐环境。目录放在 `target/`、只监听本机、未安装系统服务或测试后关闭，都不能代替事先授权。
 
@@ -133,7 +133,7 @@ powershell -ExecutionPolicy Bypass -File tools/network_smoke.ps1
 
 仅在本机演练需要比较存储路径时，设置 `DBPROXY_VALIDATION_PG_DATA_DIR` 为已存在的独立空目录，再在主配置、laptop、validation 三份文件之后叠加 `docker-compose.validation-postgres-bind.yml`，仅对 `postgres` 执行 `up -d --no-deps --wait`。该文件保留原 named volume，使用新的 PG 数据目录，不复制原业务库。不得让两个 PG 实例同时打开该目录。
 
-回退时不叠加 bind 文件，使用原三份 Compose 配置对 `postgres` 执行 `up -d --no-deps --force-recreate`；原卷仍在。它不迁移 Docker Desktop 全局数据，不影响其他项目。路径对照必须保留镜像、持久化参数和验收负载，完整证据见[2026-09-07 存储路径验收](../../docs/storage-path-acceptance-2026-09-07.md)。
+回退时不叠加 bind 文件，使用原三份 Compose 配置对 `postgres` 执行 `up -d --no-deps --force-recreate`；原卷仍在。它不迁移 Docker Desktop 全局数据，不影响其他项目。路径对照必须保留镜像、持久化参数和验收负载，完整证据见[2026-09-07 存储路径验收](../../docs/acceptance/storage-path-acceptance-2026-09-07.md)。
 
 ## 已授权的 4 核 / 8 GiB PG 测试配置
 
@@ -150,4 +150,4 @@ PG 18.6，CPU 配额 4 核，内存上限 8 GiB，无额外 swap 配额，shared
 
 容器 CPU 配额不代表独占物理核心。Docker 虚拟磁盘的容量也不等于宿主磁盘剩余空间；容量测试前另行核对实际存储。此前 1 GiB PG 的报告保留原配置，不改写为新规格结果。
 
-本次检查记录见 `target/pg-4c8g-validation/`。采用独立空库进行索引、回执、网络和后台清理检查，跳过旧库升级用例；完整性能、持续运行和故障验收仍按[测试计划](../../docs/acceptance-performance-fault-test-plan.md)执行，不能用环境检查代替。
+本次检查记录见 `target/pg-4c8g-validation/`。采用独立空库进行索引、回执、网络和后台清理检查，跳过旧库升级用例；完整性能、持续运行和故障验收仍按[测试计划](../../docs/acceptance/acceptance-performance-fault-test-plan.md)执行，不能用环境检查代替。

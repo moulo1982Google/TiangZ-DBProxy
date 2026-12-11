@@ -465,7 +465,7 @@ TypeScript SDK `@tiangz/dbproxy-sdk` 采用运行时无关的 Transport：
 - 网络协议与错误语义：[network-protocol.md](network-protocol.md)
 - 迁移 018–020、回执清理与回退限制：[migrations-and-downgrade.md](migrations-and-downgrade.md)
 - LeaseAuthority 运维指南：[lease-authority-ops.md](lease-authority-ops.md)
-- v0.8 真实 PostgreSQL 18.6 验收报告：[acceptance-v0.8-postgres-20261211.md](acceptance-v0.8-postgres-20261211.md)
+- v0.8 真实 PostgreSQL 18.6 验收报告：[acceptance-v0.8-postgres-20261211.md](acceptance/acceptance-v0.8-postgres-20261211.md)
 - 交易安全与 Outbox：[trade-safety-and-outbox.md](trade-safety-and-outbox.md)
 - Outbox Relay：[outbox-relay.md](outbox-relay.md)
 - 持久化与故障恢复：[durability-recovery-runbook.md](durability-recovery-runbook.md)

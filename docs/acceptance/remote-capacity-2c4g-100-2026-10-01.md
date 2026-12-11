@@ -115,7 +115,7 @@ PG 19 个常驻进程的共享映射使用 smaps_rollup PSS/私有页与原始�
 
 ## 改进与复跑
 
-用户要求先改再跑。最小修复见[Outbox 有界批量发布](outbox-batch-publication.md)：默认一轮最多 16 个独立排序组的头部，同一 Publisher/受控 Redis 连接上 pipeline XADD 后一次 WAITAOF，再逐租约 ACK。保持默认 worker 数、AOF/Redis/发布/客户端预算、至少一次及原事件 ID；无协议/迁移变更。改进版需要重新构建及制品 SHA 校验，使用新的数据库/卷与完整同样的 300+900 秒负载；增加明确的 Outbox 积压/年龄及负载后排空检查，不能改写首轮失败。改进复测尚待完成，不作 24 小时、故障或大 payload 资格声明。
+用户要求先改再跑。最小修复见[Outbox 有界批量发布](../outbox-batch-publication.md)：默认一轮最多 16 个独立排序组的头部，同一 Publisher/受控 Redis 连接上 pipeline XADD 后一次 WAITAOF，再逐租约 ACK。保持默认 worker 数、AOF/Redis/发布/客户端预算、至少一次及原事件 ID；无协议/迁移变更。改进版需要重新构建及制品 SHA 校验，使用新的数据库/卷与完整同样的 300+900 秒负载；增加明确的 Outbox 积压/年龄及负载后排空检查，不能改写首轮失败。改进复测尚待完成，不作 24 小时、故障或大 payload 资格声明。
 
 本轮同时按用户指令清理本机两个无容器引用的 v7 Native 镜像，镜像总数 27 → 25；79 个容器和 46 个卷保持，未强制删除、全局 prune 或压缩 Docker VHD。标签显示字节含共享层，实际 Docker image 统计仅约减少 50 MB；构建缓存另有保留，当前验证镜像用于 Linux 重建。镜像本身不占 CPU，运行中的容器才占；未把删镜像解释为 CPU 已释放。
 

@@ -1,4 +1,4 @@
-> 本轮发布：`v0.7.8`（DBProxy 单独发布，2026-12-08）。将 `Cargo.lock` 中的 `serde_json` 从 `1.0.151` 升级至 `1.0.157`，修复 `RUSTSEC-2026-0649` 与 `RUSTSEC-2026-0650` 安全公告；服务端、存储、Rust 客户端、TypeScript SDK、wire 协议格式、协议指纹与数据库迁移均无代码改动。见 [RELEASE-v0.7.8.md](RELEASE-v0.7.8.md)。
+> 本轮发布：`v0.7.8`（DBProxy 单独发布，2026-12-08）。将 `Cargo.lock` 中的 `serde_json` 从 `1.0.151` 升级至 `1.0.157`，修复 `RUSTSEC-2026-0649` 与 `RUSTSEC-2026-0650` 安全公告；服务端、存储、Rust 客户端、TypeScript SDK、wire 协议格式、协议指纹与数据库迁移均无代码改动。见 [RELEASE-v0.7.8.md](docs/releases/RELEASE-v0.7.8.md)。
 
 # TiangZ DBProxy
 
@@ -9,9 +9,9 @@
 [![tag](https://img.shields.io/github/v/tag/moulo1982Google/TiangZ-DBProxy?label=tag&sort=semver)](https://github.com/moulo1982Google/TiangZ-DBProxy/tags)
 [![license](https://img.shields.io/github/license/moulo1982Google/TiangZ-DBProxy?label=license)](LICENSE)
 
-当前正式发布版本为 `0.7.8`，服务与 Rust/TypeScript SDK 使用相同版本；相对 0.7.7 仅更新 `Cargo.lock` 中的 `serde_json` 至 `1.0.157` 以修复安全公告（见 [RELEASE-v0.7.8.md](RELEASE-v0.7.8.md)），代码、协议与迁移不变；0.7.7 相对 0.7.6 收口全仓审计 P0/P1/P2 修复与多轮复审改动（见 [RELEASE-v0.7.7.md](RELEASE-v0.7.7.md)），协议与迁移不变；0.7.6 相对 0.7.5 新增退休标记的第二级保留期与迁移 017（见 [RELEASE-v0.7.6.md](RELEASE-v0.7.6.md)），协议与 SDK 不变；0.7.5 相对 0.7.4 修复缓存修复队列死锁与重复请求比对的排序规则（见 [RELEASE-v0.7.5.md](RELEASE-v0.7.5.md)），协议、SDK 与迁移不变；0.7.4 相对 0.7.3 新增崩溃诊断（默认关闭，见 [崩溃诊断](docs/crash-diagnostics.md)），协议、SDK 与迁移不变；0.7.3 相对 0.7.2 新增多记录事务回执退休、迁移 016 与错误码 `OPERATION_EXPIRED`（协议指纹改变，服务端仍接受 0.7.0–0.7.2 客户端）；0.7.1 引入迁移 013–015。
+当前正式发布版本为 `0.7.8`，服务与 Rust/TypeScript SDK 使用相同版本；相对 0.7.7 仅更新 `Cargo.lock` 中的 `serde_json` 至 `1.0.157` 以修复安全公告（见 [RELEASE-v0.7.8.md](docs/releases/RELEASE-v0.7.8.md)），代码、协议与迁移不变；0.7.7 相对 0.7.6 收口全仓审计 P0/P1/P2 修复与多轮复审改动（见 [RELEASE-v0.7.7.md](docs/releases/RELEASE-v0.7.7.md)），协议与迁移不变；0.7.6 相对 0.7.5 新增退休标记的第二级保留期与迁移 017（见 [RELEASE-v0.7.6.md](docs/releases/RELEASE-v0.7.6.md)），协议与 SDK 不变；0.7.5 相对 0.7.4 修复缓存修复队列死锁与重复请求比对的排序规则（见 [RELEASE-v0.7.5.md](docs/releases/RELEASE-v0.7.5.md)），协议、SDK 与迁移不变；0.7.4 相对 0.7.3 新增崩溃诊断（默认关闭，见 [崩溃诊断](docs/crash-diagnostics.md)），协议、SDK 与迁移不变；0.7.3 相对 0.7.2 新增多记录事务回执退休、迁移 016 与错误码 `OPERATION_EXPIRED`（协议指纹改变，服务端仍接受 0.7.0–0.7.2 客户端）；0.7.1 引入迁移 013–015。
 
-当前 `main` 开发分支在 `0.7.8` 之上已合入 `v0.8` 演进能力：生产者幂等回执水位线（`producer_watermark_v1`、迁移 `018`、`stream_era` 回退隔离与按代封口记录）、不可变追加事实冷热归档存储层（迁移 `019`）与跨机器租约控制面及同事务写入凭证校验（`lease_fencing_v1`、迁移 `020`、独立 `tiangz-lease-authority` 二进制与 `dbproxy_lease_requests` 有界清理）。协议、迁移回退限制、独立控制面运维与真实 PostgreSQL 18.6 验收分别见 [网络协议说明](docs/network-protocol.md)、[迁移 018–020 与回退限制](docs/migrations-and-downgrade.md)、[LeaseAuthority 运维指南](docs/lease-authority-ops.md) 与 [v0.8 PostgreSQL 18.6 验收报告](docs/acceptance-v0.8-postgres-20261211.md)。更早的 `v0.6.x` 发布摘要、验收流水与 0.7 开发期专题说明已整理到 [docs/readme-history.md](docs/readme-history.md)。
+当前 `main` 开发分支在 `0.7.8` 之上已合入 `v0.8` 演进能力：生产者幂等回执水位线（`producer_watermark_v1`、迁移 `018`、`stream_era` 回退隔离与按代封口记录）、不可变追加事实冷热归档存储层（迁移 `019`）与跨机器租约控制面及同事务写入凭证校验（`lease_fencing_v1`、迁移 `020`、独立 `tiangz-lease-authority` 二进制与 `dbproxy_lease_requests` 有界清理）。完整文档导航见 [docs/README.md](docs/README.md)；协议、迁移回退限制、独立控制面运维与真实 PostgreSQL 18.6 验收分别见 [网络协议说明](docs/network-protocol.md)、[迁移 018–020 与回退限制](docs/migrations-and-downgrade.md)、[LeaseAuthority 运维指南](docs/lease-authority-ops.md) 与 [v0.8 PostgreSQL 18.6 验收报告](docs/acceptance/acceptance-v0.8-postgres-20261211.md)。历史版本说明见 [docs/releases/README.md](docs/releases/README.md)，更早的 `v0.6.x` 发布摘要、验收流水与 0.7 开发期专题说明已整理到 [docs/history/readme-history.md](docs/history/readme-history.md)。
 
 TiangZ DBProxy 是独立的 Rust 持久化服务项目。
 
@@ -29,7 +29,7 @@ DBProxy 不依赖 TiangZ Runtime，也不包含任何游戏玩法。TiangZ 只�
 
 ## 当前状态
 
-核心组件与持久化能力如下（较早的 `v0.6.x` 发布明细与 0.7 开发期流水已移至 [docs/readme-history.md](docs/readme-history.md)；历史验收进度见 [当前剩余清单（2026-09-29）](docs/acceptance-remaining-20260929.md) 与 [索引与验收交接](docs/handoff-index-acceptance-20260922.md)）：
+核心组件与持久化能力如下（完整文档导航见 [docs/README.md](docs/README.md)；较早的 `v0.6.x` 发布明细与 0.7 开发期流水已移至 [docs/history/readme-history.md](docs/history/readme-history.md)；历史验收进度见 [当前剩余清单（2026-09-29）](docs/acceptance/acceptance-remaining-20260929.md) 与 [索引与验收交接](docs/acceptance/handoff-index-acceptance-20260922.md)）：
 
 - 生产者幂等回执水位线（`producer_watermark_v1`）：按 `(tenant_id, producer_id, epoch, seq)` 唯一映射保留前缀 `tz:ps:v1:`，`dbproxy_producer_sealed_epochs` 按代记录 `last_seq`，`dbproxy_producer_authorities.stream_era` 与 `RotateProducerStreamEra` 提供回退隔离，后台分批清扫合格回执且支持 `storage.producerWatermarkEnabled` / `storage.producerWatermarkPurgeEnabled` 开关
 - 跨机器租约控制面与同事务写入凭证（`lease_fencing_v1`）：支持两段式 `pending → active` 租约、受保护写同事务 `LeaseFenceToken` 校验、只读/失主 fail-closed、`RotateLeaseAuthorityEra`、`dbproxy_lease_requests` 有界清理（`storage.leaseRequestRetentionSecs` 等）以及独立纯 PostgreSQL 二进制 `tiangz-lease-authority`，见 [LeaseAuthority 运维指南](docs/lease-authority-ops.md)
@@ -64,7 +64,7 @@ DBProxy 不依赖 TiangZ Runtime，也不包含任何游戏玩法。TiangZ 只�
 - `fault_matrix.ps1`：在笔记本限额容器中显式停止/恢复 Redis/PostgreSQL，验证 AOF、积压、自动重连和缓存修复边界
 - `network_smoke.ps1`：验证 Rust SDK -> TCP -> DBProxy -> Redis/PostgreSQL 完整闭环
 
-TiangZ主仓库已经提供首个Player Snapshot Repository和Rust Host Transport适配；这些领域Payload与恢复逻辑不属于本仓库。交易 API 只提供通用状态/CAS/账本/Outbox 原子边界，所有权、价格、余额和风控仍由主工程的领域 Repository 决定。架构、演练、分区和审视结果分别见[架构说明](docs/architecture.md)、[恢复手册](docs/durability-recovery-runbook.md)、[两小时故障演练报告](docs/fault-soak-report-2026-08-27.md)、[PostgreSQL 快照分区](docs/postgresql-partitioning.md)、[交易安全说明](docs/trade-safety-and-outbox.md)和[代码审视记录](docs/dbproxy-code-review.md)。
+TiangZ主仓库已经提供首个Player Snapshot Repository和Rust Host Transport适配；这些领域Payload与恢复逻辑不属于本仓库。交易 API 只提供通用状态/CAS/账本/Outbox 原子边界，所有权、价格、余额和风控仍由主工程的领域 Repository 决定。架构、演练、分区和审视结果分别见[架构说明](docs/architecture.md)、[恢复手册](docs/durability-recovery-runbook.md)、[两小时故障演练报告](docs/acceptance/fault-soak-report-2026-08-27.md)、[PostgreSQL 快照分区](docs/postgresql-partitioning.md)、[交易安全说明](docs/trade-safety-and-outbox.md)和[代码审视记录](docs/dbproxy-code-review.md)。
 
 如果需要向外部介绍 DBProxy 的能力、接口选择和边界，见[DBProxy 能力清单](docs/capabilities.md)。
 
@@ -76,21 +76,21 @@ TiangZ主仓库已经提供首个Player Snapshot Repository和Rust Host Transpor
 
 缓存与 PG 回源的等待预算现分离：`storage.cacheOperationTimeoutMs` 默认 200 ms，`cacheFallbackTimeoutMs` 仍默认 2,000 ms。升级兼容、正确性边界与测试见[缓存操作预算](docs/cache-operation-budget.md)。可靠 Redis AOF/MQ 确认不使用该缓存预算。
 
-PG 请求分片现使用独立的连接排队预算与重连失败冷却：`storage.postgresConnectionWaitTimeoutMs` 默认 2,000 ms，`storage.postgresReconnectCooldownMs` 默认 500 ms。只限制取得连接前的等待，不缩短已发送 SQL/事务的执行时间；提交后修复 ACK 排队失败保留修复目标。范围、兼容和验证见[PG 请求预算](docs/postgres-request-budget.md)，后续演练安排见[交接记录](docs/handoff-2026-09-07.md)。
+PG 请求分片现使用独立的连接排队预算与重连失败冷却：`storage.postgresConnectionWaitTimeoutMs` 默认 2,000 ms，`storage.postgresReconnectCooldownMs` 默认 500 ms。只限制取得连接前的等待，不缩短已发送 SQL/事务的执行时间；提交后修复 ACK 排队失败保留修复目标。范围、兼容和验证见[PG 请求预算](docs/postgres-request-budget.md)，后续演练安排见[交接记录](docs/acceptance/handoff-2026-09-07.md)。
 
-PG TCP 连接增加缺省网络保护：Linux 上未获 TCP 确认的数据采用 30 秒发送超时，空闲连接配置保活探测；显式连接参数优先，包括零值。它不是 SQL 执行时限，也不能把超时当成确定未提交。平台差异、连接参数单位及真实断网换地址证据见[断网保护与验收](docs/acceptance-f06-netcut-20260929.md)。
+PG TCP 连接增加缺省网络保护：Linux 上未获 TCP 确认的数据采用 30 秒发送超时，空闲连接配置保活探测；显式连接参数优先，包括零值。它不是 SQL 执行时限，也不能把超时当成确定未提交。平台差异、连接参数单位及真实断网换地址证据见[断网保护与验收](docs/acceptance/acceptance-f06-netcut-20260929.md)。
 
-PG 主库读取现使用每租户共享的小连接池，`storage.postgresReadConnections` 默认 2，写连接仍由 `storage.shards` 控制；读取不再固定排在写分片后面。每租户总连接数为 `shards + postgresReadConnections + 2`，部署前须合计所有租户和实例。配置、读取一致性、取消边界见[PG 读取连接池](docs/postgres-read-pool.md)，本轮实测及未通过项见[实施验证报告](docs/acceptance-read-pool-20260922.md)。独立读池功能通过不代表短测达标；保留尖峰漏发和测试夹具冲突的原始失败证据。
+PG 主库读取现使用每租户共享的小连接池，`storage.postgresReadConnections` 默认 2，写连接仍由 `storage.shards` 控制；读取不再固定排在写分片后面。每租户总连接数为 `shards + postgresReadConnections + 2`，部署前须合计所有租户和实例。配置、读取一致性、取消边界见[PG 读取连接池](docs/postgres-read-pool.md)，本轮实测及未通过项见[实施验证报告](docs/acceptance/acceptance-read-pool-20260922.md)。独立读池功能通过不代表短测达标；保留尖峰漏发和测试夹具冲突的原始失败证据。
 
 PostgreSQL 的 WAL 与检查点参数（`max_wal_size`、`min_wal_size` 等）属于部署配置，DBProxy 不设置它们。实测它们不影响正确性和 P99，只影响约 0.01% 的偶发几十毫秒慢写；推荐值、监控方法和云 PG 服务的注意事项见[WAL 与检查点参数](docs/postgres-wal-checkpoint-tuning.md)。
 
-后续[读取分段定位报告](docs/acceptance-read-stage-diagnosis-20260922.md)记录了三轮自然短测及两次主动刷盘实验：本轮无漏发、40,000 次写入核对一致，但此前的偶发尖峰尚未复现，未进入两小时验收。
+后续[读取分段定位报告](docs/acceptance/acceptance-read-stage-diagnosis-20260922.md)记录了三轮自然短测及两次主动刷盘实验：本轮无漏发、40,000 次写入核对一致，但此前的偶发尖峰尚未复现，未进入两小时验收。
 
-[Rust 压测定时定位](docs/acceptance-pacing-diagnosis-20260922.md)进一步确认当前 Windows 上的定时迟到；可选 `-PacingTimer std` 后，两轮发送迟到 P99 降至约 0.9 ms。原有上百毫秒尖峰仍待捕获，不据此宣布验收完成。
+[Rust 压测定时定位](docs/acceptance/acceptance-pacing-diagnosis-20260922.md)进一步确认当前 Windows 上的定时迟到；可选 `-PacingTimer std` 后，两轮发送迟到 P99 降至约 0.9 ms。原有上百毫秒尖峰仍待捕获，不据此宣布验收完成。
 
-[校准后三分钟短测](docs/acceptance-calibrated-short-20260922.md)：38,000 请求无漏发或错误，19,000 次写入核对一致；读取 P99 2.525 ms。该轮未出现慢提交条件，旧尖峰仍未定位完成。
+[校准后三分钟短测](docs/acceptance/acceptance-calibrated-short-20260922.md)：38,000 请求无漏发或错误，19,000 次写入核对一致；读取 P99 2.525 ms。该轮未出现慢提交条件，旧尖峰仍未定位完成。
 
-[SDK/TCP 故障验证](docs/acceptance-tcp-fault-20260922.md)：慢写隔离与三轮请求中断、回滚、重连、同号重试通过；尚未覆盖持续负载中的注入及提交后响应丢失，不代替两小时验收。2026-09-22 评审轮已补齐这两项的测试工具（`read_write_contention.rs` 的响应丢失用例、[持续负载中的单项故障注入](docs/acceptance-fault-under-load.md)），真实库运行结果见[评审轮验证结果](docs/acceptance-fault-under-load-20260922.md)：响应丢失四轮、卡写一轮、杀连接两轮均按预先规则通过，旧尖峰仍未定位；同时新增读池在用/容量指标与请求三阶段直方图，见[存储指标](docs/dbproxy-metrics.md)。
+[SDK/TCP 故障验证](docs/acceptance/acceptance-tcp-fault-20260922.md)：慢写隔离与三轮请求中断、回滚、重连、同号重试通过；尚未覆盖持续负载中的注入及提交后响应丢失，不代替两小时验收。2026-09-22 评审轮已补齐这两项的测试工具（`read_write_contention.rs` 的响应丢失用例、[持续负载中的单项故障注入](docs/acceptance/acceptance-fault-under-load.md)），真实库运行结果见[评审轮验证结果](docs/acceptance/acceptance-fault-under-load-20260922.md)：响应丢失四轮、卡写一轮、杀连接两轮均按预先规则通过，旧尖峰仍未定位；同时新增读池在用/容量指标与请求三阶段直方图，见[存储指标](docs/dbproxy-metrics.md)。
 
 通用 Outbox Relay 的 Redis 路由、禁用的未来 MQ 声明、离线检查和审计管理命令见[Outbox Relay](docs/outbox-relay.md)与[配置示例](configs/outbox-relay.example.json)。旧配置及旧 Stream 地址保持兼容；新来源不能在所有 worker 升级前启用。
 
@@ -129,7 +129,7 @@ DBProxy-2: 127.0.0.1:7801 ─┘                    + 可选易失缓存 Redis
 
 ## 开发
 
-索引与回执清理的综合验收见[测试计划](docs/acceptance-performance-fault-test-plan.md)、[执行记录](docs/acceptance-run-20260922.md)、[定速校准工具](docs/acceptance-fixed-rate-probe.md)、[短测尖峰诊断](docs/acceptance-stall-diagnosis-20260922.md)、[客户端读写分离补测](docs/acceptance-client-split-20260922.md)和[相同连接数与受控阻塞](docs/acceptance-equal-connections-20260922.md)。定速测试发生漏发或延迟尖峰时，必须保留失败轮并单列发送等待；不得提高在途上限、丢弃失败轮或以短测代替两小时验收来宣布通过。
+索引与回执清理的综合验收见[测试计划](docs/acceptance/acceptance-performance-fault-test-plan.md)、[执行记录](docs/acceptance/acceptance-run-20260922.md)、[定速校准工具](docs/acceptance/acceptance-fixed-rate-probe.md)、[短测尖峰诊断](docs/acceptance/acceptance-stall-diagnosis-20260922.md)、[客户端读写分离补测](docs/acceptance/acceptance-client-split-20260922.md)和[相同连接数与受控阻塞](docs/acceptance/acceptance-equal-connections-20260922.md)。定速测试发生漏发或延迟尖峰时，必须保留失败轮并单列发送等待；不得提高在途上限、丢弃失败轮或以短测代替两小时验收来宣布通过。
 
 **真实数据库测试前先确认环境。** 先完成代码、测试用例及不依赖外部服务的检查，再说明“代码和测试用例已准备好，下一步准备用真实 PG、Redis 测试”，列出所需环境，等待用户确认。用户说“继续”“推进开发”不等于授权下载数据库、安装 Docker、拉取镜像或启动服务。缺少环境时不得自行下载便携版或换用其他版本。确认后按 DP 手册的 PostgreSQL 18.6、Redis 8.8.1 镜像执行；已有明确授权的同一范围无需重复确认。完整约定见[本机测试环境与授权](deploy/local/README.md#测试环境与授权约定)。
 
@@ -183,7 +183,7 @@ cargo build --release --bin dbproxy_fault_soak
 powershell -ExecutionPolicy Bypass -File tools/run_fault_soak.ps1
 ```
 
-正式运行前可用 `-DurationSeconds 120` 做同比压缩预演。完整阶段、断言和结果文件说明见[持久化与故障恢复手册](docs/durability-recovery-runbook.md)，2026-08-27 的 100 玩家正式结果见[两小时故障演练报告](docs/fault-soak-report-2026-08-27.md)。
+正式运行前可用 `-DurationSeconds 120` 做同比压缩预演。完整阶段、断言和结果文件说明见[持久化与故障恢复手册](docs/durability-recovery-runbook.md)，2026-08-27 的 100 玩家正式结果见[两小时故障演练报告](docs/acceptance/fault-soak-report-2026-08-27.md)。
 
 启动本机网络服务：
 
@@ -199,11 +199,11 @@ powershell -ExecutionPolicy Bypass -File tools/network_smoke.ps1
 
 ## 业务持久化性能
 
-第二批已改写批量快照读取和队列到期筛选，见[第二批查询验证](docs/index-query-validation-20260922.md)。第三批通过迁移 014 改善缓存修复队列的可领取/有效租约积压扫描，记录了新增索引的写入成本和升级维护窗口要求，见[缓存修复验证](docs/cache-repair-index-validation-20260922.md)。
+第二批已改写批量快照读取和队列到期筛选，见[第二批查询验证](docs/acceptance/index-query-validation-20260922.md)。第三批通过迁移 014 改善缓存修复队列的可领取/有效租约积压扫描，记录了新增索引的写入成本和升级维护窗口要求，见[缓存修复验证](docs/acceptance/cache-repair-index-validation-20260922.md)。
 
-2026-09-22 Outbox 后续：已采用少量候选优先、按组查找兜底的领取查询，无新增表或索引；九种积压分布和顺序并发通过实测，成本及剩余限制见[Outbox 查询验证](docs/outbox-hybrid-validation-20260922.md)。普通回执保留已通过迁移 015 和独立后台任务实现；2026-09-23 起保留期可配置（`storage.receiptRetentionHours`，默认 24 小时、下限 1 小时），旧回执从升级起再保留一个保留期，见[清理与重试边界](docs/record-deletion-and-receipt-retention.md)。
+2026-09-22 Outbox 后续：已采用少量候选优先、按组查找兜底的领取查询，无新增表或索引；九种积压分布和顺序并发通过实测，成本及剩余限制见[Outbox 查询验证](docs/acceptance/outbox-hybrid-validation-20260922.md)。普通回执保留已通过迁移 015 和独立后台任务实现；2026-09-23 起保留期可配置（`storage.receiptRetentionHours`，默认 24 小时、下限 1 小时），旧回执从升级起再保留一个保留期，见[清理与重试边界](docs/record-deletion-and-receipt-retention.md)。
 
-全库索引清单与首批修复见[索引审查](docs/database-index-audit-20260922.md)和[实际验证](docs/database-index-validation-20260922.md)。正常启动会检查 **28 张表主键、29 项辅助/唯一索引与 32 个快照分区主键**（包含迁移 `018`–`020` 新增表与索引，详见 [迁移 018–020 与回退限制](docs/migrations-and-downgrade.md)）；已有库也会检查，不只看迁移版本。只读巡检使用已配置的 `DBPROXY_POSTGRES_URL`：
+全库索引清单与首批修复见[索引审查](docs/acceptance/database-index-audit-20260922.md)和[实际验证](docs/acceptance/database-index-validation-20260922.md)。正常启动会检查 **28 张表主键、29 项辅助/唯一索引与 32 个快照分区主键**（包含迁移 `018`–`020` 新增表与索引，详见 [迁移 018–020 与回退限制](docs/migrations-and-downgrade.md)）；已有库也会检查，不只看迁移版本。只读巡检使用已配置的 `DBPROXY_POSTGRES_URL`：
 
 ```powershell
 cargo run -p tiangz-dbproxy-storage --example check_schema_indexes --locked
@@ -211,7 +211,7 @@ cargo run -p tiangz-dbproxy-storage --example check_schema_indexes --locked
 
 该命令不建表、不执行迁移、不读取业务记录；发现缺失或错误索引时返回失败。多个租户使用独立数据库时，应分别执行。
 
-登录相关测量须区分保活Actor复用与离线快照加载。先结合PG配置做并发阶梯，不以过载档位作为正常性能；本地工具、复测方法及完整登录尚未覆盖的部分见[登录容量测量](docs/login-capacity-method.md)与[存储阶段对比](docs/login-storage-comparison-20260917.md)。
+登录相关测量须区分保活Actor复用与离线快照加载。先结合PG配置做并发阶梯，不以过载档位作为正常性能；本地工具、复测方法及完整登录尚未覆盖的部分见[登录容量测量](docs/login-capacity-method.md)与[存储阶段对比](docs/acceptance/login-storage-comparison-20260917.md)。
 
 当前4-worker MemoryBackend基线中，100并发拾取事务达到约3.53万次/秒，NPC商店事务约3.84万次/秒；30个领域使用`LoadMultiSnapshot`后，玩家恢复吞吐相对逐条读取提高约12.23倍。完整环境、延迟、并发曲线、结果边界和复现命令见[性能基线](PERFORMANCE.md)。
 

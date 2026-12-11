@@ -2,14 +2,14 @@
 
 2026-09-22 普通回执：迁移 015 新增数据库记录时间及清理索引，每租户独立连接分批清理超过保留期（2026-09-23 起为配置项，默认 24 小时）的普通回执，并保护并发重试；事务回执和业务数据不删除。规则、升级与验证见[回执保留](record-deletion-and-receipt-retention.md)。
 
-2026-09-22 Outbox 后续：已采用少量候选优先、按组查找兜底的领取查询，无新增表或索引；九种积压分布和顺序并发通过实测，成本及剩余限制见[Outbox 查询验证](outbox-hybrid-validation-20260922.md)。
+2026-09-22 Outbox 后续：已采用少量候选优先、按组查找兜底的领取查询，无新增表或索引；九种积压分布和顺序并发通过实测，成本及剩余限制见[Outbox 查询验证](acceptance/outbox-hybrid-validation-20260922.md)。
 
 
-2026-09-22 第三批：迁移 014 增加三个缓存修复领取索引，分别找未领取和租约过期的候选，再保持原排序选一条。租约到期判断也改为语句开始时间，新租约起点和结算检查仍用实时钟。单语句最多暂锁两条、只更新一条；写入成本与升级维护窗口见[缓存修复验证](cache-repair-index-validation-20260922.md)。
+2026-09-22 第三批：迁移 014 增加三个缓存修复领取索引，分别找未领取和租约过期的候选，再保持原排序选一条。租约到期判断也改为语句开始时间，新租约起点和结算检查仍用实时钟。单语句最多暂锁两条、只更新一条；写入成本与升级维护窗口见[缓存修复验证](acceptance/cache-repair-index-validation-20260922.md)。
 
-2026-09-22 第二批查询改写：批量快照以单条 LATERAL SQL 按完整主键逐个定位，返回顺序和缺失位置仍由存储层组装。缓存修复/Outbox 以本条语句开始时间筛选 `available_at`，执行中才到期的任务下一轮领取；当时租约检查及新租约起点继续用实时钟。现有索引、排序和同组阻塞语义保持不变，实测与剩余积压问题见[第二批索引验证](index-query-validation-20260922.md)。
+2026-09-22 第二批查询改写：批量快照以单条 LATERAL SQL 按完整主键逐个定位，返回顺序和缺失位置仍由存储层组装。缓存修复/Outbox 以本条语句开始时间筛选 `available_at`，执行中才到期的任务下一轮领取；当时租约检查及新租约起点继续用实时钟。现有索引、排序和同组阻塞语义保持不变，实测与剩余积压问题见[第二批索引验证](acceptance/index-query-validation-20260922.md)。
 
-2026-09-22：迁移 013 为账本和 Outbox 增加按 operation_id 恢复回执的复合索引；正常存储初始化在迁移事务提交前核对全部 18 张逻辑表和 32 个快照分区的必需索引。核对实际结构、有效状态及分区索引归属，失败则停止初始化，不在运行中隐式修复。`connect_existing` 保留管理连接不迁移的约定，可显式调用 `validate_schema_indexes` 做只读巡检，见[索引验证](database-index-validation-20260922.md)。
+2026-09-22：迁移 013 为账本和 Outbox 增加按 operation_id 恢复回执的复合索引；正常存储初始化在迁移事务提交前核对全部 18 张逻辑表和 32 个快照分区的必需索引。核对实际结构、有效状态及分区索引归属，失败则停止初始化，不在运行中隐式修复。`connect_existing` 保留管理连接不迁移的约定，可显式调用 `validate_schema_indexes` 做只读巡检，见[索引验证](acceptance/database-index-validation-20260922.md)。
 
 Outbox 全局统计分别统计未发布且非死信集合、全部死信集合，避免把已发布正常消息作为统计输入；精确统计成本仍随活跃/死信积压增长。当前未合并 `source_stats`，也未改变统计连接和超时策略。
 
@@ -25,7 +25,7 @@ Outbox 全局统计分别统计未发布且非死信集合、全部死信集合�
 
 迁移 008 将 Outbox 的 operation_id 外键转为通用操作注册表，trade_id 允许 NULL。旧交易行保留，通用事件的发布字段 trade_id 为空字符串。全部服务和 worker 升级后才启用通用写入；旧二进制不识别新效果和 NULL trade_id，启用后不得直接回滚二进制。
 
-`TradeState`、零和 Posting 和专用 Trade API 是过渡期兼容能力，尚未从内核移除。新领域采用通用提交，状态机与资产规则在游戏服务中实现。其余章节中的“交易原语”描述旧兼容入口，不能作为继续扩展领域规则的依据。详见[通用持久化调整](generic-persistence-plan.md)。
+`TradeState`、零和 Posting 和专用 Trade API 是过渡期兼容能力，尚未从内核移除。新领域采用通用提交，状态机与资产规则在游戏服务中实现。其余章节中的“交易原语”描述旧兼容入口，不能作为继续扩展领域规则的依据。详见[通用持久化调整](history/generic-persistence-plan.md)。
 
 ## 定位与边界
 
@@ -175,7 +175,7 @@ Redis 使用自动重连的 `ConnectionManager`。PostgreSQL 连接发现关闭�
 - `008_generic_commit.sql`：通用提交效果、不可变追加记录以及与交易无关的 Outbox；
 - `009_outbox_relay.sql`：持久路由/Publisher 身份、入队序号、租约令牌与管理审计。新配置与兼容限制见 [Outbox Relay](outbox-relay.md)。
 - `010_cache_repair_leases.sql`：缓存修复全局租约 sequence 与 token。不得在清理任务时重置 sequence；全部旧队列写入端、worker 和管理进程退出升级后，新保证才生效，详见 [恢复手册](durability-recovery-runbook.md)。
-- `011_outbox_index_cleanup.sql`：删除 007 遗留的 topic/timestamp 排序索引，保留未发布排序组索引；没有新增可能使死信积压查询退化的 enqueue_order 单列索引。执行计划对比见 [索引验证](outbox-claim-index-review.md)。
+- `011_outbox_index_cleanup.sql`：删除 007 遗留的 topic/timestamp 排序索引，保留未发布排序组索引；没有新增可能使死信积压查询退化的 enqueue_order 单列索引。执行计划对比见 [索引验证](acceptance/outbox-claim-index-review.md)。
 
 ## 网络和 SDK
 

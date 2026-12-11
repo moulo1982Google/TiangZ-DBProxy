@@ -33,7 +33,7 @@
 
 ## 分项采样与后续判断
 
-已部署 [目录空间采样工具](../tools/sample_disk_usage.py)，由 `tiangz-disk-usage.timer` 每 15 分钟执行。首次采样于北京时间 13:46 完成，11 个分组无采样错误；随后再次执行验证追加写入，共两条相同配置的有效样本、0 采样错误。配置位于 `/etc/tiangz/disk-usage.json`，输出为 `/var/log/tiangz-disk-usage/samples.jsonl`。
+已部署 [目录空间采样工具](../../tools/sample_disk_usage.py)，由 `tiangz-disk-usage.timer` 每 15 分钟执行。首次采样于北京时间 13:46 完成，11 个分组无采样错误；随后再次执行验证追加写入，共两条相同配置的有效样本、0 采样错误。配置位于 `/etc/tiangz/disk-usage.json`，输出为 `/var/log/tiangz-disk-usage/samples.jsonl`。
 
 分组分别记录 DBProxy PostgreSQL、可靠 Redis、观测数据、另一应用文件及数据库、历史构建与备份、运行日志和验收证据、已部署程序、系统 journal、容器镜像及容器日志。整盘 used/available 同时保留，原有验收门槛未调整。
 

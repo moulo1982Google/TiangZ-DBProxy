@@ -1,6 +1,6 @@
 # 容器内运行与服务器对照（2026-09-23）
 
-在一台共享 Linux 主机上，把 PG、Redis、DBProxy 宿主、发压和注入器全部放进容器运行，与笔记本（Windows + Docker Desktop）的同参数结果对照。主机上只依赖 Docker，不安装工具链、不留源码。方法与脚本见 [`deploy/remote-test/README.md`](../deploy/remote-test/README.md)。**这不是两小时验收，也没有定位旧尖峰。**
+在一台共享 Linux 主机上，把 PG、Redis、DBProxy 宿主、发压和注入器全部放进容器运行，与笔记本（Windows + Docker Desktop）的同参数结果对照。主机上只依赖 Docker，不安装工具链、不留源码。方法与脚本见 [`deploy/remote-test/README.md`](../../deploy/remote-test/README.md)。**这不是两小时验收，也没有定位旧尖峰。**
 
 ## 环境
 

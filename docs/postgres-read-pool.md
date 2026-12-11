@@ -28,7 +28,7 @@
 
 ## 验证入口
 
-历史问题与对照见[相同连接数与受控阻塞](acceptance-equal-connections-20260922.md)。新实现使用 `acceptance_host` 的 `-ReadConnection pooled`：正式后端 4 写 + 2 读，不经过历史 `DedicatedReadProbe` 适配器；`shared` 和 `dedicated` 保持原来的诊断含义。
+历史问题与对照见[相同连接数与受控阻塞](acceptance/acceptance-equal-connections-20260922.md)。新实现使用 `acceptance_host` 的 `-ReadConnection pooled`：正式后端 4 写 + 2 读，不经过历史 `DedicatedReadProbe` 适配器；`shared` 和 `dedicated` 保持原来的诊断含义。
 
 真实集成需要隔离 PG/Redis、新库和明确迁移开关。用例包括：
 
@@ -38,4 +38,4 @@
 
 这是连接隔离改动，不消除磁盘瓶颈或数据库锁冲突；正式综合负载、故障矩阵和两小时验收需分别留证，不能由普通读写短测替代。
 
-本轮真实实施结果见[验证报告](acceptance-read-pool-20260922.md)：功能/恢复通过，但三轮新读池短测漏发 2 / 9 / 0，尚不能进入两小时验收。
+本轮真实实施结果见[验证报告](acceptance/acceptance-read-pool-20260922.md)：功能/恢复通过，但三轮新读池短测漏发 2 / 9 / 0，尚不能进入两小时验收。

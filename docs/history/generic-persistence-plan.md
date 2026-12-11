@@ -1,3 +1,5 @@
+> 已归档，现行通用持久化与 Outbox 能力见 [能力清单](../capabilities.md) 与 [Outbox Relay](../outbox-relay.md)。
+
 # 通用持久化与领域边界调整计划
 
 日期：2026-09-05。当前阶段只修改本地代码、测试和文档；远程七天演练继续使用原部署。结束后保存最终一致性报告、版本、配置与日志，再决定部署与补充验收。本文不授权清库、重启远程进程或提交 Git。
@@ -17,7 +19,7 @@ WoW335 的 Rust 领域仓库固定引用旧 DBProxy Git revision，使用 Snapsh
 
 ## 后续独立事项
 
-2026-09-06 增量：继续在 DBProxy 本地实施通用 Relay/Redis Publisher、事件信封、持久路由、租约令牌、管理审计和分来源指标；Kafka/RabbitMQ 只预留禁用配置。详见 [Outbox Relay](outbox-relay.md)。TiangZ/WoW335 领域代码和远程部署不随本轮修改，持久托管及其他暂缓项仍等七天结果后处理。
+2026-09-06 增量：继续在 DBProxy 本地实施通用 Relay/Redis Publisher、事件信封、持久路由、租约令牌、管理审计和分来源指标；Kafka/RabbitMQ 只预留禁用配置。详见 [Outbox Relay](../outbox-relay.md)。TiangZ/WoW335 领域代码和远程部署不随本轮修改，持久托管及其他暂缓项仍等七天结果后处理。
 
 本地第一批已打通通用提交和 TiangZ 在线交易审计/事件，不代表整份计划或持久托管迁移已经完成。旧 Trade API 继续承担已有客户端/演练的兼容语义。
 

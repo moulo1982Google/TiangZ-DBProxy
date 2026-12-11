@@ -1,6 +1,6 @@
 # TiangZ DBProxy 性能基线
 
-2026-10-07新增[真实PG/Redis24小时故障长稳终验](docs/cloud-fault-soak-acceptance-2026-10-07.md)：固定cceb223 ELF、2C4G/100玩家合成负载、原2s/5s、512MiB控制预算，120故障/空载/全部SQL及Redis内容、容量/内存/正常退出通过。健康pending峰100、最老3.752s、窗口增长19.4、空载全零；目标均值约0.410核/峰1817.77MiB，正常14954区间零错误。它补充本轮完整性与资源/积压证据，不将故障长稳计数冒充下文MemoryBackend吞吐或真实SLG承载能力；测试/探测已停止，未push或发布。
+2026-10-07新增[真实PG/Redis24小时故障长稳终验](docs/acceptance/cloud-fault-soak-acceptance-2026-10-07.md)：固定cceb223 ELF、2C4G/100玩家合成负载、原2s/5s、512MiB控制预算，120故障/空载/全部SQL及Redis内容、容量/内存/正常退出通过。健康pending峰100、最老3.752s、窗口增长19.4、空载全零；目标均值约0.410核/峰1817.77MiB，正常14954区间零错误。它补充本轮完整性与资源/积压证据，不将故障长稳计数冒充下文MemoryBackend吞吐或真实SLG承载能力；测试/探测已停止，未push或发布。
 
 本文记录 DBProxy 自身的可复现性能基线。测试使用 `MemoryBackend` 屏蔽 PostgreSQL 和 Redis，只测量 Rust Client、TCP 协议、Protobuf 编解码、Tokio 调度、分片锁和 DBProxy 事务语义。
 
@@ -15,7 +15,7 @@
 - 完整性与可靠性：核对 CAS、幂等回执、多记录原子性、账本/快照/事件一致性，以及故障恢复和完整连续 24 小时阶段。故障窗口允许的可用性错误保留计数；正常窗口错误、永久契约错误和数据不变量仍按原门禁判定，不因未做业务压测而放宽。
 - 诊断告警：500ms 连接慢占用是定位线索，不单凭 WARN 判定请求失败；同时核对原 2s PG 排队预算、实际请求结果、积压与恢复证据。尚未复现的历史超时原因仍保留为待定位问题。
 
-下文为所列日期、机器和制品的历史基线；0.7 同机版本对比见主仓库的[候选性能记录](https://github.com/moulo1982Google/TiangZ/blob/v0.7.15/docs/design/v0.7-release-candidate.md#同机性能对比)，当前真实存储与长稳状态见[短时负载复测](docs/remote-capacity-2c4g-100-2026-10-01.md)和[云端故障长稳](docs/cloud-fault-soak-2026-10-02.md)。最终报告逐项绑定真实版本及原始证据，不把旧结果自动转记给后续候选，也不以实际 SLG 压测作为本轮完成的前置条件。
+下文为所列日期、机器和制品的历史基线；0.7 同机版本对比见主仓库的[候选性能记录](https://github.com/moulo1982Google/TiangZ/blob/v0.7.15/docs/design/v0.7-release-candidate.md#同机性能对比)，当前真实存储与长稳状态见[短时负载复测](docs/acceptance/remote-capacity-2c4g-100-2026-10-01.md)和[云端故障长稳](docs/acceptance/cloud-fault-soak-2026-10-02.md)。最终报告逐项绑定真实版本及原始证据，不把旧结果自动转记给后续候选，也不以实际 SLG 压测作为本轮完成的前置条件。
 
 ## 测试环境
 
